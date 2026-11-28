@@ -37,10 +37,14 @@ if(_arael_gpu_features)
   set(_arael_features --features ${_arael_feature_list})
 endif()
 
+# cargo runs in the shim crate's directory, as a build by hand does: it
+# and rustup read `.cargo/config.toml` and `rust-toolchain.toml` from the
+# working directory upward, not from the manifest's.
 add_custom_target(m3500_demo_capi_build
   COMMAND cargo build --release ${_arael_features}
           --manifest-path "${_arael_capi_dir}/Cargo.toml"
           --target-dir "${_arael_cargo_target}"
+  WORKING_DIRECTORY "${_arael_capi_dir}"
   BYPRODUCTS "${_arael_capi_lib}"
   VERBATIM)
 

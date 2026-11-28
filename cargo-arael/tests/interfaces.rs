@@ -97,3 +97,21 @@ fn each_choice_generates_its_trees_with_the_full_export_contents() {
         assert_eq!(chosen, from_all, "{names}");
     }
 }
+
+/// The CMake glue runs cargo in the shim crate's directory. cargo reads
+/// `.cargo/config.toml` (and rustup `rust-toolchain.toml`) from the working
+/// directory upward, so from a build directory outside the source tree the
+/// model crate's own would not apply.
+#[test]
+fn the_cmake_glue_runs_cargo_in_the_shim_crates_directory() {
+    let all = files(Interfaces::ALL);
+    let (_, cmake) = all.iter()
+        .find(|(p, _)| p == &PathBuf::from("cxx/CMakeLists.txt"))
+        .expect("the export writes cxx/CMakeLists.txt");
+    let target = cmake.find("add_custom_target(").expect("the cargo target");
+    let end = target + cmake[target..].find("VERBATIM)").expect("the target's end");
+    let cargo = &cmake[target..end];
+    assert!(cargo.contains("COMMAND cargo build --release"), "{cargo}");
+    assert!(cargo.contains("--manifest-path \"${_arael_capi_dir}/Cargo.toml\""), "{cargo}");
+    assert!(cargo.contains("WORKING_DIRECTORY \"${_arael_capi_dir}\""), "{cargo}");
+}

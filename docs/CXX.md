@@ -77,9 +77,12 @@ target_link_libraries(app PRIVATE arael::mymodel)
 ```
 
 The glue runs cargo for the Rust parts, so a Rust toolchain is needed
-alongside the C++17 compiler. Without CMake: compile against
-`-I cxx/include`, link the staticlib cargo builds from `capi/`, plus
-`-lpthread -ldl -lm`.
+alongside the C++17 compiler. It runs cargo in the `capi/` directory, so
+a `.cargo/config.toml` or a `rust-toolchain.toml` in the model crate's
+directory, or above it, applies as in a build by hand: the place for the
+[compiler flags](SOLVERS.md#compiler-flags). Without CMake: compile
+against `-I cxx/include`, link the staticlib cargo builds from `capi/`,
+plus `-lpthread -ldl -lm`.
 
 On Linux the target also links with `--exclude-libs,lib<model>_capi.a`,
 which keeps the staticlib's symbols inside a shared library built on
