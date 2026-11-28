@@ -27,7 +27,6 @@ Instead of constructing a graph, you build a hierarchical data structure from pl
 - [Instrumentation and troubleshooting](#instrumentation-and-troubleshooting)
   - [My solve doesn't converge. What do I check?](#my-solve-doesnt-converge-what-do-i-check)
   - [Looking under the hood with `cargo expand`](#looking-under-the-hood-with-cargo-expand)
-- [2D Sketch Editor](#2d-sketch-editor)
 - [Project Structure](#project-structure)
 - [License](#license)
 
@@ -913,60 +912,6 @@ opt-level = 3
 ```
 
 `cargo arael setup` writes these into the workspace root for you.
-
-## 2D Sketch Editor
-
-An interactive constraint-based 2D sketch editor built on the arael optimization framework. Draw geometry, apply constraints, and the solver keeps everything consistent in real time.
-
-[![Sketch Editor](docs/sketch.png)](https://sketch.mare.ee/)
-
-[Try it in the browser](https://sketch.mare.ee/)
-
-The sketch solver combines both differentiation modes:
-
-- Geometric constraints (horizontal, coincident, parallel, tangent, etc.) use compile-time differentiation -- the macro generates optimized Gauss-Newton code with CSE for each constraint type.
-- Parametric dimensions use runtime differentiation -- the user types an expression like `d0 * 2 + 3` as a dimension value, and the solver parses it, differentiates symbolically, and constrains the geometry to satisfy the equation in real time. Dimensions can reference each other, entity properties (`L0.length`, `A0.radius`), and arithmetic expressions. Broken references (deleted entities) are detected and the dimension falls back to its last computed value.
-
-This makes the sketch editor a fully parametric constraint solver where changing one dimension propagates through all dependent expressions.
-
-### Running (native)
-
-```bash
-cargo run -r -p arael-sketch
-```
-
-### Running (browser)
-
-The sketch editor compiles to WebAssembly and runs in the browser.
-Requires [trunk](https://trunkrs.dev/) (`cargo install trunk`) and the
-`wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`):
-
-```bash
-cd arael-sketch
-trunk build --release
-python3 -m http.server -d dist 8080
-# Open http://localhost:8080
-```
-
-### Tools and constraints
-
-Draw points, lines, circles, arcs, ellipses and rectangles with auto-snap to nearby geometry; fillet and chamfer corners. Dimensions (length, distance, radius, angle, ...) have draggable annotations and accept numeric values or parametric expressions (`d0 * 2`, `L0.length + 3`). Constraints cover the usual set -- horizontal, coincident, parallel, tangent, symmetry, equal and so on -- visualized as symbols on the geometry; a constraint that contradicts or duplicates the existing system is rejected with an explanation of what blocks it.
-
-### Command Panel & Scripting
-
-Press `/` to open the command panel. Full scripting support, with commands for geometry creation, constraints, dimensions, parameters, introspection, and view control. Commands support expressions, coordinate references (`L0.p2`, `@dx,dy`), geometric functions (`midpoint(L0)`, `intersect(L0,L1)`), and vector arithmetic (`L0.p2 + normal(L0) * 3`).
-
-See [arael-sketch-backend/docs/COMMANDS.md](arael-sketch-backend/docs/COMMANDS.md) for the full command reference.
-
-### AI Agent Integration (MCP)
-
-The sketch editor embeds an MCP (Model Context Protocol) server, so AI agents like Claude Code can create and modify sketches programmatically:
-
-```bash
-cargo run -r -p arael-sketch -- --mcp --mcp-allow-all
-```
-
-See [docs/ARAEL_SKETCH.md](docs/ARAEL_SKETCH.md) for the client configuration, the exposed tools, and the sketch editor architecture in general.
 
 ## Project Structure
 

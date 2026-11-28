@@ -34,7 +34,6 @@
 //! - [Instrumentation & Debugging](#instrumentation--debugging)
 //! - [Robustness and loss functions](#robustness-and-loss-functions)
 //! - [Examples](#examples)
-//! - [2D Sketch Editor](#2d-sketch-editor)
 //! - [Crate structure](#crate-structure)
 //!
 //! # Features
@@ -2331,29 +2330,6 @@
 //!   measured against Ceres and the GPU solver caspar. The model and the
 //!   numbers are in
 //!   [src/colmap/estimators/arael](https://github.com/harakas/colmap-arael/tree/arael-optimizer/src/colmap/estimators/arael).
-//!
-//! # 2D Sketch Editor
-//!
-//! The `arael-sketch` crate provides an interactive constraint-based 2D sketch
-//! editor built on the optimization framework. It combines both differentiation
-//! modes: geometric constraints (horizontal, coincident, parallel, tangent, etc.)
-//! use compile-time differentiation, while parametric dimensions use runtime
-//! differentiation -- the user types an expression like `d0 * 2 + 3` and the
-//! solver constrains the geometry to satisfy it in real time, with full symbolic
-//! derivatives. Dimensions can reference each other, entity properties
-//! (`L0.length`, `A0.radius`), and arithmetic expressions, making it a fully
-//! parametric constraint solver. Runs natively and in the browser via
-//! WebAssembly.
-//!
-//! [![Sketch Editor](https://raw.githubusercontent.com/harakas/arael/refs/heads/master/docs/sketch.png)](https://sketch.mare.ee/)
-//!
-//! [Try it in the browser](https://sketch.mare.ee/)
-//!
-//! The editor includes a command panel (`/` to toggle) with 79 scripting
-//! commands, and an embedded MCP server (`--mcp`) that enables AI agents
-//! like Claude Code to create and modify sketches programmatically.
-//!
-//! ![Dark mode](https://raw.githubusercontent.com/harakas/arael/refs/heads/master/arael-sketch/docs/dark.png)
 //!
 //! # Crate structure
 //!
