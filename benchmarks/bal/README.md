@@ -259,7 +259,9 @@ The inexact rows have no full-iter and are left out. After re-running the
 benchmark, update the `PANELS` data (full-iter and 1st-iter per row) and re-run
 it. The threads chart (`../charts/v<version>/threads-*.svg`, from
 `../make_threads_chart.py`) takes its bundle panel from the Ladybug-372
-`full-iter` column at 1, 2, 4 and 8 threads the same way.
+`full-iter` column at 1, 2, 4 and 8 threads the same way, and its GPU bars
+from the arael rows of a run with `ARAEL_GPU` at 8 threads; the script lists
+the commands.
 
 ## The Schur reduction, and the ordering it needs
 

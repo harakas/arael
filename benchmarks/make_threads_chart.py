@@ -2,10 +2,12 @@
 # / threads-dark.svg and embedded in the top-level README.md and src/lib.rs.
 #
 # Two panels side by side -- landmark SLAM at 1200 poses and bundle adjustment on
-# Ladybug-372, both on an AMD Ryzen 9 7950X3D -- each a group of four bars per
-# system: one complete iteration at 1, 2, 4 and 8 threads, light to dark. The
-# number after the darkest bar is its speedup over one thread. Update the data
-# from the results tables after re-running the benchmarks, then run:
+# Ladybug-372, both on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4090 --
+# each a group of bars per system: one complete iteration at 1, 2, 4 and 8
+# threads, light to dark, and for arael a fifth bar, the GPU with 8 host
+# threads. The number after the darkest bar and after the GPU bar is its
+# speedup over one thread. Update the data after re-running the benchmarks
+# (the commands are with each panel), then run:
 #
 #   python3 make_threads_chart.py
 #
@@ -13,39 +15,53 @@
 
 THREADS = [1, 2, 4, 8]
 
-# Per panel: (title, [(label, [full_iter_ms at each of THREADS], kind)])
+# Per panel: (title, [(label, [full_iter_ms at each of THREADS], kind, gpu_ms)])
 # full-iter is one complete iteration (t(2 iters) - t(1 iter), setup cancelled).
-# kind: "arael" the blue ramp, "other" the neutral ramp.
+# kind: "arael" the blue ramp, "other" the neutral ramp. gpu_ms: the full
+# iteration on the GPU with 8 host threads, None for a system without one.
+#
+# Every run: ROUNDS=6 BENCH_PIN=0 BENCH_NO_MEM=1, BENCH_THREADS=n with
+# OPENBLAS_NUM_THREADS=n OMP_NUM_THREADS=n; the GPU rows add ARAEL_GPU=cuda
+# and --features gpu-cuda at BENCH_THREADS=8.
+#
+# The data: 2026-11-28, arael 0.10.0-dev, rustc 1.99.1 with the repository's
+# flags, Ceres 2.2.0, CUDA 12.9. Two runs of each, pooled as the harness
+# pools its rounds: t(1 iter) = 1st-iter and t(2 iters) = 1st-iter +
+# full-iter are each the minimum over both runs, and the bar is their
+# difference.
 PANELS = [
-    # 2026-10-09, 4 rounds, unpinned, on the 7950X3D (benchmarks/slam README,
-    # 1200-pose figure-8 threads table). Ceres is sparse_cholesky, its best
-    # validated configuration on this scene.
+    # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
+    # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky'.
+    # Ceres is sparse_cholesky, its best validated configuration on this scene.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [266.87, 159.01, 97.50, 74.85], "arael"),
-        ("arael (f32)", [186.32, 112.59, 71.05, 49.59], "arael"),
-        ("Ceres (LM)", [933.19, 651.99, 488.55, 427.24], "other"),
+        ("arael (f64)", [260.93, 148.29, 98.55, 68.36], "arael", 16.83),
+        ("arael (f32)", [187.59, 104.79, 62.35, 45.16], "arael", 4.02),
+        ("Ceres (LM)", [926.36, 656.73, 496.50, 426.96], "other", None),
     ]),
-    # 2026-10-09, 4 rounds, unpinned, on the 7950X3D (benchmarks/bal README,
-    # Ladybug-372 threads table). arael is its Schur route, Ceres sparse_schur;
-    # the iterative rows are inexact and have no full iteration to plot.
+    # benchmarks/bal: BAL_ONLY=372
+    # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur'.
+    # arael is its Schur route, Ceres sparse_schur; the iterative rows are
+    # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [172.40, 103.39, 67.71, 42.85], "arael"),
-        ("arael (f32)", [120.36, 75.83, 52.58, 30.30], "arael"),
-        ("Ceres (LM)", [284.15, 169.25, 105.50, 78.05], "other"),
+        ("arael (f64)", [179.96, 99.55, 64.92, 46.16], "arael", 9.16),
+        ("arael (f32)", [121.77, 76.71, 44.14, 31.35], "arael", 2.73),
+        ("Ceres (LM)", [279.83, 177.54, 103.29, 74.36], "other", None),
     ]),
 ]
 
 # Axis per panel, in PANELS order: (x_max, tick).
 AXES = [(1000.0, 250.0), (300.0, 100.0)]
 
-TITLE = "Threads: time per iteration at 1, 2, 4 and 8 threads"
-SUBTITLE = ("Landmark SLAM and bundle adjustment on an AMD Ryzen 9 7950X3D, "
-            "unpinned; one complete iteration, lower is better.")
+TITLE = "Threads and GPU: time per iteration"
+SUBTITLE = ("SLAM and bundle adjustment on an AMD Ryzen 9 7950X3D and an "
+            "NVIDIA RTX 4090; lower is better.")
 FOOT = [
-    ("Bars from light to dark: 1, 2, 4, 8 threads. The number after the "
-     "darkest bar is its speedup over one thread."),
-    ("Time excludes setup -- assembly, ordering and symbolic factorization -- "
-     "which every system pays once, during its first iteration."),
+    ("Bars from faint to full colour: 1, 2, 4, 8 threads. The orange bar is "
+     "the GPU, with 8 threads on the host."),
+    ("The number after the 8-thread bar and after the GPU bar is the speedup "
+     "over one thread."),
+    ("One complete iteration, unpinned. Time excludes setup -- assembly, "
+     "ordering and symbolic factorization -- which every system pays once."),
     ("Every bar reaches its problem's common optimum, cross-validated "
      "against Ceres."),
 ]
@@ -67,12 +83,12 @@ THEMES = {
     "light": {
         "surface": "#fcfcfb", "border": "#e1e0d9", "grid": "#e1e0d9",
         "ink": "#0b0b0b", "secondary": "#5f5e58", "muted": "#85847c",
-        "arael": "#2a78d6", "other": "#8f8e86",
+        "arael": "#2a78d6", "other": "#8f8e86", "gpu": "#f47230",
     },
     "dark": {
         "surface": "#1a1a19", "border": "#2c2c2a", "grid": "#2c2c2a",
         "ink": "#ffffff", "secondary": "#c0bfb8", "muted": "#908f88",
-        "arael": "#3987e5", "other": "#77766f",
+        "arael": "#3987e5", "other": "#77766f", "gpu": "#e76624",
     },
 }
 
@@ -88,21 +104,38 @@ VALUE_W = 72    # room after a bar for "74.9 ms  3.6x"
 PLOT_W = PANEL_W - LABEL_W - VALUE_W
 BAR_H = 9
 BAR_PITCH = 11
-GROUP_H = len(THREADS) * BAR_PITCH
 GROUP_GAP = 12
-GROUPS = max(len(rows) for _, rows in PANELS)
 PANEL_TITLE_H = 20
 AXIS_H = 20
-PLOT_H = GROUPS * GROUP_H + (GROUPS - 1) * GROUP_GAP
-PANEL_H = PANEL_TITLE_H + PLOT_H + AXIS_H
 HEADER_H = 58
+MIN_BAR_W = 2.0     # a bar too short to see is drawn this wide
+
+
+def group_h(row):
+    """Height of a system's group: a bar per thread count, one more for a GPU."""
+    return (len(THREADS) + (row[3] is not None)) * BAR_PITCH
+
+
+def plot_h(rows):
+    return sum(group_h(r) for r in rows) + (len(rows) - 1) * GROUP_GAP
+
+
+PLOT_H = max(plot_h(rows) for _, rows in PANELS)
+PANEL_H = PANEL_TITLE_H + PLOT_H + AXIS_H
 
 
 def bar_path(x0, y, w, h, r):
     """Bar with the data end rounded, baseline end flat."""
-    return (f"M{x0},{y} L{x0 + w - r},{y} Q{x0 + w},{y} {x0 + w},{y + r} "
-            f"L{x0 + w},{y + h - r} Q{x0 + w},{y + h} {x0 + w - r},{y + h} "
+    w = max(w, MIN_BAR_W)
+    r = min(r, w / 2)
+    return (f"M{x0},{y} L{x0 + w - r:.2f},{y} Q{x0 + w:.2f},{y} {x0 + w:.2f},{y + r} "
+            f"L{x0 + w:.2f},{y + h - r} Q{x0 + w:.2f},{y + h} {x0 + w - r:.2f},{y + h} "
             f"L{x0},{y + h} Z")
+
+
+def ms(v):
+    """A bar's value: whole milliseconds, one decimal below ten."""
+    return f"{v:.1f}" if v < 9.95 else f"{v:.0f}"
 
 
 def render_panel(s, c, px, py, title, axis, rows):
@@ -125,31 +158,45 @@ def render_panel(s, c, px, py, title, axis, rows):
         s.append(f'<text x="{x:.1f}" y="{plot_top + PLOT_H + 15}" '
                  f'font-size="10" text-anchor="middle" '
                  f'fill="{c["muted"]}">{label}</text>')
-    for g, (label, values, kind) in enumerate(rows):
+    gy = plot_top
+    for row in rows:
+        label, values, kind, gpu = row
         is_arael = kind == "arael"
-        gy = plot_top + g * (GROUP_H + GROUP_GAP)
-        ty = gy + GROUP_H / 2 + 4
+        ty = gy + group_h(row) / 2 + 4
         weight = ' font-weight="600"' if is_arael else ""
         name_ink = c["ink"] if is_arael else c["secondary"]
         s.append(f'<text x="{plot_x - 8}" y="{ty:.1f}" font-size="11.5" '
                  f'text-anchor="end"{weight} fill="{name_ink}">{label}</text>')
         fill = c["arael"] if is_arael else c["other"]
-        for i, (v, a) in enumerate(zip(values, ALPHA)):
+        # the thread bars on the system's ramp, then the GPU bar in its own hue
+        bars = [(v, blend(fill, c["surface"], a), i == len(values) - 1)
+                for i, (v, a) in enumerate(zip(values, ALPHA))]
+        if gpu is not None:
+            bars.append((gpu, c["gpu"], True))
+        for i, (v, colour, speedup) in enumerate(bars):
             y = gy + i * BAR_PITCH + (BAR_PITCH - BAR_H) / 2
-            w = v / x_max * PLOT_W
+            w = max(v / x_max * PLOT_W, MIN_BAR_W)
             s.append(f'<path d="{bar_path(plot_x, y, w, BAR_H, 3)}" '
-                     f'fill="{blend(fill, c["surface"], a)}"/>')
-            value = f"{v:.0f}"
-            if i == len(values) - 1:
+                     f'fill="{colour}"/>')
+            value = ms(v)
+            if speedup:
                 value += f", {values[0] / v:.1f}x"
             vy = y + BAR_H / 2 + 3.2
             s.append(f'<text x="{plot_x + w + 6:.1f}" y="{vy:.1f}" '
                      f'font-size="9.5"{weight} fill="{c["ink"]}">{value}</text>')
+        gy += group_h(row) + GROUP_GAP
 
 
 def legend(s, c):
-    """The ramp, top right: four swatches labelled with their thread count."""
+    """Top right: the ramp's four swatches labelled with their thread count,
+    then the GPU's."""
     x = W - MARGIN
+    s.append(f'<text x="{x}" y="48" font-size="10.5" text-anchor="end" '
+             f'fill="{c["secondary"]}">GPU</text>')
+    x -= 29
+    s.append(f'<rect x="{x - 10}" y="40" width="10" height="9" rx="2" '
+             f'fill="{c["gpu"]}"/>')
+    x -= 24
     for n, a in reversed(list(zip(THREADS, ALPHA))):
         s.append(f'<text x="{x}" y="48" font-size="10.5" text-anchor="end" '
                  f'fill="{c["secondary"]}">{n}</text>')

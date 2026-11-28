@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="879" height="359" rx="8" fill="#fcfcfb" stroke="#e1e0d9"/>
+<text x="18" y="30" font-size="15" font-weight="600" fill="#0b0b0b">Threads and GPU: time per iteration</text>
+<text x="862" y="30" font-size="11.5" text-anchor="end" fill="#85847c">arael 0.10.0</text>
+<text x="18" y="48" font-size="11.5" fill="#5f5e58">SLAM and bundle adjustment on an AMD Ryzen 9 7950X3D and an NVIDIA RTX 4090; lower is better.</text>
+<text x="862" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">GPU</text>
+<rect x="823" y="40" width="10" height="9" rx="2" fill="#f47230"/>
+<text x="809" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">8</text>
+<rect x="785" y="40" width="10" height="9" rx="2" fill="#2a78d6"/>
+<text x="779" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">4</text>
+<rect x="755" y="40" width="10" height="9" rx="2" fill="#5e99df"/>
+<text x="749" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">2</text>
+<rect x="725" y="40" width="10" height="9" rx="2" fill="#88b3e7"/>
+<text x="719" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">1</text>
+<rect x="695" y="40" width="10" height="9" rx="2" fill="#b2ceee"/>
+<text x="689" y="48" font-size="10.5" text-anchor="end" fill="#5f5e58">threads:</text>
+<text x="18" y="70" font-size="12.5" font-weight="600" fill="#0b0b0b">Landmark SLAM -- 1200 poses, 21.6k params</text>
+<line x1="102.0" y1="78" x2="102.0" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="102.0" y="271" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="167.5" y1="78" x2="167.5" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="167.5" y="271" font-size="10" text-anchor="middle" fill="#85847c">250</text>
+<line x1="233.0" y1="78" x2="233.0" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="233.0" y="271" font-size="10" text-anchor="middle" fill="#85847c">500</text>
+<line x1="298.5" y1="78" x2="298.5" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="298.5" y="271" font-size="10" text-anchor="middle" fill="#85847c">750</text>
+<line x1="364.0" y1="78" x2="364.0" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="364.0" y="271" font-size="10" text-anchor="middle" fill="#85847c">1000 ms</text>
+<text x="94" y="109.5" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M102,79.0 L167.36,79.0 Q170.36,79.0 170.36,82.0 L170.36,85.0 Q170.36,88.0 167.36,88.0 L102,88.0 Z" fill="#b2ceee"/>
+<text x="176.4" y="86.7" font-size="9.5" font-weight="600" fill="#0b0b0b">261</text>
+<path d="M102,90.0 L137.85,90.0 Q140.85,90.0 140.85,93.0 L140.85,96.0 Q140.85,99.0 137.85,99.0 L102,99.0 Z" fill="#88b3e7"/>
+<text x="146.9" y="97.7" font-size="9.5" font-weight="600" fill="#0b0b0b">148</text>
+<path d="M102,101.0 L124.82,101.0 Q127.82,101.0 127.82,104.0 L127.82,107.0 Q127.82,110.0 124.82,110.0 L102,110.0 Z" fill="#5e99df"/>
+<text x="133.8" y="108.7" font-size="9.5" font-weight="600" fill="#0b0b0b">99</text>
+<path d="M102,112.0 L116.91,112.0 Q119.91,112.0 119.91,115.0 L119.91,118.0 Q119.91,121.0 116.91,121.0 L102,121.0 Z" fill="#2a78d6"/>
+<text x="125.9" y="119.7" font-size="9.5" font-weight="600" fill="#0b0b0b">68, 3.8x</text>
+<path d="M102,123.0 L104.20,123.0 Q106.41,123.0 106.41,125.20473 L106.41,129.79527 Q106.41,132.0 104.20,132.0 L102,132.0 Z" fill="#f47230"/>
+<text x="112.4" y="130.7" font-size="9.5" font-weight="600" fill="#0b0b0b">17, 15.5x</text>
+<text x="94" y="176.5" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M102,146.0 L148.15,146.0 Q151.15,146.0 151.15,149.0 L151.15,152.0 Q151.15,155.0 148.15,155.0 L102,155.0 Z" fill="#b2ceee"/>
+<text x="157.1" y="153.7" font-size="9.5" font-weight="600" fill="#0b0b0b">188</text>
+<path d="M102,157.0 L126.45,157.0 Q129.45,157.0 129.45,160.0 L129.45,163.0 Q129.45,166.0 126.45,166.0 L102,166.0 Z" fill="#88b3e7"/>
+<text x="135.5" y="164.7" font-size="9.5" font-weight="600" fill="#0b0b0b">105</text>
+<path d="M102,168.0 L115.34,168.0 Q118.34,168.0 118.34,171.0 L118.34,174.0 Q118.34,177.0 115.34,177.0 L102,177.0 Z" fill="#5e99df"/>
+<text x="124.3" y="175.7" font-size="9.5" font-weight="600" fill="#0b0b0b">62</text>
+<path d="M102,179.0 L110.83,179.0 Q113.83,179.0 113.83,182.0 L113.83,185.0 Q113.83,188.0 110.83,188.0 L102,188.0 Z" fill="#2a78d6"/>
+<text x="119.8" y="186.7" font-size="9.5" font-weight="600" fill="#0b0b0b">45, 4.2x</text>
+<path d="M102,190.0 L103.00,190.0 Q104.00,190.0 104.00,191.0 L104.00,198.0 Q104.00,199.0 103.00,199.0 L102,199.0 Z" fill="#f47230"/>
+<text x="110.0" y="197.7" font-size="9.5" font-weight="600" fill="#0b0b0b">4.0, 46.7x</text>
+<text x="94" y="238.0" font-size="11.5" text-anchor="end" fill="#5f5e58">Ceres (LM)</text>
+<path d="M102,213.0 L341.71,213.0 Q344.71,213.0 344.71,216.0 L344.71,219.0 Q344.71,222.0 341.71,222.0 L102,222.0 Z" fill="#d6d6d2"/>
+<text x="350.7" y="220.7" font-size="9.5" fill="#0b0b0b">926</text>
+<path d="M102,224.0 L271.06,224.0 Q274.06,224.0 274.06,227.0 L274.06,230.0 Q274.06,233.0 271.06,233.0 L102,233.0 Z" fill="#c0c0bb"/>
+<text x="280.1" y="231.7" font-size="9.5" fill="#0b0b0b">657</text>
+<path d="M102,235.0 L229.08,235.0 Q232.08,235.0 232.08,238.0 L232.08,241.0 Q232.08,244.0 229.08,244.0 L102,244.0 Z" fill="#aaaaa3"/>
+<text x="238.1" y="242.7" font-size="9.5" fill="#0b0b0b">496</text>
+<path d="M102,246.0 L210.86,246.0 Q213.86,246.0 213.86,249.0 L213.86,252.0 Q213.86,255.0 210.86,255.0 L102,255.0 Z" fill="#8f8e86"/>
+<text x="219.9" y="253.7" font-size="9.5" fill="#0b0b0b">427, 2.2x</text>
+<text x="444" y="70" font-size="12.5" font-weight="600" fill="#0b0b0b">Bundle adjustment -- Ladybug-372, 146k params</text>
+<line x1="528.0" y1="78" x2="528.0" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="528.0" y="271" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="615.3" y1="78" x2="615.3" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="615.3" y="271" font-size="10" text-anchor="middle" fill="#85847c">100</text>
+<line x1="702.7" y1="78" x2="702.7" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="702.7" y="271" font-size="10" text-anchor="middle" fill="#85847c">200</text>
+<line x1="790.0" y1="78" x2="790.0" y2="259" stroke="#e1e0d9" stroke-width="1"/>
+<text x="790.0" y="271" font-size="10" text-anchor="middle" fill="#85847c">300 ms</text>
+<text x="520" y="109.5" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M528,79.0 L682.17,79.0 Q685.17,79.0 685.17,82.0 L685.17,85.0 Q685.17,88.0 682.17,88.0 L528,88.0 Z" fill="#b2ceee"/>
+<text x="691.2" y="86.7" font-size="9.5" font-weight="600" fill="#0b0b0b">180</text>
+<path d="M528,90.0 L611.94,90.0 Q614.94,90.0 614.94,93.0 L614.94,96.0 Q614.94,99.0 611.94,99.0 L528,99.0 Z" fill="#88b3e7"/>
+<text x="620.9" y="97.7" font-size="9.5" font-weight="600" fill="#0b0b0b">100</text>
+<path d="M528,101.0 L581.70,101.0 Q584.70,101.0 584.70,104.0 L584.70,107.0 Q584.70,110.0 581.70,110.0 L528,110.0 Z" fill="#5e99df"/>
+<text x="590.7" y="108.7" font-size="9.5" font-weight="600" fill="#0b0b0b">65</text>
+<path d="M528,112.0 L565.31,112.0 Q568.31,112.0 568.31,115.0 L568.31,118.0 Q568.31,121.0 565.31,121.0 L528,121.0 Z" fill="#2a78d6"/>
+<text x="574.3" y="119.7" font-size="9.5" font-weight="600" fill="#0b0b0b">46, 3.9x</text>
+<path d="M528,123.0 L533.00,123.0 Q536.00,123.0 536.00,126.0 L536.00,129.0 Q536.00,132.0 533.00,132.0 L528,132.0 Z" fill="#f47230"/>
+<text x="542.0" y="130.7" font-size="9.5" font-weight="600" fill="#0b0b0b">9.2, 19.6x</text>
+<text x="520" y="176.5" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M528,146.0 L631.35,146.0 Q634.35,146.0 634.35,149.0 L634.35,152.0 Q634.35,155.0 631.35,155.0 L528,155.0 Z" fill="#b2ceee"/>
+<text x="640.3" y="153.7" font-size="9.5" font-weight="600" fill="#0b0b0b">122</text>
+<path d="M528,157.0 L591.99,157.0 Q594.99,157.0 594.99,160.0 L594.99,163.0 Q594.99,166.0 591.99,166.0 L528,166.0 Z" fill="#88b3e7"/>
+<text x="601.0" y="164.7" font-size="9.5" font-weight="600" fill="#0b0b0b">77</text>
+<path d="M528,168.0 L563.55,168.0 Q566.55,168.0 566.55,171.0 L566.55,174.0 Q566.55,177.0 563.55,177.0 L528,177.0 Z" fill="#5e99df"/>
+<text x="572.5" y="175.7" font-size="9.5" font-weight="600" fill="#0b0b0b">44</text>
+<path d="M528,179.0 L552.38,179.0 Q555.38,179.0 555.38,182.0 L555.38,185.0 Q555.38,188.0 552.38,188.0 L528,188.0 Z" fill="#2a78d6"/>
+<text x="561.4" y="186.7" font-size="9.5" font-weight="600" fill="#0b0b0b">31, 3.9x</text>
+<path d="M528,190.0 L529.19,190.0 Q530.38,190.0 530.38,191.1921 L530.38,197.8079 Q530.38,199.0 529.19,199.0 L528,199.0 Z" fill="#f47230"/>
+<text x="536.4" y="197.7" font-size="9.5" font-weight="600" fill="#0b0b0b">2.7, 44.6x</text>
+<text x="520" y="238.0" font-size="11.5" text-anchor="end" fill="#5f5e58">Ceres (LM)</text>
+<path d="M528,213.0 L769.38,213.0 Q772.38,213.0 772.38,216.0 L772.38,219.0 Q772.38,222.0 769.38,222.0 L528,222.0 Z" fill="#d6d6d2"/>
+<text x="778.4" y="220.7" font-size="9.5" fill="#0b0b0b">280</text>
+<path d="M528,224.0 L680.05,224.0 Q683.05,224.0 683.05,227.0 L683.05,230.0 Q683.05,233.0 680.05,233.0 L528,233.0 Z" fill="#c0c0bb"/>
+<text x="689.1" y="231.7" font-size="9.5" fill="#0b0b0b">178</text>
+<path d="M528,235.0 L615.21,235.0 Q618.21,235.0 618.21,238.0 L618.21,241.0 Q618.21,244.0 615.21,244.0 L528,244.0 Z" fill="#aaaaa3"/>
+<text x="624.2" y="242.7" font-size="9.5" fill="#0b0b0b">103</text>
+<path d="M528,246.0 L589.94,246.0 Q592.94,246.0 592.94,249.0 L592.94,252.0 Q592.94,255.0 589.94,255.0 L528,255.0 Z" fill="#8f8e86"/>
+<text x="598.9" y="253.7" font-size="9.5" fill="#0b0b0b">74, 3.8x</text>
+<text x="18" y="294" font-size="10.5" fill="#85847c">Bars from faint to full colour: 1, 2, 4, 8 threads. The orange bar is the GPU, with 8 threads on the host.</text>
+<text x="18" y="308" font-size="10.5" fill="#85847c">The number after the 8-thread bar and after the GPU bar is the speedup over one thread.</text>
+<text x="18" y="322" font-size="10.5" fill="#85847c">One complete iteration, unpinned. Time excludes setup -- assembly, ordering and symbolic factorization -- which every system pays once.</text>
+<text x="18" y="336" font-size="10.5" fill="#85847c">Every bar reaches its problem's common optimum, cross-validated against Ceres.</text>
+</svg>

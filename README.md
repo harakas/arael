@@ -85,13 +85,14 @@ landmarks fixed the localization Hessian is block-tridiagonal, and arael
 solves it with its band Cholesky.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.9.0/threads-dark.svg">
-  <img alt="Two grouped bar charts, landmark SLAM at 1200 poses and bundle adjustment on Ladybug-372 on an AMD Ryzen 9 7950X3D: one complete iteration at 1, 2, 4 and 8 threads for arael f64, arael f32 and Ceres" src="benchmarks/charts/v0.9.0/threads-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/threads-dark.svg">
+  <img alt="Two grouped bar charts, landmark SLAM at 1200 poses and bundle adjustment on Ladybug-372 on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4090: one complete iteration at 1, 2, 4 and 8 threads for arael f64, arael f32 and Ceres, and for arael on the GPU with 8 host threads" src="benchmarks/charts/v0.10.0/threads-light.svg">
 </picture>
 
-The same iteration at one to eight threads, on the landmark-SLAM
-benchmark and on bundle adjustment, against Ceres on the same machine
-(see [Threads](#threads)).
+The same iteration at one to eight threads, and on a GPU with eight
+threads on the host, on the landmark-SLAM benchmark and on bundle
+adjustment, against Ceres on the same machine (see [Threads](#threads)
+and [Solving on a GPU](#solving-on-a-gpu)).
 
 ## Scope
 
