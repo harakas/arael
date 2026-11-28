@@ -16,6 +16,24 @@ core pin and the environment variables below. Run a benchmark from its
 directory with `cargo run -r`; its README says what else it needs (datasets,
 the C++ runners) and lists its own variables.
 
+## Compiler flags
+
+The Rust systems build with the repository's flags, `.cargo/config.toml`
+at its root, for the default target: code that runs on any x86-64 CPU. The
+C++ runners are CMake Release builds for the same target.
+
+To build for the CPU at hand, name a target in `RUSTFLAGS`. `RUSTFLAGS`
+replaces the repository's flags, so its option is given again:
+
+```sh
+RUSTFLAGS="-C target-cpu=native -C llvm-args=-slp-inst-count-check=false" cargo run -r
+```
+
+`target-cpu` takes `x86-64-v3` (AVX2 and FMA), `x86-64-v4` (AVX-512) or
+`native` (the machine doing the build). A wider target moves the arael
+rows both ways, and leaves the C++ runners as they were built: compare
+systems built for one target.
+
 ## Environment variables
 
 These mean the same in every benchmark. On/off variables take `0` or `1`.

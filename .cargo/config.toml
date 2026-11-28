@@ -1,0 +1,15 @@
+# Flags for every build inside this repository (the workspace, benchmarks/,
+# export-tests/, cxx-tests/, cxx-examples/). They do not reach a project
+# that depends on arael: see "Compiler flags" in docs/SOLVERS.md.
+#
+# slp-inst-count-check: LLVM 23 (rustc 1.99, the toolchain pinned in
+# rust-toolchain.toml) refuses to vectorize two values at a time when it
+# counts more vector than scalar instructions. Two values is f64 in a
+# 128-bit register, the default on x86-64 and aarch64, and the generated
+# f64 assembly code runs noticeably slower for it. The option switches
+# the check off. It is internal to LLVM: a compiler without it stops with
+# "Unknown command line argument", and this entry is then removed. To
+# build with another toolchain meanwhile, set RUSTFLAGS (an empty value
+# will do): it replaces these flags.
+[build]
+rustflags = ["-C", "llvm-args=-slp-inst-count-check=false"]

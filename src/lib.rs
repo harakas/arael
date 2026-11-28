@@ -1923,6 +1923,32 @@
 //!
 //! `cargo arael setup` writes these into the workspace root for you.
 //!
+//! ## f64 models run slower on a newer compiler
+//!
+//! A rustc built on LLVM 23 (rustc 1.99; `rustc -vV` prints the LLVM
+//! version) vectorizes less of an f64 model's generated code when a
+//! register holds two doubles, which is the default on x86-64 and on
+//! aarch64. The assembly of an f64 model is noticeably slower for it; f32
+//! models are not affected. One LLVM option brings the speed back. In your
+//! project's `.cargo/config.toml`:
+//!
+//! ```toml
+//! [build]
+//! rustflags = ["-C", "llvm-args=-slp-inst-count-check=false"]
+//! ```
+//!
+//! The option is internal to LLVM. A compiler that does not have it stops
+//! with `Unknown command line argument`; remove the entry then. A
+//! dependency cannot set it for you: it has to be in the project being
+//! built.
+//!
+//! A build for a CPU with AVX2 holds four doubles in a register and is not
+//! under the check: `-C target-cpu=x86-64-v3` (AVX2 and FMA, in most
+//! x86-64 CPUs made since 2015), `x86-64-v4` (AVX-512) or `native` (the
+//! machine doing the build). Such a binary does not start on a CPU without
+//! those instructions, and it is not faster on every problem: measure on
+//! yours.
+//!
 //! # Robustness and loss functions
 //!
 //! Given sensor readings stacked into a vector $L$, model parameters $M$
