@@ -10,15 +10,20 @@ add_executable(ceres_slam ceres_slam.cpp)
 target_link_libraries(ceres_slam Ceres::ceres)
 
 # g2o runner: custom vertices + six custom edges with analytic Jacobians.
+# Skipped without g2o, so the other runners build on a machine that lacks it.
 find_package(Eigen3 REQUIRED)
-find_library(G2O_CORE g2o_core REQUIRED)
-find_library(G2O_STUFF g2o_stuff REQUIRED)
-find_library(G2O_SOLVER_CHOLMOD g2o_solver_cholmod REQUIRED)
-find_library(CHOLMOD cholmod REQUIRED)
-add_executable(g2o_slam g2o_slam.cpp)
-target_include_directories(g2o_slam PRIVATE /usr/include/suitesparse)
-target_link_libraries(g2o_slam
-    ${G2O_CORE} ${G2O_STUFF} ${G2O_SOLVER_CHOLMOD} ${CHOLMOD} Eigen3::Eigen)
+find_library(G2O_CORE g2o_core)
+find_library(G2O_STUFF g2o_stuff)
+find_library(G2O_SOLVER_CHOLMOD g2o_solver_cholmod)
+find_library(CHOLMOD cholmod)
+if(G2O_CORE AND G2O_STUFF AND G2O_SOLVER_CHOLMOD AND CHOLMOD)
+    add_executable(g2o_slam g2o_slam.cpp)
+    target_include_directories(g2o_slam PRIVATE /usr/include/suitesparse)
+    target_link_libraries(g2o_slam
+        ${G2O_CORE} ${G2O_STUFF} ${G2O_SOLVER_CHOLMOD} ${CHOLMOD} Eigen3::Eigen)
+else()
+    message(STATUS "g2o not found; skipping g2o_slam (apt install libg2o-dev libsuitesparse-dev)")
+endif()
 
 # GTSAM runner: custom NoiseModelFactorN factors with analytic Jacobians.
 # The Ubuntu libgtsam-dev CMake config is broken (its exports reference a
