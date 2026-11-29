@@ -14,28 +14,30 @@
 
 # Per panel: (title, value decimals, (x_max, tick),
 #             [(label, full_iter_ms, first_iter_ms, kind)])
-# full-iter is one complete iteration (t(2 iters) - t(1 iter), setup
-# cancelled); first-iter is that same iteration plus the setup paid
-# once. Rows: arael first, then the rest by full-iter ascending.
+# full-iter is one complete iteration, first-iter one iteration plus the
+# setup paid once. The desktop panels take them as the second and the
+# first iteration of the full solve, medians over the rounds; the Pi
+# panels as t(2 iters) - t(1 iter) and t(1 iter) of capped solves, minima
+# over the rounds. Rows: arael first, then the rest by full-iter ascending.
 PANELS = [
-    # Desktop panels: 2026-10-04, min of 32 rounds.
+    # Desktop panels: 2026-11-29, 32 rounds.
     ("60 poses, 1,080 params -- Apple M4 Pro", 1, (18.0, 6.0), [
-        ("arael (f32)", 1.36, 1.74, "arael"),
-        ("arael (f64)", 1.68, 2.11, "arael"),
-        ("g2o (LM)", 3.41, 6.86, "other"),
-        ("Ceres (LM)", 4.95, 10.39, "other"),
-        ("SymForce (f64)", 5.55, 14.68, "other"),
-        ("factrs (LM)", 7.82, 13.46, "other"),
-        ("GTSAM (LM)", 9.73, 11.34, "other"),
+        ("arael (f32)", 1.41, 1.74, "arael"),
+        ("arael (f64)", 1.81, 2.13, "arael"),
+        ("g2o (LM)", 3.65, 7.35, "other"),
+        ("Ceres (LM)", 5.52, 11.46, "other"),
+        ("SymForce (f64)", 5.94, 15.49, "other"),
+        ("factrs (LM)", 8.90, 14.16, "other"),
+        ("GTSAM (LM)", 9.79, 11.61, "other"),
     ]),
     ("300 poses, 5,400 params -- Apple M4 Pro", 1, (250.0, 50.0), [
-        ("arael (f32)", 24.79, 29.88, "arael"),
-        ("arael (f64)", 38.31, 42.93, "arael"),
-        ("g2o (LM)", 62.84, 109.89, "other"),
-        ("Ceres (LM)", 81.98, 160.18, "other"),
-        ("factrs (LM)", 108.62, 186.96, "other"),
-        ("SymForce (f64)", 130.80, 226.64, "other"),
-        ("GTSAM (LM)", 159.15, 168.74, "other"),
+        ("arael (f32)", 25.95, 29.41, "arael"),
+        ("arael (f64)", 39.20, 42.87, "arael"),
+        ("g2o (LM)", 63.40, 114.98, "other"),
+        ("Ceres (LM)", 86.66, 167.12, "other"),
+        ("factrs (LM)", 129.72, 182.91, "other"),
+        ("SymForce (f64)", 131.63, 235.58, "other"),
+        ("GTSAM (LM)", 158.45, 168.30, "other"),
     ]),
     # Pi 5 panel: 2026-10-04, min of 16 rounds.
     ("60 poses, 1,080 params -- Raspberry Pi 5", 1, (64.0, 16.0), [
@@ -66,6 +68,8 @@ FOOT = [
      "is omitted. Every bar reaches the common optimum."),
     ("The Pi Zero W (ARMv6) has no C++ cross-build, so only arael and "
      "factrs run there."),
+    ("The Raspberry Pi panels take one iteration as a two-iteration solve "
+     "minus a one-iteration solve; the M4 Pro panels time it inside the solve."),
 ]
 
 THEMES = {

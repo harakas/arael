@@ -60,7 +60,7 @@ Every system is fed the files' information matrices, on every dataset.
 
 ## What is measured
 
-One iteration (full-iter, t(2 iterations) - t(1 iteration)) is the number
+One iteration (full-iter, the second iteration of the full solve) is the number
 the chart shows and the one that compares across systems;
 [benchmarks/README.md](../README.md#reading-a-table) explains it and the
 other columns. Here the total time and iteration count also depend on each
@@ -68,8 +68,8 @@ system's rotation retraction, which decides how much of a large correction
 a single step lands.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.9.0/pgo-setup-dark.svg">
-  <img alt="2x2 bar charts, one per dataset: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.9.0/pgo-setup-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/pgo-setup-dark.svg">
+  <img alt="2x2 bar charts, one per dataset: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/pgo-setup-light.svg">
 </picture>
 
 The same four datasets with the setup drawn alongside the iteration it
@@ -86,7 +86,7 @@ from a source checkout.
 
 | system | version |
 |--------|---------|
-| arael | 0.9.0 (this tree) |
+| arael | 0.10.0 (this tree) |
 | Ceres | 2.2.0 (libceres-dev) |
 | g2o | 2023-08-06 snapshot (libg2o-dev) |
 | GTSAM | 4.2.0 (libgtsam-dev, python3-gtsam) |
@@ -95,7 +95,7 @@ from a source checkout.
 | tiny-solver | 0.18.0 (crates.io, off by default) |
 
 Supporting: Eigen 3.4.0, SuiteSparse 7.6.1 (CHOLMOD, used by Ceres and
-g2o), faer 0.24 (arael) and 0.23 (factrs). Built with rustc 1.94.0 and
+g2o), faer 0.24 (arael) and 0.23 (factrs). Built with rustc 1.99.1 and
 gcc 13.3.0 on Ubuntu 24.04 aarch64.
 
 ## Fairness rules
@@ -197,10 +197,10 @@ gcc 13.3.0 on Ubuntu 24.04 aarch64.
   little on these problems -- and tiny-solver's default multi-threaded
   numbers are listed separately.
 - Timing. Total time is the minimum over N interleaved rounds
-  (contention only ever slows a run down). First-iteration time is a
-  fresh optimize capped at one iteration -- setup + first linearization +
-  symbolic + numeric factorization + solve, identically defined for all
-  systems.
+  (contention only ever slows a run down). First-iteration time is the
+  first iteration of the full solve -- setup + first linearization +
+  symbolic + numeric factorization + solve -- and the median over the
+  rounds, like full-iter.
 - Iteration semantics differ, so the harness recovers the attempt
   count wherever the system does not report it: g2o's damping retries
   live inside one call to its algorithm and are summed from its own
@@ -332,7 +332,7 @@ same `PANELS` table -- one bar per system, its best validated
 configuration -- so they cannot disagree. After re-running the benchmark,
 update that table from the results below and re-run it.
 
-## Results (2026-10-04, aarch64 VM, single core enforced by the harness, min of 32 interleaved rounds)
+## Results (2026-11-29, aarch64 VM, single core enforced by the harness, 32 interleaved rounds)
 
 full-norm is relative to `arael LM f64` (the columns:
 [benchmarks/README.md](../README.md#reading-a-table)). The g2o PCG rows
@@ -340,60 +340,60 @@ full-norm is relative to `arael LM f64` (the columns:
 notes below.
 
 ### M3500 (10500 parameters)
-| system          | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
-|-----------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    10.93 |   6(6) |    1.82 |      1.51 |     1.000 |        3.10 |    12.4 |   137.9130 |
-| arael LM f32    |    10.80 |   7(7) |    1.54 |      1.29 |     0.855 |        2.87 |     9.6 |   137.9200 |
-| factrs GN       |    40.57 |   6(6) |    6.76 |      6.06 |     4.007 |       11.53 |    20.5 |   137.9130 |
-| factrs LM       |    51.18 |   6(6) |    8.53 |      7.32 |     4.841 |       14.15 |    22.8 |   137.9130 |
-| factrs GN f32   |    58.37 |   9(9) |    6.49 |      5.88 |     3.888 |       11.51 |    17.4 |   137.9194 |
-| factrs LM f32   |    72.43 |   9(9) |    8.05 |      7.34 |     4.856 |       13.42 |    19.2 |   137.9194 |
-| ceres LM        |    34.54 |   6(6) |    5.76 |      4.83 |     3.197 |       11.74 |    22.3 |   137.9136 |
-| g2o LM          |    25.42 |   6(6) |    4.24 |      3.59 |     2.371 |        7.37 |    21.3 |   137.9136 |
-| g2o GN          |    23.86 |   6(6) |    3.98 |      3.36 |     2.224 |        7.06 |    21.0 |   137.9136 |
-| symforce LM     |    35.13 |   6(6) |    5.86 |      3.37 |     2.226 |       17.89 |    31.0 |   137.9136 |
-| symforce LM f32 |    34.07 |   6(6) |    5.68 |      3.17 |     2.094 |       17.60 |    28.0 |   137.9157 |
-| gtsam LM        |    96.57 |      6 |   16.09 |     16.05 |    10.616 |       16.76 |    86.9 |   137.9273 |
-| gtsam GN        |    79.26 |      6 |   13.21 |     12.97 |     8.574 |       13.72 |    85.4 |   137.9273 |
+| system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
+|-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
+| arael LM f64    |    10.68 |   6(6) |    1.78 |      1.61 | 0.1 |     1.000 |        2.96 |    12.7 |   137.9130 |
+| arael LM f32    |    10.72 |   7(7) |    1.53 |      1.38 | 0.2 |     0.856 |        2.69 |    10.0 |   137.9200 |
+| factrs GN       |    39.78 |   6(6) |    6.63 |      5.76 | 0.3 |     3.573 |       11.51 |    21.0 |   137.9130 |
+| factrs LM       |    50.78 |   6(6) |    8.46 |      7.59 | 0.3 |     4.709 |       14.06 |    23.8 |   137.9130 |
+| factrs GN f32   |    58.38 |   9(9) |    6.49 |      5.89 | 0.3 |     3.654 |       12.39 |    17.4 |   137.9194 |
+| factrs LM f32   |    72.66 |   9(9) |    8.07 |      7.53 | 0.3 |     4.670 |       13.27 |    18.3 |   137.9194 |
+| ceres LM        |    35.44 |   6(6) |    5.91 |      4.92 | 0.2 |     3.050 |       11.83 |    22.4 |   137.9136 |
+| g2o LM          |    26.29 |   6(6) |    4.38 |      3.92 | 0.3 |     2.429 |        7.68 |    21.3 |   137.9136 |
+| g2o GN          |    24.32 |   6(6) |    4.05 |      3.59 | 0.2 |     2.228 |        7.45 |    21.0 |   137.9136 |
+| symforce LM     |    35.47 |   6(6) |    5.91 |      3.61 | 0.3 |     2.235 |       18.10 |    31.0 |   137.9136 |
+| symforce LM f32 |    35.10 |   6(6) |    5.85 |      3.55 | 0.4 |     2.202 |       18.00 |    27.9 |   137.9157 |
+| gtsam LM        |    97.96 |      6 |   16.33 |     16.54 | 0.2 |    10.255 |       16.51 |    87.0 |   137.9273 |
+| gtsam GN        |    79.30 |      6 |   13.22 |     13.49 | 0.3 |     8.363 |       13.51 |    85.6 |   137.9273 |
 
 All 13 rows reach the common optimum, both precisions included.
 
 ### city10000 (30000 parameters)
-| system          | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
-|-----------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    65.66 |   7(7) |    9.38 |      8.74 |     1.000 |       14.40 |    33.7 |   511.9852 |
-| arael LM f32    |    52.33 |   6(7) |    7.48 |      6.69 |     0.765 |       12.62 |    23.0 |   511.9860 |
-| factrs GN       |   180.46 |   7(7) |   25.78 |     23.71 |     2.712 |       43.81 |    76.4 |   511.9852 |
-| factrs LM       |   223.58 |   7(7) |   31.94 |     28.59 |     3.270 |       49.61 |    74.9 |   511.9852 |
-| ceres LM        |   172.23 |   7(7) |   24.60 |     21.83 |     2.497 |       46.95 |    57.9 |   511.9880 |
-| g2o LM          |   141.99 |   7(7) |   20.28 |     18.19 |     2.081 |       33.07 |    55.6 |   511.9880 |
-| g2o GN          |   134.57 |   7(7) |   19.22 |     16.54 |     1.892 |       32.28 |    54.7 |   511.9880 |
-| symforce LM     |   217.99 |   7(7) |   31.14 |     22.12 |     2.530 |       90.63 |    98.9 |   511.9881 |
-| symforce LM f32 |   369.70 |  7(15) |   24.65 |         - |         - |           - |    87.3 |   511.9941 |
-| gtsam LM\*\*     |  4227.44 |     30 |  140.91 |     64.62 |     7.391 |       65.75 |   125.8 | 2386736.14 |
-| gtsam GN\*\*     |   219.18 |      4 |   54.80 |     54.16 |     6.195 |       56.66 |   120.0 |  247510639 |
+| system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
+|-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
+| arael LM f64    |    65.39 |   7(7) |    9.34 |      8.88 | 0.1 |     1.000 |       14.24 |    34.0 |   511.9852 |
+| arael LM f32    |    53.25 |   6(7) |    7.61 |      7.06 | 0.1 |     0.796 |       12.39 |    23.6 |   511.9860 |
+| factrs GN       |   176.27 |   7(7) |   25.18 |     23.66 | 0.9 |     2.666 |       47.78 |    77.0 |   511.9852 |
+| factrs LM       |   221.76 |   7(7) |   31.68 |     30.63 | 0.4 |     3.451 |       54.63 |    78.8 |   511.9852 |
+| ceres LM        |   174.17 |   7(7) |   24.88 |     22.20 | 0.2 |     2.501 |       47.57 |    57.9 |   511.9880 |
+| g2o LM          |   141.12 |   7(7) |   20.16 |     18.85 | 0.2 |     2.124 |       34.51 |    55.6 |   511.9880 |
+| g2o GN          |   134.08 |   7(7) |   19.15 |     17.91 | 0.2 |     2.018 |       32.50 |    54.7 |   511.9880 |
+| symforce LM     |   219.03 |   7(7) |   31.29 |     21.93 | 0.3 |     2.470 |       90.07 |    98.9 |   511.9881 |
+| symforce LM f32 |   373.63 |  7(15) |   24.91 |         - |   - |         - |           - |    87.3 |   511.9941 |
+| gtsam LM\*\*     |  4222.28 |     30 |  140.74 |     66.26 | 0.2 |     7.465 |       66.02 |   125.9 | 2386736.14 |
+| gtsam GN\*\*     |   218.80 |      4 |   54.70 |     56.23 | 0.2 |     6.335 |       55.67 |   120.2 |  247510639 |
 
-symforce f32 rejects a step inside its first iteration, so that iteration
-is not one iteration: neither it nor the full-iter derived from it is
-reported. factrs f32 does not run this dataset -- its Cholesky hits a
-non-positive pivot at 30000 parameters in single precision.
+symforce f32 rejects a step inside its first iteration, so neither that
+iteration nor a full-iter is reported. factrs f32 does not run this
+dataset -- its Cholesky hits a non-positive pivot at 30000 parameters in
+single precision.
 
 \*\* gtsam (batch) does not converge here.
 
 ### sphere2500 (3D, 15000 parameters)
-| system          | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
-|-----------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    86.61 |   6(6) |   14.43 |     14.43 |     1.000 |       15.69 |    36.0 |  1351.2157 |
-| arael LM f32    |    79.78 |   8(8) |    9.97 |      9.81 |     0.680 |       10.81 |    22.3 |  1351.3786 |
-| factrs GN       |   184.38 |   6(6) |   30.73 |     25.38 |     1.759 |       43.70 |    72.2 |  1351.2157 |
-| factrs LM       |   181.77 |   6(6) |   30.29 |     27.23 |     1.887 |       44.93 |    73.6 |  1351.2157 |
-| ceres LM        |   142.61 |   6(6) |   23.77 |     22.97 |     1.592 |       34.25 |    45.3 |  1351.2182 |
-| g2o LM          |   152.60 |   8(8) |   19.08 |     18.09 |     1.254 |       22.86 |    45.5 |  1351.2162 |
-| g2o GN\*\*       |   255.37 | 14(14) |   18.24 |     17.58 |     1.218 |       22.42 |    45.0 |  3053.9288 |
-| symforce LM     |   465.43 |   6(6) |   77.57 |     74.92 |     5.192 |       95.17 |    64.4 |  1351.2158 |
-| symforce LM f32 |   444.37 |   6(6) |   74.06 |     71.02 |     4.922 |       91.94 |    48.3 |  1351.3300 |
-| gtsam LM        |   178.09 |      6 |   29.68 |     29.66 |     2.056 |       29.15 |   109.6 |  1351.2988 |
-| gtsam GN        |   162.08 |      6 |   27.01 |     27.02 |     1.873 |       27.48 |   106.9 |  1351.2988 |
+| system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
+|-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
+| arael LM f64    |    88.62 |   6(6) |   14.77 |     15.05 | 0.1 |     1.000 |       16.11 |    36.3 |  1351.2157 |
+| arael LM f32    |    81.51 |   8(8) |   10.19 |     10.44 | 0.1 |     0.694 |       11.35 |    22.6 |  1351.3786 |
+| factrs GN       |   172.10 |   6(6) |   28.68 |     26.16 | 0.2 |     1.738 |       43.46 |    72.8 |  1351.2157 |
+| factrs LM       |   184.58 |   6(6) |   30.76 |     28.51 | 0.2 |     1.895 |       45.59 |    74.3 |  1351.2157 |
+| ceres LM        |   147.48 |   6(6) |   24.58 |     24.02 | 0.3 |     1.596 |       35.82 |    45.3 |  1351.2182 |
+| g2o LM          |   154.17 |   8(8) |   19.27 |     19.21 | 0.3 |     1.277 |       23.68 |    45.5 |  1351.2162 |
+| g2o GN\*\*       |   260.59 | 14(14) |   18.61 |     18.83 | 0.2 |     1.251 |       23.44 |    45.0 |  3053.9288 |
+| symforce LM     |   470.51 |   6(6) |   78.42 |     76.78 | 0.2 |     5.102 |       98.33 |    58.6 |  1351.2158 |
+| symforce LM f32 |   452.04 |   6(6) |   75.34 |     73.35 | 0.2 |     4.874 |       95.92 |    47.6 |  1351.3300 |
+| gtsam LM        |   178.95 |      6 |   29.83 |     30.42 | 0.2 |     2.022 |       30.94 |   109.6 |  1351.2988 |
+| gtsam GN        |   162.98 |      6 |   27.16 |     28.25 | 0.3 |     1.877 |       27.52 |   107.2 |  1351.2988 |
 
 factrs f32 does not run this dataset: its Cholesky hits a non-positive
 pivot (single precision loses positive definiteness at 15000 parameters,
@@ -409,29 +409,31 @@ step and the solve retries all the way down (12 accepted of 17 attempts,
 310 ms). See the initial-damping policy.
 
 ### parking-garage (3D, 9966 parameters)
-| system          | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
-|-----------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    13.58 |   4(4) |    3.39 |      3.07 |     1.000 |        4.09 |    24.6 |     1.2684 |
-| arael LM f32\*  |    13.98 |   5(5) |    2.80 |      2.61 |     0.849 |        3.48 |    16.7 |     1.2687 |
-| factrs GN       |   103.98 |   4(4) |   25.99 |     20.74 |     6.750 |       41.68 |    57.4 |     1.2684 |
-| factrs LM       |   115.77 |   4(4) |   28.94 |     23.32 |     7.588 |       46.60 |    63.4 |     1.2684 |
-| factrs GN f32\* |   173.30 |   6(6) |   28.88 |     26.15 |     8.511 |       47.77 |    44.8 |     1.2690 |
-| factrs LM f32\* |   221.06 |  5(12) |   18.42 |     27.83 |     9.058 |       51.19 |    51.6 |     1.2687 |
-| ceres LM        |    55.65 |   4(4) |   13.91 |     11.97 |     3.895 |       26.01 |    33.6 |     1.2696 |
-| g2o LM          |    32.27 |   4(4) |    8.07 |      6.32 |     2.058 |       12.25 |    34.5 |     1.2696 |
-| g2o GN          |    30.46 |   4(4) |    7.61 |      6.22 |     2.025 |       11.67 |    34.1 |     1.2696 |
-| symforce LM     |    56.77 |   4(4) |   14.19 |      9.45 |     3.076 |       28.26 |    52.6 |     1.2696 |
-| symforce LM f32\* |  54.77 |   4(4) |   13.69 |      8.95 |     2.913 |       27.32 |    40.3 |     1.2699 |
-| gtsam LM        |    89.47 |      6 |   14.91 |     14.80 |     4.817 |       15.43 |    91.5 |     1.2684 |
-| gtsam GN        |    52.21 |      4 |   13.05 |     13.11 |     4.268 |       13.12 |    90.1 |     1.2684 |
+| system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
+|-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
+| arael LM f64    |    13.23 |   4(4) |    3.31 |      3.18 | 0.2 |     1.000 |        3.90 |    25.0 |     1.2684 |
+| arael LM f32\*  |    13.96 |   5(5) |    2.79 |      2.74 | 0.2 |     0.862 |        3.39 |    17.0 |     1.2687 |
+| factrs GN       |   103.03 |   4(4) |   25.76 |     20.46 | 0.3 |     6.438 |       44.24 |    58.1 |     1.2684 |
+| factrs LM       |   114.55 |   4(4) |   28.64 |     22.75 | 0.4 |     7.159 |       47.79 |    64.1 |     1.2684 |
+| factrs GN f32\* |   178.08 |   6(6) |   29.68 |     25.86 | 0.3 |     8.138 |       51.27 |    44.2 |     1.2690 |
+| factrs LM f32\* |   224.11 |  5(12) |   18.68 |     28.57 | 0.3 |     8.990 |       53.17 |    51.5 |     1.2687 |
+| ceres LM        |    56.29 |   4(4) |   14.07 |     12.70 | 0.5 |     3.996 |       27.31 |    33.6 |     1.2696 |
+| g2o LM          |    32.54 |   4(4) |    8.13 |      7.04 | 0.2 |     2.215 |       12.95 |    34.4 |     1.2696 |
+| g2o GN          |    31.30 |   4(4) |    7.83 |      6.59 | 0.3 |     2.074 |       12.44 |    34.1 |     1.2696 |
+| symforce LM     |    58.38 |   4(4) |   14.59 |      9.83 | 0.2 |     3.094 |       29.61 |    52.9 |     1.2696 |
+| symforce LM f32\* |  55.84 |   4(4) |   13.96 |      9.57 | 0.2 |     3.012 |       28.80 |    39.0 |     1.2699 |
+| gtsam LM        |    91.92 |      6 |   15.32 |     15.60 | 0.3 |     4.909 |       15.63 |    91.6 |     1.2684 |
+| gtsam GN        |    53.17 |      4 |   13.29 |     13.48 | 0.2 |     4.244 |       13.56 |    90.2 |     1.2684 |
 
 \* the f32 rows reach the optimum cost to within 0.02-0.12% (well inside
 the cost gate) but sit 0.21-0.26 m from the f64 solution along the
 near-flat directions, outside the 5 cm geometric gate -- the expected
 single-precision floor on this dataset.
 
-Rebuilding the SymForce rows: build symforce from a source checkout
-(`pip install .` in its repo produces `build/temp.*/libsymforce_opt`),
-then configure with `-DSYMFORCE_DIR=<checkout>`. The generated factor
+Rebuilding the SymForce rows: apply `../cpp/symforce_iteration_times.patch`
+to a SymForce v0.11.0 source checkout (`git apply`; it lets the runner time
+each iteration of a solve), build it (`pip install .` in its repo produces
+`build/temp.*/libsymforce_opt`), then configure with
+`-DSYMFORCE_DIR=<checkout>`. The generated factor
 headers under `cpp/symforce_gen/` are committed; regenerate with
 `symforce_gen.py <output_dir>` after changing the residual.

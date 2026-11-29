@@ -12,57 +12,58 @@
 # Pure stdlib, no dependencies.
 
 # Per panel: (title, [ (label, full_iter_ms, first_iter_ms, kind) ]).
-# full-iter is one complete iteration (t(2 iters) - t(1 iter), setup cancelled).
-# first-iter is that same iteration plus the setup paid once. Their difference
-# is the setup, drawn faded. 2026-10-04, min of 128 rounds (64 at 900 poses).
+# full-iter is one complete iteration (the second iteration of the full solve,
+# median of the rounds). first-iter is one iteration plus the setup paid once.
+# Their difference is the setup, drawn faded. 2026-11-29, 128 rounds (64 at 900
+# poses).
 # kind: "arael" solid blue, "other" neutral, "arael*" adds a star to the value.
 # full_iter None -> italic text row (no clean first iteration to measure).
 PANELS = [
     ("60 poses, 24 planes (492 params)", [
-        ("arael (f32)", 0.09, 0.35, "arael"),
-        ("arael (f64)", 0.10, 0.37, "arael"),
-        ("SymForce (f32)", 0.16, 0.91, "other"),
-        ("SymForce (f64)", 0.18, 0.91, "other"),
-        ("Ceres", 0.38, 0.89, "other"),
-        ("GTSAM", 0.55, 0.65, "other"),
-        ("factrs", 0.62, 1.19, "other"),
-        ("g2o", 1.04, 1.13, "other"),
+        ("arael (f32)", 0.10, 0.35, "arael"),
+        ("arael (f64)", 0.11, 0.36, "arael"),
+        ("SymForce (f32)", 0.23, 0.89, "other"),
+        ("SymForce (f64)", 0.24, 0.90, "other"),
+        ("Ceres", 0.47, 0.94, "other"),
+        ("GTSAM", 0.62, 0.68, "other"),
+        ("factrs", 0.81, 1.19, "other"),
+        ("g2o", 1.11, 1.19, "other"),
     ]),
     ("120 poses, 45 planes (975 params)", [
-        ("arael (f32)", 0.17, 0.95, "arael"),
-        ("arael (f64)", 0.19, 0.99, "arael"),
-        ("SymForce (f32)", 0.32, 1.76, "other"),
-        ("SymForce (f64)", 0.40, 1.76, "other"),
-        ("Ceres", 0.77, 1.72, "other"),
-        ("GTSAM", 1.11, 1.26, "other"),
-        ("factrs", 1.27, 2.40, "other"),
-        ("g2o", 2.01, 2.16, "other"),
+        ("arael (f32)", 0.19, 0.93, "arael"),
+        ("arael (f64)", 0.22, 0.96, "arael"),
+        ("SymForce (f32)", 0.43, 1.76, "other"),
+        ("SymForce (f64)", 0.46, 1.80, "other"),
+        ("Ceres", 0.91, 1.86, "other"),
+        ("GTSAM", 1.20, 1.32, "other"),
+        ("factrs", 1.53, 2.44, "other"),
+        ("g2o", 2.12, 2.29, "other"),
     ]),
     ("300 poses, 114 planes (2442 params)", [
-        ("arael (f32)", 0.42, 2.44, "arael"),
-        ("arael (f64)", 0.55, 2.54, "arael"),
-        ("SymForce (f32)", 0.92, 4.59, "other"),
-        ("SymForce (f64)", 1.04, 4.69, "other"),
-        ("Ceres", 2.02, 4.52, "other"),
-        ("GTSAM", 2.91, 3.26, "other"),
-        ("factrs", 3.16, 6.50, "other"),
-        ("g2o", 5.06, 5.46, "other"),
+        ("arael (f32)", 0.48, 2.38, "arael"),
+        ("arael (f64)", 0.56, 2.48, "arael"),
+        ("SymForce (f32)", 1.12, 4.74, "other"),
+        ("SymForce (f64)", 1.18, 4.85, "other"),
+        ("Ceres", 2.35, 4.90, "other"),
+        ("GTSAM", 3.12, 3.40, "other"),
+        ("factrs", 3.43, 6.54, "other"),
+        ("g2o", 5.40, 5.87, "other"),
     ]),
     ("900 poses, 339 planes (7317 params)", [
-        ("arael (f32)", 1.40, 7.39, "arael*"),
-        ("arael (f64)", 1.59, 7.85, "arael"),
-        ("SymForce (f32)", 3.05, 15.23, "other"),
-        ("SymForce (f64)", 3.55, 15.34, "other"),
-        ("Ceres", 6.50, 13.74, "other"),
-        ("GTSAM", 8.92, 54.74, "other"),
-        ("g2o", 15.23, 16.43, "other"),
+        ("arael (f32)", 1.46, 7.33, "arael*"),
+        ("arael (f64)", 1.70, 7.60, "arael"),
+        ("SymForce (f32)", 3.52, 15.46, "other"),
+        ("SymForce (f64)", 3.70, 16.38, "other"),
+        ("Ceres", 7.10, 15.09, "other"),
+        ("g2o", 16.15, 17.64, "other"),
+        ("GTSAM", None, None, "other"),
         ("factrs", None, None, "other"),
     ]),
 ]
 
 # (x_max, tick) per panel, in PANELS order. The panels do not share a scale:
 # the scene grows 15x across them, so one scale would flatten the small ones.
-AXES = [(1.5, 0.5), (3.0, 1.0), (7.5, 2.5), (60.0, 20.0)]
+AXES = [(1.5, 0.5), (3.0, 1.0), (7.5, 2.5), (20.0, 5.0)]
 
 # What a row with no full-iter says instead of a bar. The harness reports
 # full-iter only when the first iteration was a single accepted step.

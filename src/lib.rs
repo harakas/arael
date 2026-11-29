@@ -76,16 +76,15 @@
 //! # Benchmarks
 //!
 //! <picture>
-//!   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.9.0/pgo-dark.svg">
-//!   <img alt="2x2 bar charts of per-iteration solve time on the M3500, city10000, sphere2500 and parking-garage pose graphs, comparing arael in f32 and f64 against g2o, Ceres, SymForce, factrs and GTSAM" src="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.9.0/pgo-light.svg">
+//!   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/pgo-dark.svg">
+//!   <img alt="2x2 bar charts of per-iteration solve time on the M3500, city10000, sphere2500 and parking-garage pose graphs, comparing arael in f32 and f64 against g2o, Ceres, SymForce, factrs and GTSAM" src="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/pgo-light.svg">
 //! </picture>
 //!
 //! Time per iteration on the four canonical pose-graph datasets, 2D and
 //! 3D. One iteration is one linearize + assemble + factorize + solve over
 //! the identical validated cost function -- the same work in every system,
-//! independent of each solver's damping schedule -- measured as the
-//! difference between a two-iteration and a one-iteration solve, so the
-//! one-time setup cancels out.
+//! independent of each solver's damping schedule -- timed as the second
+//! iteration of a solve, after the one-time setup is paid.
 //!
 //! Full methodology, the initial-damping policy, and the cross-system
 //! validation harness:
