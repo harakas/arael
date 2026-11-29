@@ -2355,6 +2355,7 @@ const PAR_MIN_SOLVE: usize = if cfg!(test) { 1 << 10 } else { 1 << 19 };
 /// How many runs of rows a product of `m` rows and `per_row` scalars of
 /// work per row goes in: one unless it pays for a dispatch, then up to
 /// `threads`, each run at least 64 rows.
+#[inline(always)]
 fn row_runs(m: usize, per_row: usize, threads: usize) -> usize {
     if threads <= 1 || m * per_row < PAR_MIN_SOLVE {
         return 1;
@@ -2371,6 +2372,7 @@ fn row_runs(m: usize, per_row: usize, threads: usize) -> usize {
 ///
 /// `dst` must be writable over the strided `m x k` range and alias
 /// neither `a` nor `b`.
+#[inline(always)]
 unsafe fn product_by_rows<T: SchurReal>(
     dst: SharedMut<T>,
     ld: usize,
@@ -2382,7 +2384,13 @@ unsafe fn product_by_rows<T: SchurReal>(
 ) {
     let (m, k) = (a.nrows(), b.ncols());
     let nt = row_runs(m, a.ncols() * k, threads);
-    let run = |t: usize| {
+    if nt <= 1 {
+        // SAFETY: the m x k block the caller vouches for.
+        let d = unsafe { faer::MatMut::from_raw_parts_mut(dst.ptr(), m, k, 1, ld as isize) };
+        faer::linalg::matmul::matmul(d, accum, a, b, alpha, faer::Par::Seq);
+        return;
+    }
+    crate::pool::run(nt, &|t| {
         let (r0, r1) = (m * t / nt, m * (t + 1) / nt);
         if r1 > r0 {
             // SAFETY: rows r0..r1 of dst, disjoint between the runs.
@@ -2391,12 +2399,7 @@ unsafe fn product_by_rows<T: SchurReal>(
             };
             faer::linalg::matmul::matmul(d, accum, a.subrows(r0, r1 - r0), b, alpha, faer::Par::Seq);
         }
-    };
-    if nt > 1 {
-        crate::pool::run(nt, &run);
-    } else {
-        run(0);
-    }
+    });
 }
 
 /// `dst -= a^T * src` for `a` of `m` rows and `q` columns, `src` of `m`
@@ -2409,6 +2412,7 @@ unsafe fn product_by_rows<T: SchurReal>(
 ///
 /// `dst` must be writable over the strided `q x k` range and alias
 /// neither `a` nor `src`.
+#[inline(always)]
 unsafe fn sub_transposed_product<T: SchurReal>(
     dst: SharedMut<T>,
     ld: usize,
@@ -2480,6 +2484,7 @@ unsafe fn sub_transposed_product<T: SchurReal>(
 /// one contiguous run, `part` the top's rows when `split` is inside the
 /// pattern.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 unsafe fn forward_supernode<T: SchurReal>(
     sym: &SupernodalSymbolic,
     factor: &[T],
@@ -2571,28 +2576,29 @@ unsafe fn forward_supernode<T: SchurReal>(
                 threads,
             )
         };
-        for (e, &blk) in pat.iter().enumerate() {
-            let dr = sym.supernode_pattern_rows(s)[e] as usize - q;
+        let rows = sym.supernode_pattern_rows(s);
+        for (e, (&blk, &row)) in core::iter::zip(pat, rows).enumerate() {
+            let dr = row as usize - q;
             let blk = blk as usize;
             let w = (sym.sc_start[blk + 1] - sym.sc_start[blk]) as usize;
             if e < split {
                 let dst = sym.sc_start[blk] as usize;
                 for c in 0..k {
-                    for r in 0..w {
-                        // SAFETY: a pattern row before split, this
-                        // supernode's to write.
-                        unsafe {
-                            let p = xp.add(c * n + dst + r);
-                            *p -= tmp[c * m + dr + r];
-                        }
+                    let t = &tmp[c * m + dr..c * m + dr + w];
+                    // SAFETY: a pattern row before split, this
+                    // supernode's to write.
+                    let xs = unsafe { core::slice::from_raw_parts_mut(xp.add(c * n + dst), w) };
+                    for (xi, ti) in core::iter::zip(xs, t) {
+                        *xi -= *ti;
                     }
                 }
             } else {
                 let dst = top.offset(sym, blk);
                 for c in 0..k {
-                    for r in 0..w {
-                        let p = &mut part[c * top.rows + dst + r];
-                        *p -= tmp[c * m + dr + r];
+                    let t = &tmp[c * m + dr..c * m + dr + w];
+                    let ps = &mut part[c * top.rows + dst..c * top.rows + dst + w];
+                    for (pi, ti) in core::iter::zip(ps, t) {
+                        *pi -= *ti;
                     }
                 }
             }
@@ -2611,6 +2617,7 @@ unsafe fn forward_supernode<T: SchurReal>(
 /// runs, and the rows of its pattern must be final. `tmp` must hold
 /// `(h - q) * k` scalars when the pattern is not one contiguous run.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 unsafe fn backward_supernode<T: SchurReal>(
     sym: &SupernodalSymbolic,
     factor: &[T],
@@ -2642,15 +2649,16 @@ unsafe fn backward_supernode<T: SchurReal>(
                 sub_transposed_product(SharedMut(xp.add(c0)), n, bot, xseg, red, threads);
             }
         } else {
-            for (e, &blk) in sym.supernode_pattern(s).iter().enumerate() {
-                let dr = sym.supernode_pattern_rows(s)[e] as usize - q;
-                let w = (sym.sc_start[blk as usize + 1] - sym.sc_start[blk as usize]) as usize;
-                let src = sym.sc_start[blk as usize] as usize;
+            let rows = sym.supernode_pattern_rows(s);
+            for (&blk, &row) in core::iter::zip(sym.supernode_pattern(s), rows) {
+                let dr = row as usize - q;
+                let blk = blk as usize;
+                let w = (sym.sc_start[blk + 1] - sym.sc_start[blk]) as usize;
+                let src = sym.sc_start[blk] as usize;
                 for c in 0..k {
-                    for r in 0..w {
-                        // SAFETY: a pattern row, final and only read.
-                        tmp[c * m + dr + r] = unsafe { *xp.add(c * n + src + r) };
-                    }
+                    // SAFETY: a pattern row, final and only read.
+                    let xs = unsafe { core::slice::from_raw_parts(xp.add(c * n + src), w) };
+                    tmp[c * m + dr..c * m + dr + w].copy_from_slice(xs);
                 }
             }
             // SAFETY: tmp is a separate allocation from x.
