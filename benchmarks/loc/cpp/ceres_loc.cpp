@@ -14,6 +14,7 @@
 // not written.
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_ceres.h"
 
 #include <ceres/ceres.h>
 #include <ceres/covariance.h>
@@ -207,6 +208,7 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
 
     ceres::Solver::Summary summary;
+    bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
     if (pose_out) *pose_out = poses;
     // Count linear solves (factorizations), the unit the parenthesised total
@@ -215,10 +217,12 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     // detecting solve. num_linear_solves is the true total; num_unsuccessful_steps
     // are the ones that did not reduce cost.
     const int accepted = summary.num_linear_solves - summary.num_unsuccessful_steps;
-    return bench::Result{summary.total_time_in_seconds * 1e3,
+    bench::Result result{summary.total_time_in_seconds * 1e3,
                          accepted,
                          accepted + summary.num_unsuccessful_steps,
                          2.0 * summary.initial_cost};
+    result.iters = iterations.take();
+    return result;
 }
 
 // Covariance timing: for each N, the cold cost of Covariance::Compute over N

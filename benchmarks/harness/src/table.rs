@@ -1,4 +1,5 @@
-// The results table: one cell per system, minimized over interleaved rounds,
+// The results table: one cell per system, its solve time minimized over
+// interleaved rounds, its first and its complete iteration their medians,
 // validated against the common optimum, printed.
 //
 // A benchmark differs in what a solution IS (2D poses, SE3 poses, poses plus
@@ -9,23 +10,32 @@
 
 use std::collections::BTreeSet;
 
-use crate::probe::fmt_ms;
+use crate::probe::{fmt_ms, Iteration};
 
 /// What one system's run reports.
 pub struct Row<S> {
     pub solve_ms: f64,
-    /// One iteration plus the setup the later ones do not pay again. NaN when
-    /// that iteration was not one clean accepted step -- see
+    /// t(1 iteration): a solve capped at one iteration. NaN when that
+    /// iteration was not one clean accepted step -- see
     /// [`crate::probe::first_iter_ms`].
-    pub first_iter_ms: f64,
+    pub probe_first_ms: f64,
     /// Attempts: accepted steps plus damping retries, each of which costs a
     /// factorization.
     pub iterations: usize,
     /// Accepted steps, where the system reports them apart from attempts.
     pub accepted: Option<usize>,
-    /// t(2 iterations). The table prints its difference against t(1); `None`
-    /// when the pair cannot be differenced.
+    /// t(2 iterations); `None` when the pair cannot be differenced.
     pub full_ms: Option<f64>,
+    /// Every iteration of the full solve, timed from inside it; empty for a
+    /// runner without an iteration hook.
+    pub iters: Vec<Iteration>,
+    /// One complete iteration as each round measured it
+    /// ([`Self::round_iter_ms`]). The table fills it as it records the
+    /// rounds; a row as a runner hands it over has none.
+    pub iter_rounds: Vec<f64>,
+    /// The first iteration as each round measured it
+    /// ([`Self::round_first_ms`]), filled like `iter_rounds`.
+    pub first_rounds: Vec<f64>,
     /// Peak resident set, measured in a process of its own -- VmHWM is a
     /// process-wide high-water mark, so solvers sharing a process contaminate
     /// each other's peak.
@@ -46,13 +56,16 @@ pub struct Row<S> {
 
 impl<S> Row<S> {
     /// A system that reports only its outer iteration count.
-    pub fn new(solve_ms: f64, first_iter_ms: f64, iterations: usize, solution: S) -> Self {
+    pub fn new(solve_ms: f64, probe_first_ms: f64, iterations: usize, solution: S) -> Self {
         Row {
             solve_ms,
-            first_iter_ms,
+            probe_first_ms,
             iterations,
             accepted: None,
             full_ms: None,
+            iters: Vec::new(),
+            iter_rounds: Vec::new(),
+            first_rounds: Vec::new(),
             peak_mb: None,
             inexact: false,
             report: None,
@@ -88,18 +101,85 @@ impl<S> Row<S> {
         self
     }
 
-    /// What one COMPLETE iteration cost: `t(2 iterations) - t(1 iteration)`.
-    /// `None` where the pair cannot be differenced -- no `t(2)`, or a first
-    /// iteration that was not one clean accepted step, which leaves nothing
-    /// meaningful to subtract -- and `None` for an inexact route, whose
-    /// iterations are not equal-cost ([`Self::inexact`]).
+    pub fn iters(mut self, iters: Vec<Iteration>) -> Self {
+        self.iters = iters;
+        self
+    }
+
+    /// One complete iteration as this round measured it.
+    ///
+    /// From the full solve's iteration times where the runner has them: the
+    /// median of `span` iterations from the second on
+    /// ([`crate::probe::iteration_ms`]), `None` when the first two were not
+    /// both clean. Otherwise the probes' `t(2 iterations) - t(1 iteration)`,
+    /// `None` where the pair cannot be differenced: no `t(2)`, or a first
+    /// iteration that was not one clean accepted step.
+    fn round_iter_ms(&self, span: usize) -> Option<f64> {
+        if !self.iters.is_empty() {
+            return crate::probe::iteration_ms(&self.iters, span);
+        }
+        match self.full_ms {
+            Some(two) if self.probe_first_ms.is_finite() => Some(two - self.probe_first_ms),
+            _ => None,
+        }
+    }
+
+    /// What one COMPLETE iteration cost: the round's figure
+    /// ([`Self::round_iter_ms`], the second iteration alone), and over the
+    /// rounds a table recorded the median of theirs. A median does not
+    /// depend on how many rounds there were -- a difference of two minima
+    /// over the rounds does, each minimum falling at its own pace as rounds
+    /// are added.
+    ///
+    /// `None` where no round has a figure, where it is not above zero -- a
+    /// pair that does not difference is not a small number, it is no
+    /// number -- and for an inexact route, whose iterations are not
+    /// equal-cost ([`Self::inexact`]).
     pub fn full_iter_ms(&self) -> Option<f64> {
         if self.inexact {
             return None;
         }
-        match self.full_ms {
-            Some(two) if two > self.first_iter_ms => Some(two - self.first_iter_ms),
-            _ => None,
+        let ms = if self.iter_rounds.is_empty() {
+            self.round_iter_ms(1)?
+        } else {
+            crate::probe::median(&self.iter_rounds)
+        };
+        (ms > 0.0).then_some(ms)
+    }
+
+    /// The standard error of [`Self::full_iter_ms`] as a fraction of it, from
+    /// the spread of the rounds' differences
+    /// ([`crate::probe::median_error`]). `None` without a full-iter, or with
+    /// too few rounds to tell.
+    pub fn full_iter_error(&self) -> Option<f64> {
+        let ms = self.full_iter_ms()?;
+        crate::probe::median_error(&self.iter_rounds).map(|e| e / ms)
+    }
+
+    /// The first iteration as this round measured it: one iteration plus the
+    /// setup the later ones do not pay again.
+    ///
+    /// The first of the full solve's iteration times where the runner has
+    /// them, `None` when it was not clean. Otherwise the one-iteration
+    /// probe's time, `None` when that is NaN.
+    fn round_first_ms(&self) -> Option<f64> {
+        match self.iters.first() {
+            Some(first) => first.clean.then_some(first.ms),
+            None => self.probe_first_ms.is_finite().then_some(self.probe_first_ms),
+        }
+    }
+
+    /// What the FIRST iteration cost: the round's figure
+    /// ([`Self::round_first_ms`]), and over the rounds a table recorded the
+    /// median of theirs. It is taken like [`Self::full_iter_ms`], from the
+    /// same solves, so their difference is the setup.
+    ///
+    /// `None` where no round has a figure.
+    pub fn first_iter_ms(&self) -> Option<f64> {
+        if self.first_rounds.is_empty() {
+            self.round_first_ms()
+        } else {
+            Some(crate::probe::median(&self.first_rounds))
         }
     }
 
@@ -149,6 +229,22 @@ pub trait Geometry {
     const QUALITY_HEAD: &'static str = "quality";
 }
 
+/// One round of one row for BENCH_ITER_DUMP: the probes' times, the full
+/// solve's, and each of its iterations in milliseconds, an `r` after one
+/// that was not clean.
+///
+/// ```text
+/// ITERS arael LM f64 | t1 7.4489 | t2 9.0213 | solve 15.6836 | 7.3102 1.6411 1.6660 1.7050r 1.6480
+/// ```
+fn iter_dump_line<S>(label: &str, row: &Row<S>) -> String {
+    let ms = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or("-".to_string(), |v| format!("{:.4}", v));
+    let iters: Vec<String> = row.iters.iter()
+        .map(|i| format!("{:.4}{}", i.ms, if i.clean { "" } else { "r" }))
+        .collect();
+    format!("ITERS {} | t1 {} | t2 {} | solve {:.4} | {}",
+        label, ms(Some(row.probe_first_ms)), ms(row.full_ms), row.solve_ms, iters.join(" "))
+}
+
 pub struct Table<'a, G: Geometry> {
     geometry: &'a G,
     cells: Vec<(String, Row<G::Solution>, f64)>, // label, row, cost
@@ -167,9 +263,14 @@ pub struct Table<'a, G: Geometry> {
     /// reference, and the first one recorded is not always it. No reference,
     /// no column.
     reference: Option<String>,
+    /// How many iterations of a full solve, from the second on, a round's
+    /// full-iter is the median of.
+    iter_span: usize,
 }
 
 impl<'a, G: Geometry> Table<'a, G> {
+    /// An empty table; the iteration span is BENCH_ITER_SPAN's
+    /// ([`crate::env::iter_span`]).
     pub fn new(geometry: &'a G) -> Self {
         Table {
             geometry,
@@ -178,7 +279,16 @@ impl<'a, G: Geometry> Table<'a, G> {
             order: Vec::new(),
             notes: BTreeSet::new(),
             reference: None,
+            iter_span: crate::env::iter_span(),
         }
+    }
+
+    /// Take a round's full-iter over `span` iterations of its full solve,
+    /// from the second on, instead of BENCH_ITER_SPAN's count.
+    pub fn with_iter_span(mut self, span: usize) -> Self {
+        assert!(span >= 1, "an iteration span of at least 1");
+        self.iter_span = span;
+        self
     }
 
     /// Normalize `full-iter` against this row: it reads 1.000 and every other
@@ -241,12 +351,21 @@ impl<'a, G: Geometry> Table<'a, G> {
         }
     }
 
-    /// Record one round of one system. Times are the minimum over rounds --
-    /// contention only ever slows a run down.
-    pub fn record(&mut self, label: &str, row: Row<G::Solution>) {
+    /// Record one round of one system. The solve time is the minimum over
+    /// rounds -- contention only ever slows a run down. The first and the
+    /// complete iteration are each round's, kept for their medians
+    /// ([`Row::first_iter_ms`], [`Row::full_iter_ms`]).
+    pub fn record(&mut self, label: &str, mut row: Row<G::Solution>) {
         self.note_order(label);
         let cost = self.geometry.cost(&row.solution);
+        let round_iter = row.round_iter_ms(self.iter_span);
+        let round_first = row.round_first_ms();
+        if crate::env::iter_dump() {
+            eprintln!("{}", iter_dump_line(label, &row));
+        }
         if let Some((_, prev, _)) = self.cells.iter_mut().find(|(l, _, _)| l == label) {
+            prev.iter_rounds.extend(round_iter);
+            prev.first_rounds.extend(round_first);
             // The report goes with the solve time it describes.
             if row.solve_ms < prev.solve_ms {
                 prev.report = row.report;
@@ -256,16 +375,16 @@ impl<'a, G: Geometry> Table<'a, G> {
                 prev.gpu = row.gpu;
             }
             prev.solve_ms = prev.solve_ms.min(row.solve_ms);
-            prev.first_iter_ms = prev.first_iter_ms.min(row.first_iter_ms);
-            // t(2) must be minimized over rounds like t(1) is: full-iter is their
-            // difference, and mixing a single sample with a minimum biases it
-            // (badly enough to go negative).
+            prev.probe_first_ms = prev.probe_first_ms.min(row.probe_first_ms);
+            // The fastest t(2), as probe_first_ms is the fastest t(1).
             prev.full_ms = match (prev.full_ms, row.full_ms) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
             prev.peak_mb = prev.peak_mb.or(row.peak_mb);
         } else {
+            row.iter_rounds.extend(round_iter);
+            row.first_rounds.extend(round_first);
             self.cells.push((label.to_string(), row, cost));
         }
     }
@@ -325,19 +444,20 @@ impl<'a, G: Geometry> Table<'a, G> {
         };
         // ms/iter divides the whole solve by every ATTEMPT, so it carries the
         // one-time setup amortized over however many iterations the solver took.
-        // full-iter is what one COMPLETE iteration costs: min t(2 iters) - min
-        // t(1 iter), the minima taken before the subtraction so a noisy pair
-        // cannot difference into nonsense. It is blank where t(1) was not one
-        // clean accepted iteration.
-        println!("\n{:<w$} {:>10} {:>9} {:>10} {:>10}{} {:>12}{} {:>14}{}",
-            "system", "total ms", "iters", "ms/iter", "full-iter", norm_head,
+        // full-iter is what one COMPLETE iteration costs: the median over the
+        // rounds of the full solve's second iteration. It is blank where the
+        // first two iterations were not each one clean accepted step.
+        // +-% is its standard error, in percent of it. 1st-iter is the median
+        // of the same solves' first iteration, blank where that was not clean.
+        println!("\n{:<w$} {:>10} {:>9} {:>10} {:>10} {:>5}{} {:>12}{} {:>14}{}",
+            "system", "total ms", "iters", "ms/iter", "full-iter", "+-%", norm_head,
             "1st-iter ms", mem_head, "final cost", q_head, w = w);
         for label in &self.order {
             if let Some((_, why)) = self.failed.iter().find(|(l, _)| l == label) {
                 let mem = if any_mem { format!("{:>9}", "-") } else { String::new() };
                 let norm = if reference.is_some() { format!(" {:>10}", "-") } else { String::new() };
-                println!("{:<w$} {:>10} {:>9} {:>10} {:>10}{} {:>12}{} {:>14}{}  <- {}",
-                    label, "-", "-", "-", "-", norm, "-", mem, "-", q_cell("-"), why, w = w);
+                println!("{:<w$} {:>10} {:>9} {:>10} {:>10} {:>5}{} {:>12}{} {:>14}{}  <- {}",
+                    label, "-", "-", "-", "-", "-", norm, "-", mem, "-", q_cell("-"), why, w = w);
                 continue;
             }
             let (i, (_, row, cost)) = self.cells.iter().enumerate().find(|(_, (l, _, _))| l == label)
@@ -350,6 +470,10 @@ impl<'a, G: Geometry> Table<'a, G> {
             };
             let full = match row.full_iter_ms() {
                 Some(ms) => format!("{:.2}", ms),
+                None => "-".to_string(),
+            };
+            let error = match row.full_iter_error() {
+                Some(e) => format!("{:.1}", 100.0 * e),
                 None => "-".to_string(),
             };
             // A row with no full-iter has nothing to normalize, so it reads
@@ -379,10 +503,10 @@ impl<'a, G: Geometry> Table<'a, G> {
             } else {
                 String::new()
             };
-            println!("{:<w$} {:>10.2} {:>9} {:>10.2} {:>10}{} {:>12}{} {:>14.4}{}{}",
+            println!("{:<w$} {:>10.2} {:>9} {:>10.2} {:>10} {:>5}{} {:>12}{} {:>14.4}{}{}",
                 label, row.solve_ms, iters,
                 row.solve_ms / row.iterations.max(1) as f64,
-                full, norm, fmt_ms(row.first_iter_ms), mem, cost, q, miss, w = w);
+                full, error, norm, fmt_ms(row.first_iter_ms().unwrap_or(f64::NAN)), mem, cost, q, miss, w = w);
             if let Some(gpu) = &row.gpu {
                 println!("    gpu: {}", gpu);
             }
@@ -453,6 +577,154 @@ mod tests {
     fn an_inexact_route_has_no_full_iter() {
         assert_eq!(row(10.0, Some(18.0)).inexact(true).full_iter_ms(), None);
         assert_eq!(row(10.0, Some(18.0)).inexact(false).full_iter_ms(), Some(8.0));
+    }
+
+    /// Over the rounds full-iter is the median of each round's own
+    /// t(2) - t(1), not the fastest t(2) minus the fastest t(1), which here
+    /// come from different rounds; 1st-iter is the median of the rounds' t(1).
+    #[test]
+    fn full_iter_is_the_median_of_the_rounds_differences() {
+        let g = Scalar;
+        let mut t = Table::new(&g);
+        t.record("arael LM f64", row(10.0, Some(12.0)));
+        t.record("arael LM f64", row(9.0, Some(12.5)));
+        t.record("arael LM f64", row(10.25, Some(12.0)));
+        let (_, cell, _) = &t.cells[0];
+        assert_eq!(cell.iter_rounds, [2.0, 3.5, 1.75]);
+        assert_eq!(cell.full_iter_ms(), Some(2.0));
+        assert_eq!((cell.probe_first_ms, cell.full_ms), (9.0, Some(12.0)));
+        assert_eq!(cell.first_iter_ms(), Some(10.0));
+    }
+
+    /// A round without a pair that differences -- no t(2), or a first
+    /// iteration that was not clean -- adds nothing; a round whose
+    /// difference came out below zero is a sample like the others; and a
+    /// median that is not above zero is no full-iter.
+    #[test]
+    fn rounds_that_do_not_difference_are_left_out() {
+        let g = Scalar;
+        let mut t = Table::new(&g);
+        t.record("ceres LM", row(f64::NAN, Some(18.0)));
+        t.record("ceres LM", row(10.0, None));
+        t.record("ceres LM", row(10.0, Some(18.0)));
+        assert_eq!(t.cells[0].1.iter_rounds, [8.0]);
+        assert_eq!(t.cells[0].1.full_iter_ms(), Some(8.0));
+
+        t.record("g2o LM", row(10.0, Some(9.0)));
+        t.record("g2o LM", row(10.0, Some(12.0)));
+        t.record("g2o LM", row(10.0, Some(13.0)));
+        assert_eq!(t.cells[1].1.iter_rounds, [-1.0, 2.0, 3.0]);
+        assert_eq!(t.cells[1].1.full_iter_ms(), Some(2.0));
+
+        t.record("gtsam LM", row(10.0, Some(9.0)));
+        t.record("gtsam LM", row(10.0, Some(10.0)));
+        assert_eq!(t.cells[2].1.full_iter_ms(), None);
+    }
+
+    /// The error of full-iter is the standard error of the rounds' median as
+    /// a fraction of it, and there is none from a few rounds or without a
+    /// full-iter.
+    #[test]
+    fn full_iter_error_is_relative_and_needs_rounds() {
+        let g = Scalar;
+        let mut t = Table::new(&g);
+        for two in [11.0, 12.0, 13.0] {
+            t.record("arael LM f64", row(10.0, Some(two)));
+        }
+        assert_eq!(t.cells[0].1.full_iter_error(), None);
+        for two in [14.0, 15.0] {
+            t.record("arael LM f64", row(10.0, Some(two)));
+        }
+        // differences 1 2 3 4 5: median 3, median deviation 1
+        let e = t.cells[0].1.full_iter_error().unwrap();
+        assert!((e - 1.2533 * 1.4826 / 5f64.sqrt() / 3.0).abs() < 1e-12, "{e}");
+
+        for _ in 0..5 {
+            t.record("g2o PCG", row(10.0, Some(12.0)).inexact(true));
+        }
+        assert_eq!(t.cells[1].1.full_iter_error(), None);
+    }
+
+    /// A round with iteration times for its full solve; the probes read
+    /// t(1) = 10 and t(2) = 18.
+    fn timed_row(iters: &[(f64, bool)]) -> Row<f64> {
+        row(10.0, Some(18.0)).iters(iters.iter().map(|&(ms, clean)| Iteration { ms, clean }).collect())
+    }
+
+    /// A row with iteration times takes its full-iter from them -- the
+    /// second iteration, or the median of the span from the second on --
+    /// and not from the probes' difference, which here is 8.
+    #[test]
+    fn iteration_times_come_before_the_probes() {
+        let g = Scalar;
+        let rounds = [
+            [(9.0, true), (2.0, true), (4.0, true), (3.0, true)],
+            [(9.0, true), (5.0, true), (1.0, true), (3.0, true)],
+            [(9.0, true), (3.0, true), (5.0, true), (7.0, true)],
+        ];
+        let mut second = Table::new(&g).with_iter_span(1);
+        let mut three = Table::new(&g).with_iter_span(3);
+        for r in &rounds {
+            second.record("arael LM f64", timed_row(r));
+            three.record("arael LM f64", timed_row(r));
+        }
+        assert_eq!(second.cells[0].1.iter_rounds, [2.0, 5.0, 3.0]);
+        assert_eq!(second.cells[0].1.full_iter_ms(), Some(3.0));
+        assert_eq!(three.cells[0].1.iter_rounds, [3.0, 3.0, 5.0]);
+        assert_eq!(three.cells[0].1.full_iter_ms(), Some(3.0));
+    }
+
+    /// A row with iteration times whose second iteration retried has no
+    /// full-iter, whatever its probes read.
+    #[test]
+    fn a_retry_in_the_measured_iterations_leaves_no_full_iter() {
+        let g = Scalar;
+        let mut t = Table::new(&g).with_iter_span(1);
+        t.record("ceres LM", timed_row(&[(9.0, true), (6.0, false), (2.0, true)]));
+        assert_eq!(t.cells[0].1.iter_rounds, [] as [f64; 0]);
+        assert_eq!(t.cells[0].1.full_iter_ms(), None);
+    }
+
+    /// A row with iteration times takes its 1st-iter from them -- the median
+    /// over the rounds of the full solve's first iteration -- and not from
+    /// the one-iteration probe, which here reads 10.
+    #[test]
+    fn first_iter_is_the_median_of_the_rounds_first_iterations() {
+        let g = Scalar;
+        let mut t = Table::new(&g);
+        for first in [9.0, 7.0, 8.0] {
+            t.record("arael LM f64", timed_row(&[(first, true), (2.0, true)]));
+        }
+        assert_eq!(t.cells[0].1.first_rounds, [9.0, 7.0, 8.0]);
+        assert_eq!(t.cells[0].1.first_iter_ms(), Some(8.0));
+    }
+
+    /// A first iteration that retried is no 1st-iter, whatever the probe
+    /// read. A row without iteration times takes the median of its probes,
+    /// and has none where the probe gave no number.
+    #[test]
+    fn a_retry_in_the_first_iteration_leaves_no_first_iter() {
+        let g = Scalar;
+        let mut t = Table::new(&g);
+        t.record("factrs LM", timed_row(&[(9.0, false), (2.0, true)]));
+        for one in [10.0, 12.0, 11.0] {
+            t.record("tiny LM", row(one, Some(18.0)));
+        }
+        t.record("gtsam LM", Row::new(20.0, f64::NAN, 2, 1.0));
+        assert_eq!(t.cells[0].1.first_iter_ms(), None);
+        assert_eq!(t.cells[1].1.first_iter_ms(), Some(11.0));
+        assert_eq!(t.cells[2].1.first_iter_ms(), None);
+    }
+
+    /// The dump line lists the probes, the solve and every iteration, an
+    /// `r` after one that was not clean, and a dash for a probe that gave
+    /// no number.
+    #[test]
+    fn the_dump_line_lists_every_iteration() {
+        let line = iter_dump_line("ceres LM", &timed_row(&[(9.5, true), (6.0, false), (2.25, true)]));
+        assert_eq!(line, "ITERS ceres LM | t1 10.0000 | t2 18.0000 | solve 20.0000 | 9.5000 6.0000r 2.2500");
+        let line = iter_dump_line("gtsam LM", &Row::new(20.0, f64::NAN, 2, 1.0));
+        assert_eq!(line, "ITERS gtsam LM | t1 - | t2 - | solve 20.0000 | ");
     }
 
     /// Over the rounds a row keeps the report of the round its solve time

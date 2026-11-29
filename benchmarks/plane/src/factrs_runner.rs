@@ -276,6 +276,7 @@ pub fn run(raw: &RawScene) -> bench_harness::table::Row<crate::scene::Solution> 
         // draw.
         let (graph, init) = build(raw);
         let before = counts();
+        let start = std::time::Instant::now();
         let (ms, result) = bench_harness::solver::timed(|| {
             let params = LevenParams {
                 base: BaseOptParams {
@@ -305,6 +306,7 @@ pub fn run(raw: &RawScene) -> bench_harness::table::Row<crate::scene::Solution> 
             ms,
             accepted,
             attempts,
+            iters: bench_harness::factrs::iterations_since(start, before),
             solution: extract(raw, &values),
         }
     })

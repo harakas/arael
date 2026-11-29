@@ -47,11 +47,12 @@ def probe(make_opt, max_iterations):
     return best, iterations
 
 
-def protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations):
+def protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations, iters):
     """The benchmark's stdout protocol line. GTSAM counts an LM iteration only
     once a step is accepted (its lambda retries live inside iterate()), so
     two_iterations >= 2 means the second step really was accepted and the
-    difference is a complete iteration rather than a retry."""
+    difference is a complete iteration rather than a retry. `iters` is the
+    full solve's iterations as (ms, clean) pairs, from timed_solve()."""
     cpus = "?"
     with open("/proc/self/status") as f:
         for line in f:
@@ -72,14 +73,21 @@ def protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations):
     if two_iterations >= 2:
         out["second_run_ms"] = two_ms
         out["second_accepted"] = two_iterations
+    if iters:
+        out["iter_ms"] = [round(ms, 4) for ms, _ in iters]
+        out["iter_clean"] = [1 if clean else 0 for _, clean in iters]
     return json.dumps(out)
 
 
-def make_optimizer(kind, graph, initial, max_iterations):
+def make_optimizer(kind, graph, initial, max_iterations, hook=None):
+    """The optimizer, with `hook(iteration, old_error, new_error)` called
+    after each of its iterations when given."""
     if kind == "lm":
         params = gtsam.LevenbergMarquardtParams()
     else:
         params = gtsam.GaussNewtonParams()
+    if hook is not None:
+        params.iterationHook = hook
     # Same criterion class as the other systems: stop when a step improves
     # the (half-)cost by less than 1e-5 absolute or 1e-5 relative. These
     # are also GTSAM's own defaults.
@@ -92,6 +100,36 @@ def make_optimizer(kind, graph, initial, max_iterations):
             params.setlambdaInitial(float(lam))
         return gtsam.LevenbergMarquardtOptimizer(graph, initial, params)
     return gtsam.GaussNewtonOptimizer(graph, initial, params)
+
+
+def timed_solve(kind, graph, initial):
+    """The full solve, every iteration timed from GTSAM's iteration hook:
+    (solve_ms, optimizer, result, iters), `iters` a list of (ms, clean) from
+    the solve's start to the end of the first iteration, then iteration to
+    iteration.
+
+    Clean is one accepted step. GTSAM keeps its damping retries inside an
+    iteration and the wrapper does not expose their count, but LM divides its
+    damping after a step it accepts at the first trial, so an iteration that
+    did not leave the damping lower retried. Gauss-Newton has no retries."""
+    marks = []
+    holder = []
+
+    def hook(iteration, old_error, new_error):
+        marks.append((time.perf_counter(), holder[0].lambda_() if kind == "lm" else None))
+
+    opt = make_optimizer(kind, graph, initial, 100, hook)
+    holder.append(opt)
+    damping = opt.lambda_() if kind == "lm" else None
+    t0 = time.perf_counter()
+    result = opt.optimize()
+    solve_ms = (time.perf_counter() - t0) * 1e3
+    iters = []
+    last = t0
+    for at, after in marks:
+        iters.append(((at - last) * 1e3, kind != "lm" or after < damping))
+        last, damping = at, after
+    return solve_ms, opt, result, iters
 
 
 def parse_g2o(g2o_file, unit):
@@ -192,10 +230,7 @@ def run_3d(g2o_file, kind, poses_out):
     first_iter_ms, _ = probe(make_opt, 1)
     two_ms, two_iterations = probe(make_opt, 2)
 
-    opt = make_optimizer(kind, graph, initial, 100)
-    t0 = time.perf_counter()
-    result = opt.optimize()
-    solve_ms = (time.perf_counter() - t0) * 1e3
+    solve_ms, opt, result, iters = timed_solve(kind, graph, initial)
     iterations = opt.iterations()
 
     with open(poses_out, "w") as f:
@@ -205,7 +240,7 @@ def run_3d(g2o_file, kind, poses_out):
             q = p.rotation().toQuaternion()
             f.write(f"{t[0]} {t[1]} {t[2]} {q.x()} {q.y()} {q.z()} {q.w()}\n")
 
-    print(protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations))
+    print(protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations, iters))
 
 
 def readg2o_unit_2d(g2o_file):
@@ -263,10 +298,7 @@ def main():
     first_iter_ms, _ = probe(make_opt, 1)
     two_ms, two_iterations = probe(make_opt, 2)
 
-    opt = make_optimizer(kind, graph, initial, 100)
-    t0 = time.perf_counter()
-    result = opt.optimize()
-    solve_ms = (time.perf_counter() - t0) * 1e3
+    solve_ms, opt, result, iters = timed_solve(kind, graph, initial)
     iterations = opt.iterations()
 
     with open(poses_out, "w") as f:
@@ -274,7 +306,7 @@ def main():
             p = result.atPose2(i)
             f.write(f"{p.x()} {p.y()} {p.theta()}\n")
 
-    print(protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations))
+    print(protocol(solve_ms, first_iter_ms, iterations, two_ms, two_iterations, iters))
 
 
 if __name__ == "__main__":

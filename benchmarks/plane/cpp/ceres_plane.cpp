@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_ceres.h"
 
 struct Odo {
     double tm[3], rm[9]; // R_m row-major
@@ -180,6 +181,7 @@ static bench::Result solve(const Scene& scene, int max_iters,
     if (getenv("CERES_VERBOSE")) options.minimizer_progress_to_stdout = true;
 
     ceres::Solver::Summary summary;
+    bench::CeresIterations iterations(&options);
     ceres::Solve(options, &prob, &summary);
     if (getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
     if (t_out) { *t_out = t; *q_out = q; *pn_out = pn; *pc_out = pc; }
@@ -187,10 +189,12 @@ static bench::Result solve(const Scene& scene, int max_iters,
     // reports; the ones that did not reduce cost are num_unsuccessful_steps.
     const int attempts = (int)summary.num_linear_solves;
     const int accepted = attempts - (int)summary.num_unsuccessful_steps;
-    return bench::Result{summary.total_time_in_seconds * 1e3,
+    bench::Result result{summary.total_time_in_seconds * 1e3,
                          accepted,
                          attempts,
                          2.0 * summary.initial_cost};
+    result.iters = iterations.take();
+    return result;
 }
 
 int main(int argc, char** argv) {

@@ -12,6 +12,7 @@
 // The 3D datasets always use the file's information matrices.
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_ceres.h"
 #include <ceres/ceres.h>
 #include <Eigen/Dense>
 #include <cstdio>
@@ -154,6 +155,7 @@ static bench::Result solve(const std::vector<PoseIn>& poses_in, const std::vecto
     options.max_trust_region_radius = 1e32;
 
     ceres::Solver::Summary summary;
+    bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
 
     if (out) {
@@ -169,9 +171,11 @@ static bench::Result solve(const std::vector<PoseIn>& poses_in, const std::vecto
     // detecting solve. num_linear_solves is the true total; num_unsuccessful_steps
     // are the ones that did not reduce cost.
     const int accepted = summary.num_linear_solves - summary.num_unsuccessful_steps;
-    return bench::Result{summary.total_time_in_seconds * 1e3, accepted,
+    bench::Result result{summary.total_time_in_seconds * 1e3, accepted,
                          accepted + summary.num_unsuccessful_steps,
                          2.0 * summary.initial_cost};
+    result.iters = iterations.take();
+    return result;
 }
 
 int main(int argc, char** argv) {

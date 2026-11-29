@@ -20,6 +20,7 @@
 // problem-appropriate near-Gauss-Newton value; SymForce ships 1.0).
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_symforce.h"
 
 #include <chrono>
 #include <cstdio>
@@ -210,6 +211,7 @@ static bench::Result solve(const Scene& s, int max_iters, std::vector<double>* p
     if (const char* l = getenv("SYMFORCE_LAMBDA0")) params.initial_lambda = atof(l);
 
     sym::Optimizer<Scalar> optimizer(params, std::move(factors));
+    const double start_ms = bench::now_ms();
     auto t0 = std::chrono::steady_clock::now();
     auto stats = optimizer.Optimize(v);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -226,7 +228,9 @@ static bench::Result solve(const Scene& s, int max_iters, std::vector<double>* p
     // SymForce records the initial error state as an entry with iteration = -1,
     // before any step is taken. It is not an attempt; discount it so accepted and
     // attempts mean the same here as in every other runner.
-    return bench::Result{ms, accepted, std::max(0, (int)stats.iterations.size() - 1)};
+    bench::Result row{ms, accepted, std::max(0, (int)stats.iterations.size() - 1)};
+    row.iters = bench::symforce_iterations(stats, start_ms);
+    return row;
 }
 
 template <typename Scalar>

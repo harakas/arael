@@ -19,6 +19,7 @@
 // iterative_schur. Its termination knobs are in ../../cpp/g2o_linear.h.
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_g2o.h"
 #include "../../cpp/g2o_linear.h"
 
 #include <g2o/core/auto_differentiation.h>
@@ -198,24 +199,6 @@ public:
     G2O_MAKE_AUTO_AD_FUNCTIONS
 };
 
-// g2o keeps its damping retries inside OptimizationAlgorithmLevenberg::solve()
-// and reports the count only for the round just finished (levenbergIteration() is
-// reset every round), so summing them from a post-iteration action is the one way
-// to see the attempts from outside.
-//
-// The alternative -- g2o's batch statistics -- costs measurable time, so it
-// cannot run inside a timed solve; a probe that has to be timed AND counted (the
-// first-iteration purity check needs both) can only be served this way.
-struct TrialCounter : public g2o::HyperGraphAction {
-    g2o::OptimizationAlgorithmLevenberg* lev = nullptr;
-    int trials = 0;
-    g2o::HyperGraphAction* operator()(const g2o::HyperGraph*,
-                                      Parameters* = 0) override {
-        if (lev) trials += lev->levenbergIteration();
-        return this;
-    }
-};
-
 static bench::Result solve(const Bal& b, bool pcg, int max_iters, std::vector<double>* cams_out,
                            std::vector<double>* points_out) {
     using BlockSolver = g2o::BlockSolver<g2o::BlockSolverTraits<9, 3>>;
@@ -224,7 +207,7 @@ static bench::Result solve(const Bal& b, bool pcg, int max_iters, std::vector<do
     // g2o's auto lambda heuristic by default -- BA is the problem family
     // it was built for. Env-overridable like the other runners.
     if (const char* li = getenv("G2O_LAMBDA_INIT")) lev->setUserLambdaInit(atof(li));
-    auto* counter = new TrialCounter();
+    auto* counter = new bench::G2oIterations();
     counter->lev = lev;
 
     g2o::SparseOptimizer opt;
@@ -273,6 +256,7 @@ static bench::Result solve(const Bal& b, bool pcg, int max_iters, std::vector<do
     terminate->setMaxIterations(max_iters);
     opt.addPostIterationAction(terminate);
 
+    counter->clock.start();
     auto t0 = std::chrono::steady_clock::now();
     opt.initializeOptimization();
     // Unit information: chi2 IS the reference cost; the harness asserts
@@ -298,7 +282,9 @@ static bench::Result solve(const Bal& b, bool pcg, int max_iters, std::vector<do
             m = pts[i]->estimate();
         }
     }
-    return bench::Result{ms, iters, counter->trials, initial_chi2};
+    bench::Result result{ms, iters, counter->trials, initial_chi2};
+    result.iters = counter->clock.take();
+    return result;
 }
 
 // Covariance mode, mirroring arael's bal cov_bench and the Ceres runner: known

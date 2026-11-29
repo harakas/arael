@@ -24,6 +24,7 @@
 // linear solver.
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_g2o.h"
 #include "../../cpp/g2o_linear.h"
 #include <g2o/core/batch_stats.h>
 #include <g2o/core/optimization_algorithm_gauss_newton.h>
@@ -93,27 +94,12 @@ static void parse_g2o(const char* path, std::vector<PoseIn>& poses, std::vector<
 
 
 
-// g2o keeps its damping retries inside OptimizationAlgorithmLevenberg::solve()
-// and reports the count only for the round just finished (levenbergIteration()
-// is reset every round), so summing them from a post-iteration action is the
-// one way to see the attempts from outside. Gauss-Newton has no retry loop, so
-// there attempts always equal iterations.
-struct TrialCounter : public g2o::HyperGraphAction {
-    g2o::OptimizationAlgorithmLevenberg* lev = nullptr;
-    int trials = 0;
-    g2o::HyperGraphAction* operator()(const g2o::HyperGraph*,
-                                      Parameters* = 0) override {
-        if (lev) trials += lev->levenbergIteration();
-        return this;
-    }
-};
-
 template <typename BS>
 static bench::Result solve(const std::vector<PoseIn>& poses, const std::vector<EdgeIn>& edges,
                        bool lm, bool pcg, int max_iters, std::vector<PoseIn>* out) {
     auto block = g2olin::make_block_solver<BS>(pcg);
     g2o::OptimizationAlgorithm* algo;
-    auto* counter = new TrialCounter();
+    auto* counter = new bench::G2oIterations();
     if (lm) {
         auto* lev = new g2o::OptimizationAlgorithmLevenberg(std::move(block));
         // Problem-appropriate initial lambda (see the README's
@@ -173,6 +159,7 @@ static bench::Result solve(const std::vector<PoseIn>& poses, const std::vector<E
     opt.addPostIterationAction(terminate);
     opt.addPostIterationAction(counter);
 
+    counter->clock.start();
     auto t0 = std::chrono::steady_clock::now();
     opt.initializeOptimization();
     // Cross-check hook: with the transformed information, g2o's chi2 is
@@ -193,7 +180,9 @@ static bench::Result solve(const std::vector<PoseIn>& poses, const std::vector<E
             (*out)[i].q = Eigen::Quaterniond(v->estimate().rotation());
         }
     }
-    return bench::Result{ms, iters, lm ? counter->trials : iters, initial_chi2};
+    bench::Result result{ms, iters, lm ? counter->trials : iters, initial_chi2};
+    result.iters = counter->clock.take();
+    return result;
 }
 
 int main(int argc, char** argv) {

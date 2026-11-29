@@ -44,12 +44,14 @@ message names the one to use; the list is `RENAMED` in
 
 | variable | meaning | default |
 |---|---|---|
-| `ROUNDS` | interleaved rounds; each cell is the minimum over them | per benchmark |
+| `ROUNDS` | interleaved rounds; each time is the minimum over them, full-iter their median | per benchmark |
 | `BENCH_THREADS` | threads for every system, and the number of cores the run is pinned to (the last ones); `0` is every core | 1 |
 | `BENCH_PIN` | `0`: keep the thread caps, do not pin | pinned |
 | `BENCH_SYSTEMS` | comma-separated patterns: only the rows whose label contains one run; a pattern ending in `$` must be the whole label. A filtered run validates only against what ran | every row |
 | `BENCH_MAX_ITERS` | every row's full solve stops after this many attempts; a diagnostic, not a table | unset |
 | `BENCH_SOLVE_ONLY` | `1`: each row runs its full solve alone, without the warmup and the probes | 0 |
+| `BENCH_ITER_SPAN` | how many iterations of the full solve, from the second on, full-iter is the median of; a retry ends the span early | 1 |
+| `BENCH_ITER_DUMP` | `1`: every round of every row prints its probes' times and the time of each iteration of its full solve (`r` after one that retried) | 0 |
 | `BENCH_NO_MEM` | `1`: skip the peak-memory pass | 0 |
 | `BENCH_MEM_ITERS` | iterations of the memory pass's solve (not pgo, whose pass runs the full solve) | 3 |
 | `BENCH_MEM_EXE` | the binary the memory pass runs instead of this one | this binary |
@@ -165,16 +167,18 @@ times each kernel; the `GPU_*` kernel parameters are listed in
 
 ## Reading a table
 
-One cell per system, the minimum over the rounds:
+One cell per system. total ms is the minimum over the rounds; full-iter and
+1st-iter are medians over them:
 
 | column | meaning |
 |---|---|
 | total ms | the whole solve: setup and every iteration, retries included |
 | iters | `accepted(attempts)`. An attempt is one linear solve; a rejected step raises the damping and costs a factorization. One number where a system reports no attempts |
 | ms/iter | total ms over attempts, the setup included |
-| full-iter | one complete iteration (linearize, assemble, factorize, solve), measured as t(2 iterations) - t(1 iteration) so the setup cancels |
+| full-iter | one complete iteration (linearize, assemble, factorize, solve): the second iteration of the full solve, timed inside it |
+| +-% | the standard error of full-iter, in percent of it, from its spread over the rounds |
 | full-norm | full-iter over the reference row's (named in each README) |
-| 1st-iter ms | one iteration and the setup the later ones do not pay again |
+| 1st-iter ms | the first iteration of the full solve, timed inside it: one iteration and the setup the later ones do not pay again |
 | peak MB | the process's peak resident memory (`VmHWM`), each system in a process of its own |
 | final cost | the one reference cost function of the benchmark, evaluated on each system's result |
 
@@ -182,18 +186,32 @@ full-iter is the number that compares across systems. Total time and the
 iteration count depend on each system's damping schedule and termination
 rule, so they are no ranking.
 
+Each runner reads one clock at its solver's iteration hook (a callback, an
+observer, a post-iteration action), so every iteration of a solve is timed
+from the end of the one before. The first carries the setup and is 1st-iter;
+full-iter is the second, and with `BENCH_ITER_SPAN` above 1 the median of that
+many from the second on. SymForce has no hook: its runner needs
+[cpp/symforce_iteration_times.patch](cpp/symforce_iteration_times.patch)
+applied to the SymForce checkout. A row whose runner has no hook
+(tiny-solver) falls back to two capped solves of the same round: t(1
+iteration) for 1st-iter and t(2 iterations) - t(1 iteration) for full-iter.
+
+Two full-norm values differ only when they are further apart than the +-% of
+the two rows and of the reference row together.
+
 A `-` means the number cannot be measured cleanly:
 
 - full-iter, full-norm and 1st-iter are `-` for a row whose first
   iteration was not one accepted step: it holds wasted factorizations.
+  full-iter and full-norm are also `-` when the second was not.
+- +-% is `-` with fewer than four rounds.
 - full-iter and full-norm are `-` for the conjugate gradient rows (marked
   `*` in the READMEs): their work per iteration changes as the solve converges, so one
   iteration does not stand for the others. They are read on total ms and
   ms/iter.
 
-t(1) and t(2) are each the minimum over the rounds, so 1st-iter minus
-full-iter is the setup plus the difference between the first and the second
-iteration, not the setup alone.
+1st-iter and full-iter are medians over the same solves, so 1st-iter minus
+full-iter is the setup.
 
 A row is at the common optimum when its cost is within 1% of the best and its
 solution within the benchmark's distance of the best; the line under the

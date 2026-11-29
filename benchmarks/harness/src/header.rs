@@ -76,8 +76,9 @@ fn core_value(core: &str, threads: usize, pinned: bool) -> String {
 }
 
 /// The rounds line's value: how many interleaved rounds, how many
-/// sub-rounds each probe runs (or none: the solve alone), and the full
-/// solve's cap when set.
+/// sub-rounds each probe runs (or none: the solve alone), the full
+/// solve's cap when set, and which of its iterations full-iter is taken
+/// from.
 ///
 /// ```ignore
 /// println!("rounds : {}", bench_harness::header::rounds_value(5));
@@ -92,7 +93,16 @@ pub fn rounds_value(rounds: usize) -> String {
         Some(n) => format!(", the full solve held to {} iteration{}: a diagnostic [BENCH_MAX_ITERS]", n, if n == 1 { "" } else { "s" }),
         None => String::new(),
     };
-    format!("{} [ROUNDS], {}{}", rounds, probes, cap)
+    format!("{} [ROUNDS], {}{}, {}", rounds, probes, cap, span_value(crate::env::iter_span()))
+}
+
+/// Which iterations of the full solve full-iter is taken from, for the
+/// rounds line.
+fn span_value(span: usize) -> String {
+    match span {
+        1 => "full-iter from iteration 2 [BENCH_ITER_SPAN]".to_string(),
+        n => format!("full-iter from iterations 2 to {} [BENCH_ITER_SPAN]", n + 1),
+    }
 }
 
 /// "run" or "skipped", for an optional system.
@@ -102,7 +112,15 @@ pub fn on_off(skipped: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::core_value;
+    use super::{core_value, span_value};
+
+    /// The span is named by the iterations it covers: the second alone, or
+    /// the second up to the last one counted.
+    #[test]
+    fn the_span_names_its_iterations() {
+        assert_eq!(span_value(1), "full-iter from iteration 2 [BENCH_ITER_SPAN]");
+        assert_eq!(span_value(4), "full-iter from iterations 2 to 5 [BENCH_ITER_SPAN]");
+    }
 
     /// The pin line names the thread count the run resolved to, pinned or
     /// not.

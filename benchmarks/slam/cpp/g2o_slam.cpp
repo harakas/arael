@@ -23,6 +23,7 @@
 // 1e-5, the shared termination class).
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_g2o.h"
 #include <g2o/core/base_binary_edge.h>
 #include <g2o/core/base_unary_edge.h>
 #include <g2o/core/base_vertex.h>
@@ -372,27 +373,13 @@ static double fd_edge(g2o::OptimizableGraph::Edge* e, const Eigen::MatrixXd& Jan
     return (Jan - Jfd).cwiseAbs().maxCoeff();
 }
 
-// g2o keeps its damping retries inside OptimizationAlgorithmLevenberg::solve()
-// and reports the count only for the round just finished (levenbergIteration()
-// is reset every round), so summing them from a post-iteration action is the one
-// way to see the attempts from outside. Gauss-Newton has no retry loop.
-struct TrialCounter : public g2o::HyperGraphAction {
-    g2o::OptimizationAlgorithmLevenberg* lev = nullptr;
-    int trials = 0;
-    g2o::HyperGraphAction* operator()(const g2o::HyperGraph*,
-                                      Parameters* = 0) override {
-        if (lev) trials += lev->levenbergIteration();
-        return this;
-    }
-};
-
 static bench::Result solve(const Scene& s, bool lm, int max_iters,
                        std::vector<double>* pose_out, std::vector<double>* lm_out,
                        const std::function<void(g2o::SparseOptimizer&)>& after = {}) {
     using BlockSolver = g2o::BlockSolver<g2o::BlockSolverTraits<-1, -1>>;
     auto linear = std::make_unique<g2o::LinearSolverCholmod<BlockSolver::PoseMatrixType>>();
     auto block = std::make_unique<BlockSolver>(std::move(linear));
-    auto* counter = new TrialCounter();
+    auto* counter = new bench::G2oIterations();
     g2o::OptimizationAlgorithm* algo;
     if (lm) {
         auto* lev = new g2o::OptimizationAlgorithmLevenberg(std::move(block));
@@ -484,6 +471,7 @@ static bench::Result solve(const Scene& s, bool lm, int max_iters,
     opt.addPostIterationAction(terminate);
     opt.addPostIterationAction(counter);
 
+    counter->clock.start();
     auto t0 = std::chrono::steady_clock::now();
     opt.initializeOptimization();
     opt.computeActiveErrors();
@@ -557,7 +545,9 @@ static bench::Result solve(const Scene& s, bool lm, int max_iters,
         }
     }
     if (after) after(opt);
-    return bench::Result{ms, iters, lm ? counter->trials : iters, initial_cost};
+    bench::Result result{ms, iters, lm ? counter->trials : iters, initial_cost};
+    result.iters = counter->clock.take();
+    return result;
 }
 
 // Covariance timing: computeMarginals over pose vertices, for N spread poses. g2o

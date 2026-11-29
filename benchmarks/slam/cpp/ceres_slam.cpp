@@ -16,6 +16,7 @@
 // per line (6 values) then one landmark per line (3 values).
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_ceres.h"
 #include <ceres/ceres.h>
 #include <ceres/covariance.h>
 #include <Eigen/Dense>
@@ -241,6 +242,7 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     if (getenv("CERES_VERBOSE")) options.minimizer_progress_to_stdout = true;
 
     ceres::Solver::Summary summary;
+    bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
     if (getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
     if (pose_out) *pose_out = poses;
@@ -252,10 +254,12 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     // ones that did not reduce cost are num_unsuccessful_steps.
     const int attempts = summary.num_linear_solves;
     const int accepted = attempts - summary.num_unsuccessful_steps;
-    return bench::Result{summary.total_time_in_seconds * 1e3,
-                     accepted,
-                     attempts,
-                     2.0 * summary.initial_cost};
+    bench::Result result{summary.total_time_in_seconds * 1e3,
+                         accepted,
+                         attempts,
+                         2.0 * summary.initial_cost};
+    result.iters = iterations.take();
+    return result;
 }
 
 static long peak_rss_kb() {

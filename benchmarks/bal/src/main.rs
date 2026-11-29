@@ -497,6 +497,7 @@ fn run_ext(mut cmd: std::process::Command, args: &[&str], params_out: &str,
         p.solve_ms, p.first_iter_ms, p.iterations, solution);
     row.accepted = p.accepted;
     row.full_ms = p.full_ms;
+    row.iters = p.iters;
     row.peak_mb = p.json.get("peak_mb").and_then(|v| v.as_f64());
     Ok(Ext {
         row,

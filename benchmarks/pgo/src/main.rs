@@ -50,6 +50,7 @@ fn run_external(cmd: std::process::Command, poses_out: &str, n_poses: usize)
         p.solve_ms, p.first_iter_ms, p.iterations, poses);
     row.accepted = p.accepted;
     row.full_ms = p.full_ms;
+    row.iters = p.iters;
     row.peak_mb = p.json.get("peak_mb").and_then(|v| v.as_f64());
     row
 }
@@ -164,6 +165,7 @@ fn run_external3_checked(mut cmd: std::process::Command, args: &[&str], poses_ou
         p.solve_ms, p.first_iter_ms, p.iterations, poses);
     row.accepted = p.accepted;
     row.full_ms = p.full_ms;
+    row.iters = p.iters;
     row.peak_mb = p.json.get("peak_mb").and_then(|v| v.as_f64());
     row
 }

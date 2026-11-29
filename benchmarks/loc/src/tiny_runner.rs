@@ -286,6 +286,7 @@ pub fn run_lm(scene: &Scene) -> RunOut {
             ms,
             accepted: iterations,
             attempts: iterations,
+            iters: Vec::new(),
             solution: extract(scene, &values),
         }
     })

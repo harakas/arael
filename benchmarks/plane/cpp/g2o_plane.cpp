@@ -26,6 +26,7 @@
 #include <g2o/types/slam3d_addons/types_slam3d_addons.h>
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_g2o.h"
 
 using namespace g2o;
 
@@ -102,20 +103,6 @@ static Scene load(const char* path) {
     return s;
 }
 
-// g2o keeps its damping retries inside OptimizationAlgorithmLevenberg::solve()
-// and reports the count only for the round just finished (levenbergIteration()
-// is reset every round), so summing them from a post-iteration action is the
-// one way to see the attempts from outside.
-struct TrialCounter : public g2o::HyperGraphAction {
-    g2o::OptimizationAlgorithmLevenberg* lev = nullptr;
-    int trials = 0;
-    g2o::HyperGraphAction* operator()(const g2o::HyperGraph*,
-                                      Parameters* = 0) override {
-        if (lev) trials += lev->levenbergIteration();
-        return this;
-    }
-};
-
 static bench::Result solve(const Scene& s, int max_iters,
                            std::vector<double>* pose_out,
                            std::vector<double>* plane_out) {
@@ -182,7 +169,7 @@ static bench::Result solve(const Scene& s, int max_iters,
         opt.addEdge(e);
     }
 
-    auto* counter = new TrialCounter();
+    auto* counter = new bench::G2oIterations();
     counter->lev = lev;
     opt.addPostIterationAction(counter);
     auto* terminate = new g2o::SparseOptimizerTerminateAction();
@@ -195,6 +182,7 @@ static bench::Result solve(const Scene& s, int max_iters,
     opt.initializeOptimization();
     opt.computeActiveErrors();
     double chi0 = opt.activeChi2();
+    counter->clock.start();
     double t0 = bench::now_ms();
     int iters = opt.optimize(max_iters);
     double ms = bench::now_ms() - t0;
@@ -214,7 +202,9 @@ static bench::Result solve(const Scene& s, int max_iters,
             plane_out->insert(plane_out->end(), vals, vals + 4);
         }
     }
-    return bench::Result{ms, iters, counter->trials, chi0};
+    bench::Result result{ms, iters, counter->trials, chi0};
+    result.iters = counter->clock.take();
+    return result;
 }
 
 int main(int argc, char** argv) {

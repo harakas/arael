@@ -16,8 +16,30 @@ pub struct Protocol {
     /// t(2 iterations), already gated on the second step having been accepted
     /// and the first iteration having been clean.
     pub full_ms: Option<f64>,
+    /// Every iteration of the full solve, timed from inside it; empty for a
+    /// runner that reports none (`iter_ms`, `iter_clean`).
+    pub iters: Vec<crate::probe::Iteration>,
     /// Anything else the runner reported (a cost cross-check, say).
     pub json: serde_json::Value,
+}
+
+/// The iterations a protocol line carries: `iter_ms`, their times in
+/// milliseconds, and `iter_clean`, 1 for one accepted step and 0 otherwise,
+/// one entry per iteration. Empty when the line has neither.
+fn iterations(json: &serde_json::Value, line: &str) -> Vec<crate::probe::Iteration> {
+    let (Some(ms), Some(clean)) = (json.get("iter_ms"), json.get("iter_clean")) else {
+        return Vec::new();
+    };
+    let ms = ms.as_array().unwrap_or_else(|| panic!("iter_ms is not a list: {line}"));
+    let clean = clean.as_array().unwrap_or_else(|| panic!("iter_clean is not a list: {line}"));
+    assert!(ms.len() == clean.len(), "iter_ms and iter_clean differ in length: {line}");
+    ms.iter()
+        .zip(clean)
+        .map(|(ms, clean)| crate::probe::Iteration {
+            ms: ms.as_f64().unwrap_or_else(|| panic!("iter_ms holds a non-number: {line}")),
+            clean: clean.as_u64().unwrap_or_else(|| panic!("iter_clean holds a non-number: {line}")) != 0,
+        })
+        .collect()
 }
 
 /// Run an external benchmark process and read its protocol line.
@@ -77,6 +99,7 @@ pub fn run(mut cmd: Command) -> Protocol {
         iterations: get("iterations").expect("iterations") as usize,
         accepted: get("accepted").map(|v| v as usize),
         full_ms,
+        iters: iterations(&json, line),
         json,
     }
 }
@@ -98,16 +121,60 @@ pub fn protocol_line<S>(row: &crate::table::Row<S>) -> String {
     };
     // A first iteration that was not one clean accepted step reports nothing:
     // NaN would not survive JSON, and a number would be a lie.
-    let first = if row.first_iter_ms.is_finite() {
+    let first = if row.probe_first_ms.is_finite() {
         format!(", \"first_iter_ms\": {:.3}, \"first_attempts\": 1, \"first_accepted\": 1",
-            row.first_iter_ms)
+            row.probe_first_ms)
     } else {
         ", \"first_iter_ms\": 0, \"first_attempts\": 2, \"first_accepted\": 1".to_string()
     };
     format!(
-        "{{\"solve_ms\": {:.3}{}, \"iterations\": {}, \"accepted\": {}{}, \
+        "{{\"solve_ms\": {:.3}{}, \"iterations\": {}, \"accepted\": {}{}{}, \
          \"peak_mb\": {:.1}, \"cpus_allowed\": \"{}\"}}",
         row.solve_ms, first, row.iterations,
-        row.accepted.unwrap_or(row.iterations), second,
+        row.accepted.unwrap_or(row.iterations), second, iterations_json(&row.iters),
         crate::mem::peak_rss_mb(), cpus)
+}
+
+/// The `iter_ms` and `iter_clean` members of a protocol line, with their
+/// leading comma; nothing for a row without iteration times.
+fn iterations_json(iters: &[crate::probe::Iteration]) -> String {
+    if iters.is_empty() {
+        return String::new();
+    }
+    let ms: Vec<String> = iters.iter().map(|i| format!("{:.4}", i.ms)).collect();
+    let clean: Vec<&str> = iters.iter().map(|i| if i.clean { "1" } else { "0" }).collect();
+    format!(", \"iter_ms\": [{}], \"iter_clean\": [{}]", ms.join(", "), clean.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Iteration;
+
+    /// A protocol line's iterations parse back as they were written, and a
+    /// line without them has none.
+    #[test]
+    fn iterations_round_trip_through_a_protocol_line() {
+        let iters = vec![
+            Iteration { ms: 7.25, clean: true },
+            Iteration { ms: 1.5, clean: true },
+            Iteration { ms: 3.125, clean: false },
+        ];
+        let line = format!("{{\"solve_ms\": 12.0{}}}", iterations_json(&iters));
+        assert_eq!(line, "{\"solve_ms\": 12.0, \"iter_ms\": [7.2500, 1.5000, 3.1250], \"iter_clean\": [1, 1, 0]}");
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(iterations(&json, &line), iters);
+
+        let bare: serde_json::Value = serde_json::from_str("{\"solve_ms\": 12.0}").unwrap();
+        assert_eq!(iterations(&bare, ""), []);
+        assert_eq!(iterations_json(&[]), "");
+    }
+
+    /// Lists of different lengths are a broken line, not a shorter solve.
+    #[test]
+    fn mismatched_iteration_lists_are_an_error() {
+        let line = "{\"iter_ms\": [1.0, 2.0], \"iter_clean\": [1]}";
+        let json: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(std::panic::catch_unwind(|| iterations(&json, line)).is_err());
+    }
 }

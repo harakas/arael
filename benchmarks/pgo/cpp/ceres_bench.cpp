@@ -7,6 +7,7 @@
 // pin is inherited from the harness and reported back for the assert.
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_ceres.h"
 #include <ceres/ceres.h>
 #include <cmath>
 #include <cstdio>
@@ -144,6 +145,7 @@ static bench::Result solve(std::vector<Pose> poses, const std::vector<Edge>& edg
     // Same termination class as the other systems.
     options.function_tolerance = 1e-5;
     ceres::Solver::Summary summary;
+    bench::CeresIterations iterations(&options);
     auto t0 = std::chrono::steady_clock::now();
     ceres::Solve(options, &problem, &summary);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -166,8 +168,10 @@ static bench::Result solve(std::vector<Pose> poses, const std::vector<Edge>& edg
     // detecting solve. num_linear_solves is the true total; num_unsuccessful_steps
     // are the ones that did not reduce cost.
     const int accepted = (int)summary.num_linear_solves - (int)summary.num_unsuccessful_steps;
-    return bench::Result{ms, accepted,
-                     accepted + (int)summary.num_unsuccessful_steps};
+    bench::Result result{ms, accepted,
+                         accepted + (int)summary.num_unsuccessful_steps};
+    result.iters = iterations.take();
+    return result;
 }
 
 int main(int argc, char** argv) {

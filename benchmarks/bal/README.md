@@ -66,9 +66,9 @@ ladder the pose-graph benchmarks use (`DRIVER=fixed` selects that one).
 
 The initial damping is per dataset, and per system: each is tuned so that the
 system's first two iterations are single accepted steps. That is what the
-per-iteration measurement needs -- full-iter is t(2 iterations) - t(1 iteration),
-and a rejected step in either of them makes it unreportable. `BAL_LAMBDAS` sweeps
-the values (see Running).
+per-iteration measurement needs -- full-iter is the second iteration of the full
+solve, and a rejected step in either of them makes it unreportable. `BAL_LAMBDAS`
+sweeps the values (see Running).
 
 | dataset | arael `ARAEL_LAMBDA0` | Ceres `CERES_RADIUS0` |
 |---|---|---|
@@ -82,7 +82,7 @@ problem and already lands both steps (`G2O_LAMBDA_INIT` overrides it).
 
 ## What is measured
 
-One iteration (full-iter, t(2 iterations) - t(1 iteration)) is the number
+One iteration (full-iter, the second iteration of the full solve) is the number
 that compares across systems;\* [benchmarks/README.md](../README.md#reading-a-table)
 explains it and the other columns.
 
@@ -105,7 +105,9 @@ land on a slightly different cost.
 ## Results (2026-10-03, Apple M4 Pro, single core enforced by the harness; min of 32 interleaved rounds at Ladybug-49, 8 at 138, 4 at 372)
 
 full-norm is relative to `arael LM f64 schur`, the route arael's policy picks
-here. A run also prints two columns of its own, not in the tables below:
+here. These tables take full-iter as t(2 iterations) - t(1 iteration) of two
+capped solves and 1st-iter as t(1 iteration), each the minimum over the rounds.
+A run also prints two columns of its own, not in the tables below:
 
 | column | meaning |
 |--------|---------|

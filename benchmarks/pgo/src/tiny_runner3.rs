@@ -198,6 +198,7 @@ fn run(ds: &Dataset3, gn: bool) -> RunOut3 {
             ms,
             accepted: iterations,
             attempts: iterations,
+            iters: Vec::new(),
             solution: extract(ds, &values),
         }
     })

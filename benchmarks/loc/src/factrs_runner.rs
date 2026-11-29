@@ -250,6 +250,7 @@ pub fn run(scene: &Scene) -> RunOut {
         // starts at the optimize() below, the same boundary the C++ runners draw.
         let (graph, init) = build(scene);
         let before = counts();
+        let start = std::time::Instant::now();
         let (ms, result) = bench_harness::solver::timed(|| {
             let params = LevenParams { base: base(max_iter), ..Default::default() };
             let mut opt = LevenMarquardt::new(params, graph);
@@ -271,6 +272,7 @@ pub fn run(scene: &Scene) -> RunOut {
             ms,
             accepted,
             attempts,
+            iters: bench_harness::factrs::iterations_since(start, before),
             solution: extract(scene, &values),
         }
     })

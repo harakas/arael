@@ -5,6 +5,11 @@
 // runs the probes, applies the rules a probe's number has to satisfy, and prints
 // the protocol line the Rust harness parses.
 //
+// A runner also reads an IterClock at its solver's iteration hook, which times
+// every iteration of the solve from inside it. The harness takes a complete
+// iteration from those times, and from the probes' difference only for a
+// runner without them.
+//
 // The rules are not decoration. Each one is a bug this benchmark had:
 //   - the first solve in a process pays cold allocator and cache costs the rest
 //     do not, so an un-warmed probe charges them to whichever probe runs first;
@@ -24,12 +29,23 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace bench {
 
 // Kept in step with harness/src/probe.rs.
 static const int PROBE_SUBROUNDS = 2;
+
+// One iteration of a solve, timed from inside it: from the end of the
+// iteration before (the solve's start, for the first) to its own end. Clean
+// is one accepted step; an iteration that retried at another damping, or
+// whose step was rejected, holds wasted factorizations. Mirrors
+// harness/src/probe.rs.
+struct Iteration {
+    double ms = 0;
+    bool clean = false;
+};
 
 struct Result {
     double ms = 0;
@@ -42,12 +58,69 @@ struct Result {
     // own code computes it. The harness asserts it equals the reference cost,
     // which is what proves every system is minimizing the same objective.
     double initial_cost = 0;
+    // Every iteration of the solve, from an IterClock at the solver's
+    // iteration hook; empty for a runner without one.
+    std::vector<Iteration> iters;
 };
 
 inline double now_ms() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
+
+// The clock a runner reads at its solver's iteration hook: start() where the
+// solve's own timing starts, then one call per hook, then take().
+//
+//     bench::IterClock clock;          // the hook holds a pointer to it
+//     clock.start();
+//     solver.solve();                  // hook: clock.attempt(step_accepted)
+//     result.iters = clock.take();
+class IterClock {
+public:
+    void start() { start_at(now_ms()); }
+
+    // For a hook that fires once per attempt (one linear solve). An iteration
+    // ends with its accepted attempt and is clean when that was its only one.
+    void attempt(bool accepted) { attempt_at(now_ms(), accepted); }
+
+    // start() and attempt() for times read elsewhere on now_ms()'s clock: a
+    // solver that records when its attempts ended instead of calling a hook.
+    void start_at(double t) {
+        iters_.clear();
+        retried_ = false;
+        last_ = t;
+    }
+    void attempt_at(double t, bool accepted) {
+        if (accepted) {
+            close(t, !retried_);
+        } else {
+            retried_ = true;
+            rejected_at_ = t;
+        }
+    }
+
+    // For a hook that fires once per iteration, its retries inside it.
+    void iteration(bool clean) { close(now_ms(), clean); }
+
+    // The iterations of the solve. Attempts after the last accepted one make
+    // a last iteration that is not clean.
+    std::vector<Iteration> take() {
+        if (retried_) close(rejected_at_, false);
+        return std::move(iters_);
+    }
+
+private:
+    void close(double t, bool clean) {
+        iters_.push_back(Iteration{t - last_, clean});
+        last_ = t;
+        retried_ = false;
+    }
+
+    std::vector<Iteration> iters_;
+    double last_ = 0;
+    double rejected_at_ = 0;
+    bool retried_ = false;
+};
 
 inline std::string cpus_allowed() {
     std::ifstream st("/proc/self/status");
@@ -202,6 +275,17 @@ void report(Solve solve, Full full_solve) {
         char buf[64];
         snprintf(buf, sizeof buf, ", \"initial_cost\": %.6f", full.initial_cost);
         extra += buf;
+    }
+    if (!full.iters.empty()) {
+        std::string ms = ", \"iter_ms\": [", clean = ", \"iter_clean\": [";
+        for (size_t i = 0; i < full.iters.size(); i++) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%s%.4f", i ? ", " : "", full.iters[i].ms);
+            ms += buf;
+            clean += i ? ", " : "";
+            clean += full.iters[i].clean ? "1" : "0";
+        }
+        extra += ms + "]" + clean + "]";
     }
     printf("{\"solve_ms\": %.3f, \"first_iter_ms\": %.3f, "
            "\"iterations\": %d, \"accepted\": %d, "

@@ -212,12 +212,15 @@ fn base_params(max_iterations: usize) -> BaseOptParams {
     }
 }
 
-// (elapsed ms, accepted steps, attempts, values)
-fn optimize_counted(ds: &Dataset3, gn: bool, max_iter: usize) -> (f64, usize, usize, Values) {
+// (elapsed ms, accepted steps, attempts, the iterations' times, values)
+fn optimize_counted(ds: &Dataset3, gn: bool, max_iter: usize)
+    -> (f64, usize, usize, Vec<bench_harness::probe::Iteration>, Values)
+{
     // Building the graph is the probe's reset, not the solve -- the clock starts
     // at the optimize() below, the same boundary the C++ runners draw.
     let (graph, init) = build(ds);
     let before = counts();
+    let start = std::time::Instant::now();
     let (ms, result) = bench_harness::solver::timed(|| {
         if gn {
             let mut opt = GaussNewton::new(base_params(max_iter), graph);
@@ -238,7 +241,8 @@ fn optimize_counted(ds: &Dataset3, gn: bool, max_iter: usize) -> (f64, usize, us
         Err(e) => panic!("factrs failed: {:?}", e),
     };
     let (accepted, attempts) = since(before);
-    (ms, accepted, attempts, values)
+    let iters = bench_harness::factrs::iterations_since(start, before);
+    (ms, accepted, attempts, iters, values)
 }
 
 fn solution_of(ds: &Dataset3, values: &Values) -> Vec<Pose3In> {
@@ -257,11 +261,12 @@ fn solution_of(ds: &Dataset3, values: &Values) -> Vec<Pose3In> {
 
 fn run(ds: &Dataset3, gn: bool) -> RunOut3 {
     bench_harness::solver::run(100, |max_iter| {
-        let (ms, accepted, attempts, values) = optimize_counted(ds, gn, max_iter);
+        let (ms, accepted, attempts, iters, values) = optimize_counted(ds, gn, max_iter);
         bench_harness::solver::Outcome {
             ms,
             accepted,
             attempts,
+            iters,
             solution: solution_of(ds, &values),
         }
     })

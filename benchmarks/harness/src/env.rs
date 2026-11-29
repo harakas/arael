@@ -173,6 +173,27 @@ pub fn mem_iters() -> usize {
     parsed("BENCH_MEM_ITERS", "an iteration count").unwrap_or(3)
 }
 
+/// BENCH_ITER_SPAN: how many iterations of the full solve, from the second
+/// on, full-iter is the median of ([`crate::probe::iteration_ms`]). 1 when
+/// unset: the second iteration alone.
+pub fn iter_span() -> usize {
+    iter_span_from(std::env::var("BENCH_ITER_SPAN").ok().as_deref())
+}
+
+fn iter_span_from(value: Option<&str>) -> usize {
+    match parsed_from::<usize>("BENCH_ITER_SPAN", value, "an iteration count of at least 1") {
+        Some(0) => panic!("BENCH_ITER_SPAN=0: expected an iteration count of at least 1"),
+        Some(n) => n,
+        None => 1,
+    }
+}
+
+/// BENCH_ITER_DUMP=1: every round of every row prints its probes' times and
+/// the time of each iteration of its full solve, as the table records them.
+pub fn iter_dump() -> bool {
+    flag("BENCH_ITER_DUMP")
+}
+
 /// BENCH_SYSTEMS: the row filter, or `None` when every row runs.
 pub fn systems() -> Option<String> {
     std::env::var("BENCH_SYSTEMS").ok()
@@ -285,6 +306,17 @@ mod tests {
         assert_eq!(parsed_from::<usize>("ROUNDS", None, "a count"), None);
         assert_eq!(parsed_from::<usize>("ROUNDS", Some("5"), "a count"), Some(5));
         assert!(std::panic::catch_unwind(|| parsed_from::<usize>("ROUNDS", Some("five"), "a count")).is_err());
+    }
+
+    /// The span is the second iteration alone when unset, a count of at
+    /// least 1 otherwise; anything else is an error.
+    #[test]
+    fn the_iteration_span_is_a_count_of_at_least_one() {
+        assert_eq!(iter_span_from(None), 1);
+        assert_eq!(iter_span_from(Some("4")), 4);
+        for bad in ["0", "all", "", "-1"] {
+            assert!(std::panic::catch_unwind(|| iter_span_from(Some(bad))).is_err(), "{bad:?} accepted");
+        }
     }
 
     /// The row filter: substrings, `$` for a whole label, empty patterns

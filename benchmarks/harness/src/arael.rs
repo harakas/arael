@@ -6,7 +6,12 @@
 // all of them, and keeping a copy per model is how one benchmark's f32 config
 // lost the verbose flag its f64 twin had.
 
-use ::arael::simple_lm::{LmConfig, LmProblem, LmResult, SolveFailure};
+use std::cell::RefCell;
+use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::time::Instant;
+
+use ::arael::simple_lm::{LmConfig, LmIter, LmProblem, LmResult, SolveFailure};
 use ::arael::utils::Float;
 
 use crate::table::Row;
@@ -502,10 +507,19 @@ pub fn run<M: Model>(input: &M::Input) -> Result<Row<M::Solution>, String> {
                 ms: f64::INFINITY,
                 accepted: 0,
                 attempts: 1,
+                iters: Vec::new(),
                 solution: m.solution(),
             };
         }
-        let cfg = config::<M>(input, max_iters);
+        // The iteration clock: the solve's observer notes when each attempt
+        // ended and whether its step was accepted.
+        let attempts: Rc<RefCell<Vec<(Instant, bool)>>> = Rc::default();
+        let noted = attempts.clone();
+        let cfg = config::<M>(input, max_iters).with_observer(move |it: &LmIter<'_, M::Scalar>| {
+            noted.borrow_mut().push((Instant::now(), it.accepted));
+            ControlFlow::Continue(())
+        });
+        let start = Instant::now();
         // Qualified: `M::solve` alone is ambiguous against `LmProblem::solve`
         // (the SolverKind entry point), which Model also carries.
         let (ms, r) = crate::solver::timed(|| <M as Model>::solve(input, &params, &mut m, &cfg, &mut ctx));
@@ -519,6 +533,7 @@ pub fn run<M: Model>(input: &M::Input) -> Result<Row<M::Solution>, String> {
                     ms: f64::INFINITY,
                     accepted: 0,
                     attempts: 1,
+                    iters: Vec::new(),
                     solution: m.solution(),
                 };
             }
@@ -536,10 +551,12 @@ pub fn run<M: Model>(input: &M::Input) -> Result<Row<M::Solution>, String> {
             gpu_note = r.gpu.as_ref().map(|g| g.to_string());
         }
         m.deserialize(&r.x);
+        let iters = crate::probe::iterations_from_attempts(start, &attempts.borrow());
         crate::solver::Outcome {
             ms,
             accepted: r.accepted_iterations,
             attempts: r.iterations,
+            iters,
             solution: m.solution(),
         }
     });

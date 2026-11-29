@@ -4,6 +4,10 @@
 // problem, reporting what it did. This drives the probes, applies the rules a
 // probe's number has to satisfy, and hands back a table row.
 //
+// A runner with an iteration hook also reports the time of every iteration of
+// its solve ([`Outcome::iters`]). The table takes the first and a complete
+// iteration from the full solve's, and from the probes only without them.
+//
 // The rules are not decoration. Each is a bug these benchmarks had:
 //   - the first solve in a process pays cold allocator and cache costs the rest
 //     do not, so an un-warmed probe charges them to whichever probe runs first;
@@ -20,7 +24,7 @@
 //
 // The C++ runners get the same treatment from benchmarks/cpp/bench.h.
 
-use crate::probe::{first_iter_ms, two_iter_ms, PROBE_SUBROUNDS};
+use crate::probe::{first_iter_ms, two_iter_ms, Iteration, PROBE_SUBROUNDS};
 use crate::table::Row;
 
 /// What one capped solve did.
@@ -34,6 +38,9 @@ pub struct Outcome<S> {
     /// factorization. Equal to `accepted` for a solver with no retry loop, and
     /// for one whose retries cannot be counted (GTSAM).
     pub attempts: usize,
+    /// Every iteration of the solve, timed from inside it at the solver's
+    /// iteration hook; empty for a runner without one.
+    pub iters: Vec<Iteration>,
     pub solution: S,
 }
 
@@ -109,7 +116,9 @@ pub fn run<S>(full_iters: usize, solve: impl FnMut(usize) -> Outcome<S>) -> Row<
 fn drive<S>(full_iters: usize, solve_only: bool, mut solve: impl FnMut(usize) -> Outcome<S>) -> Row<S> {
     if solve_only {
         let o = solve(full_iters);
-        return Row::new(o.ms, first_iter_ms(o.ms, o.attempts, o.accepted), o.attempts, o.solution).accepted(o.accepted);
+        return Row::new(o.ms, first_iter_ms(o.ms, o.attempts, o.accepted), o.attempts, o.solution)
+            .accepted(o.accepted)
+            .iters(o.iters);
     }
     let _ = solve(1); // warmup, discarded
 
@@ -124,6 +133,7 @@ fn drive<S>(full_iters: usize, solve_only: bool, mut solve: impl FnMut(usize) ->
     Row::new(full.ms, first_ms, full.attempts, full.solution)
         .accepted(full.accepted)
         .full_ms(two_ms)
+        .iters(full.iters)
 }
 
 
@@ -140,11 +150,11 @@ mod tests {
         let row = drive(3, false, |iters| {
             std::thread::sleep(reset); // the reset: rebuild/clone the problem
             let (ms, _) = timed(|| std::thread::sleep(std::time::Duration::from_millis(1)));
-            Outcome { ms, accepted: iters, attempts: iters, solution: () }
+            Outcome { ms, accepted: iters, attempts: iters, iters: Vec::new(), solution: () }
         });
-        assert!(row.first_iter_ms < 15.0,
+        assert!(row.probe_first_ms < 15.0,
             "the {:?} reset leaked into the first iteration: {} ms",
-            reset, row.first_iter_ms);
+            reset, row.probe_first_ms);
         assert!(row.solve_ms < 15.0,
             "the {:?} reset leaked into the solve: {} ms", reset, row.solve_ms);
     }
@@ -156,9 +166,23 @@ mod tests {
         let mut caps = Vec::new();
         drive(7, false, |iters| {
             caps.push(iters);
-            Outcome { ms: 1.0, accepted: iters, attempts: iters, solution: () }
+            Outcome { ms: 1.0, accepted: iters, attempts: iters, iters: Vec::new(), solution: () }
         });
         assert_eq!(caps, [1, 1, 1, 2, 2, 7]);
+    }
+
+    /// The row carries the iteration times of the full solve, not a
+    /// probe's.
+    #[test]
+    fn the_row_carries_the_full_solves_iterations() {
+        let row = drive(7, false, |iters| Outcome {
+            ms: 1.0,
+            accepted: iters,
+            attempts: iters,
+            iters: vec![Iteration { ms: iters as f64, clean: true }; iters],
+            solution: (),
+        });
+        assert_eq!(row.iters, vec![Iteration { ms: 7.0, clean: true }; 7]);
     }
 
     /// Solve-only runs the full solve once, held to the cap, and reports
@@ -169,14 +193,14 @@ mod tests {
         let mut caps = Vec::new();
         let row = drive(1, true, |iters| {
             caps.push(iters);
-            Outcome { ms: 2.0, accepted: 1, attempts: 1, solution: () }
+            Outcome { ms: 2.0, accepted: 1, attempts: 1, iters: Vec::new(), solution: () }
         });
         assert_eq!(caps, [1]);
-        assert_eq!((row.solve_ms, row.first_iter_ms, row.iterations, row.accepted, row.full_ms), (2.0, 2.0, 1, Some(1), None));
+        assert_eq!((row.solve_ms, row.probe_first_ms, row.iterations, row.accepted, row.full_ms), (2.0, 2.0, 1, Some(1), None));
         // a retried first step has no first-iteration time
-        let row = drive(3, true, |iters| Outcome { ms: 5.0, accepted: 2, attempts: iters, solution: () });
+        let row = drive(3, true, |iters| Outcome { ms: 5.0, accepted: 2, attempts: iters, iters: Vec::new(), solution: () });
         assert_eq!((row.solve_ms, row.iterations, row.accepted), (5.0, 3, Some(2)));
-        assert!(row.first_iter_ms.is_nan());
+        assert!(row.probe_first_ms.is_nan());
     }
 
     /// BENCH_MAX_ITERS is a count of at least 1; anything else is an

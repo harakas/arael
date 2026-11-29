@@ -1,0 +1,67 @@
+SymForce v0.11.0: note when each iteration of an optimization ended.
+
+The benchmark runners time every iteration of a solve from inside it. SymForce
+has no iteration hook, so its solve loop notes the time each Iterate() call
+returned in OptimizationStats::iteration_end_ms, which
+benchmarks/cpp/bench_symforce.h reads. Apply to the SymForce checkout before
+building it:
+
+    git -C <symforce checkout> apply <arael>/benchmarks/cpp/symforce_iteration_times.patch
+
+diff --git a/symforce/opt/internal/optimizer_utils.h b/symforce/opt/internal/optimizer_utils.h
+index 5a21524..39a948c 100644
+--- a/symforce/opt/internal/optimizer_utils.h
++++ b/symforce/opt/internal/optimizer_utils.h
+@@ -5,6 +5,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++
+ #include <spdlog/spdlog.h>
+ 
+ #include "../optimization_stats.h"
+@@ -44,6 +46,10 @@ void IterateToConvergenceImpl(ValuesType& values, NonlinearSolver& nonlinear_sol
+   int i;
+   for (i = 0; i < num_iterations; i++) {
+     const auto maybe_status_and_failure_reason = nonlinear_solver.Iterate(linearize_func, stats);
++    stats.iteration_end_ms.push_back(
++        std::chrono::duration<double, std::milli>(
++            std::chrono::steady_clock::now().time_since_epoch())
++            .count());
+     if (maybe_status_and_failure_reason) {
+       const auto& [status, failure_reason] = maybe_status_and_failure_reason.value();
+ 
+diff --git a/symforce/opt/optimization_stats.h b/symforce/opt/optimization_stats.h
+index d81209a..64712d9 100644
+--- a/symforce/opt/optimization_stats.h
++++ b/symforce/opt/optimization_stats.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <optional>
++#include <vector>
+ 
+ #include <Eigen/SparseCore>
+ 
+@@ -23,6 +24,11 @@ template <typename MatrixType>
+ struct OptimizationStats {
+   std::vector<optimization_iteration_t> iterations;
+ 
++  /// When each call of the nonlinear solver's Iterate() returned, in milliseconds on
++  /// std::chrono::steady_clock: one entry per call, for timing the iterations of an optimization
++  /// from outside.
++  std::vector<double> iteration_end_ms;
++
+   /// Index into iterations of the best iteration (containing the optimal Values)
+   int32_t best_index{0};
+ 
+@@ -82,6 +88,8 @@ struct OptimizationStats {
+   void Reset(const size_t num_iterations) {
+     iterations.clear();
+     iterations.reserve(num_iterations);
++    iteration_end_ms.clear();
++    iteration_end_ms.reserve(num_iterations);
+ 
+     best_index = {};
+     status = {};

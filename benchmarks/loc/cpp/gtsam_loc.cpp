@@ -18,6 +18,7 @@
 // GTSAM_LAMBDA0 overrides the LM initial damping (default 1e-9).
 
 #include "../../cpp/bench.h"
+#include "../../cpp/bench_gtsam.h"
 
 #include <gtsam/base/numericalDerivative.h>
 #include <gtsam/inference/Symbol.h>
@@ -292,8 +293,11 @@ static bench::Result solve(const Scene& s, int max_iters, std::vector<double>* p
 
     double initial_cost = 2.0 * graph.error(init);
 
+    bench::GtsamIterations iterations(&params);
+    iterations.start();
     auto t0 = std::chrono::steady_clock::now();
     gtsam::LevenbergMarquardtOptimizer optimizer(graph, init, params);
+    iterations.watch(&optimizer);
     gtsam::Values result = optimizer.optimize();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
@@ -304,10 +308,13 @@ static bench::Result solve(const Scene& s, int max_iters, std::vector<double>* p
             for (int k = 0; k < 6; k++) (*pose_out)[6 * i + k] = p[k];
         }
     }
-    // GTSAM keeps its damping retries inside the iteration and exposes no count
-    // of them, so attempts can only be reported as the accepted steps.
+    // GTSAM keeps its damping retries inside iterate(): the row reports its
+    // accepted steps, and the trial count only tells which iterations were
+    // clean.
     const int iters = (int)optimizer.iterations();
-    return bench::Result{ms, iters, iters, initial_cost};
+    bench::Result row{ms, iters, iters, initial_cost};
+    row.iters = iterations.take();
+    return row;
 }
 
 // Covariance timing: for each N, the cold cost of building Marginals (factorize)
