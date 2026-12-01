@@ -16,37 +16,37 @@
 # Pure stdlib, no dependencies.
 
 # Per panel: (title, value decimals, [(label, full_iter_ms, first_iter_ms, kind)])
-# full-iter is one complete iteration (t(2 iters) - t(1 iter), setup cancelled).
-# first-iter is that same iteration plus the setup paid once. Their difference is
-# the setup, which the second chart draws.
+# full-iter is one complete iteration and first-iter one iteration plus the
+# setup paid once: the second and the first iteration of the full solve, medians
+# over the rounds. Their difference is the setup, which the second chart draws.
 # kind: "arael" solid blue bar, "other" neutral bar.
 PANELS = [
-    # 2026-10-04, min of 8 rounds (benchmarks/slam README, 1200-pose figure-8
+    # 2026-12-01, 8 rounds (benchmarks/slam README, 1200-pose figure-8
     # table). Best validated configuration per system: Ceres is sparse_cholesky
     # (its sparse_schur is slower on this scene, and iterative_schur is inexact
     # and misses the gate), SymForce is f64. The arael CG rows are inexact too,
     # and have no full-iter to plot.
     ("Landmark SLAM -- 1200 poses, 21.6k params (Apple M4 Pro)", 1, [
-        ("arael (f32)", 191.63, 553.38, "arael"),
-        ("arael (f64)", 312.35, 677.33, "arael"),
-        ("g2o (LM)", 1100.71, 1587.40, "other"),
-        ("Ceres (LM)", 1178.54, 1434.63, "other"),
-        ("factrs (LM)", 1374.72, 1711.31, "other"),
-        ("GTSAM (LM)", 1388.09, 2649.61, "other"),
-        ("SymForce (f64)", 1708.88, 2397.71, "other"),
+        ("arael (f32)", 202.10, 444.57, "arael"),
+        ("arael (f64)", 320.09, 566.70, "arael"),
+        ("g2o (LM)", 1092.20, 1568.75, "other"),
+        ("Ceres (LM)", 1201.48, 1450.40, "other"),
+        ("factrs (LM)", 1400.62, 1756.03, "other"),
+        ("SymForce (f64)", 1694.03, 2400.52, "other"),
+        ("GTSAM (LM)", 1946.19, 2145.44, "other"),
     ]),
-    # 2026-10-04, min of 32 rounds (benchmarks/loc README, Pi 5 table). Best
+    # 2026-12-01, 32 rounds (benchmarks/loc README, Pi 5 table). Best
     # validated configuration per system: Ceres is sparse_cholesky (a fixed
     # landmark map leaves nothing to marginalize, and iterative_schur is inexact),
     # SymForce is f64.
     ("Localization -- 60 poses, 360 params (Raspberry Pi 5)", 2, [
-        ("arael (f32)", 0.96, 0.96, "arael"),
-        ("arael (f64)", 0.96, 0.96, "arael"),
-        ("SymForce (f64)", 1.27, 16.66, "other"),
-        ("g2o (LM)", 4.02, 7.80, "other"),
-        ("Ceres (LM)", 5.41, 11.69, "other"),
-        ("factrs (LM)", 12.41, 20.32, "other"),
-        ("GTSAM (LM)", 13.71, 16.37, "other"),
+        ("arael (f32)", 0.90, 0.90, "arael"),
+        ("arael (f64)", 0.90, 0.90, "arael"),
+        ("SymForce (f64)", 1.34, 16.76, "other"),
+        ("g2o (LM)", 4.03, 7.85, "other"),
+        ("Ceres (LM)", 5.44, 11.75, "other"),
+        ("factrs (LM)", 12.86, 19.68, "other"),
+        ("GTSAM (LM)", 13.85, 16.49, "other"),
     ]),
 ]
 
@@ -55,22 +55,22 @@ PANELS = [
 # Per panel: (title, value decimals, [(label, peak_mb, kind)])
 MEM_PANELS = [
     ("Landmark SLAM -- peak process memory", 1, [
-        ("arael (f32)", 179.0, "arael"),
-        ("arael (f64)", 289.6, "arael"),
+        ("arael (f32)", 180.1, "arael"),
+        ("arael (f64)", 293.8, "arael"),
         ("Ceres (LM)", 461.0, "other"),
         ("g2o (LM)", 729.9, "other"),
-        ("SymForce (f64)", 838.7, "other"),
-        ("factrs (LM)", 865.1, "other"),
-        ("GTSAM (LM)", 4691.2, "other"),
+        ("SymForce (f64)", 832.0, "other"),
+        ("factrs (LM)", 864.3, "other"),
+        ("GTSAM (LM)", 4727.7, "other"),
     ]),
     ("Localization -- peak process memory", 1, [
-        ("arael (f32)", 4.4, "arael"),
-        ("arael (f64)", 5.1, "arael"),
-        ("g2o (LM)", 10.0, "other"),
+        ("arael (f32)", 4.8, "arael"),
+        ("arael (f64)", 5.5, "arael"),
+        ("g2o (LM)", 10.1, "other"),
         ("Ceres (LM)", 11.0, "other"),
-        ("factrs (LM)", 12.0, "other"),
-        ("GTSAM (LM)", 15.1, "other"),
-        ("SymForce (f64)", 20.4, "other"),
+        ("factrs (LM)", 12.2, "other"),
+        ("GTSAM (LM)", 15.4, "other"),
+        ("SymForce (f64)", 20.5, "other"),
     ]),
 ]
 
@@ -113,7 +113,7 @@ class Axis:
 # Axis per panel, per chart: the two charts plot different quantities, so they do
 # not share a scale. In PANELS order.
 AXES = {
-    "iter":  [Axis(1800.0, 600.0), Axis(16.0, 4.0)],
+    "iter":  [Axis(2400.0, 600.0), Axis(16.0, 4.0)],
     "setup": [Axis(2700.0, 900.0), Axis(25.0, 5.0)],
     # SLAM memory is linear to 1 GB and logarithmic above, so the field is
     # readable against arael without dropping GTSAM's bar off the panel.

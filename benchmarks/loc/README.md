@@ -67,8 +67,8 @@ explains it and the other columns.
 cannot be compared one on one.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.9.0/slam-loc-setup-dark.svg">
-  <img alt="Two bar charts, landmark SLAM and localization: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.9.0/slam-loc-setup-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/slam-loc-setup-dark.svg">
+  <img alt="Two bar charts, landmark SLAM and localization: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/slam-loc-setup-light.svg">
 </picture>
 
 The same two panels as the chart on the front page, with the setup drawn
@@ -117,26 +117,20 @@ conjugate gradient row.
 | factrs LM             |    91.72 |   3(3) |   30.57 |     24.84 | 0.3 |    11.903 |       40.18 |    65.0 | 25269.0409 |
 | gtsam LM              |    86.49 |   3(3) |   28.83 |     27.88 | 0.3 |    13.360 |       32.40 |    58.9 | 25269.0409 |
 
-### Raspberry Pi 5 (2026-10-04; Cortex-A76, single core, 60 poses; ROUNDS=32, ARAEL_LAMBDA0=1e-2, default damping)
+### Raspberry Pi 5 (2026-12-01; Cortex-A76, single core, 60 poses; ROUNDS=32, ARAEL_LAMBDA0=1e-2, default damping)
 
-This table and the Raspberry Pi Zero one take full-iter as t(2 iterations) -
-t(1 iteration) of two capped solves and 1st-iter as t(1 iteration), each the
-minimum over the rounds. A row whose t(2) sampled unusually well reads a
-full-iter below what its own iterations cost, and one whose t(1) did reads
-above.
-
-| system                | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
-|-----------------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|
-| arael LM f64 (band)   |     2.86 |   3(3) |    0.95 |      0.96 |     1.000 |        0.96 |     5.1 |  3274.6025 |
-| arael LM f32 (band)   |     2.89 |   3(3) |    0.96 |      0.96 |     1.000 |        0.96 |     4.4 |  3274.6025 |
-| symforce LM f64       |    19.81 |   3(3) |    6.60 |      1.27 |     1.320 |       16.66 |    20.4 |  3274.6025 |
-| symforce LM f32       |    18.12 |   3(3) |    6.04 |      1.45 |     1.509 |       14.99 |    18.1 |  3274.6025 |
-| g2o LM                |    16.09 |   3(3) |    5.36 |      4.02 |     4.167 |        7.80 |    10.0 |  3274.6025 |
-| ceres sparse_cholesky |    18.97 |   3(3) |    6.32 |      5.41 |     5.618 |       11.69 |    11.0 |  3274.6025 |
-| ceres sparse_schur    |    20.07 |   3(3) |    6.69 |      5.77 |     5.990 |       12.02 |    11.2 |  3274.6025 |
-| ceres iterative_schur\* |  19.96 |   3(3) |    6.65 |         - |         - |       11.54 |    10.9 |  3274.6025 |
-| factrs LM             |    45.19 |   3(3) |   15.06 |     12.41 |    12.879 |       20.32 |    12.0 |  3274.6025 |
-| gtsam LM              |    44.20 |   3(3) |   14.73 |     13.71 |    14.232 |       16.37 |    15.1 |  3274.6025 |
+| system                | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
+|-----------------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
+| arael LM f64 (band)   |     2.69 |   3(3) |    0.90 |      0.90 | 0.1 |     1.000 |        0.90 |     5.5 |  3274.6025 |
+| arael LM f32 (band)   |     2.70 |   3(3) |    0.90 |      0.90 | 0.0 |     1.003 |        0.90 |     4.8 |  3274.6025 |
+| symforce LM f32       |    18.05 |   3(3) |    6.02 |      1.34 | 1.0 |     1.492 |       15.23 |    18.2 |  3274.6025 |
+| symforce LM f64       |    19.62 |   3(3) |    6.54 |      1.34 | 1.7 |     1.494 |       16.76 |    20.5 |  3274.6025 |
+| g2o LM                |    16.08 |   3(3) |    5.36 |      4.03 | 0.2 |     4.489 |        7.85 |    10.1 |  3274.6025 |
+| ceres sparse_cholesky |    18.89 |   3(3) |    6.30 |      5.44 | 0.1 |     6.057 |       11.75 |    11.0 |  3274.6025 |
+| ceres sparse_schur    |    20.06 |   3(3) |    6.69 |      5.88 | 0.2 |     6.549 |       12.10 |    11.0 |  3274.6025 |
+| ceres iterative_schur\* |  19.77 |   3(3) |    6.59 |         - |   - |         - |       11.62 |    10.8 |  3274.6025 |
+| factrs LM             |    46.38 |   3(3) |   15.46 |     12.86 | 0.1 |    14.331 |       19.68 |    12.2 |  3274.6025 |
+| gtsam LM              |    44.01 |   3(3) |   14.67 |     13.85 | 0.2 |    15.431 |       16.49 |    15.4 |  3274.6025 |
 
 ### Raspberry Pi Zero (ARM1176, ARMv6, single core, 60 poses; ROUNDS=10, ARAEL_LAMBDA0=1e-2)
 
@@ -146,6 +140,11 @@ system here and the sole anchor for the validation; tiny-solver is off by
 default. factrs matches the reference initial cost to 1.1e-16, so the ARMv6
 build is bit-faithful; the arael rows go through `fast_atan` (4.4e-7, within
 the shared tolerance).
+
+This table takes full-iter as t(2 iterations) - t(1 iteration) of two capped
+solves and 1st-iter as t(1 iteration), each the minimum over the rounds. A row
+whose t(2) sampled unusually well reads a full-iter below what its own
+iterations cost, and one whose t(1) did reads above.
 
 | system                  | total ms |  iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|-------:|--------:|----------:|----------:|------------:|--------:|-----------:|

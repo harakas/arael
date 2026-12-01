@@ -15,10 +15,11 @@
 # Per panel: (title, value decimals, (x_max, tick),
 #             [(label, full_iter_ms, first_iter_ms, kind)])
 # full-iter is one complete iteration, first-iter one iteration plus the
-# setup paid once. The desktop panels take them as the second and the
-# first iteration of the full solve, medians over the rounds; the Pi
-# panels as t(2 iters) - t(1 iter) and t(1 iter) of capped solves, minima
-# over the rounds. Rows: arael first, then the rest by full-iter ascending.
+# setup paid once. The M4 Pro and Pi 5 panels take them as the second and
+# the first iteration of the full solve, medians over the rounds; the Pi
+# Zero W panel as t(2 iters) - t(1 iter) and t(1 iter) of capped solves,
+# minima over the rounds. Rows: arael first, then the rest by full-iter
+# ascending.
 PANELS = [
     # Desktop panels: 2026-11-29, 32 rounds.
     ("60 poses, 1,080 params -- Apple M4 Pro", 1, (18.0, 6.0), [
@@ -39,15 +40,15 @@ PANELS = [
         ("SymForce (f64)", 131.63, 235.58, "other"),
         ("GTSAM (LM)", 158.45, 168.30, "other"),
     ]),
-    # Pi 5 panel: 2026-10-04, min of 16 rounds.
+    # Pi 5 panel: 2026-12-01, 16 rounds.
     ("60 poses, 1,080 params -- Raspberry Pi 5", 1, (64.0, 16.0), [
-        ("arael (f32)", 5.88, 7.65, "arael"),
-        ("arael (f64)", 7.51, 9.82, "arael"),
-        ("g2o (LM)", 17.17, 29.54, "other"),
-        ("SymForce (f64)", 17.35, 52.88, "other"),
-        ("Ceres (LM)", 24.67, 43.32, "other"),
-        ("factrs (LM)", 35.19, 54.99, "other"),
-        ("GTSAM (LM)", 43.84, 50.22, "other"),
+        ("arael (f32)", 5.83, 7.26, "arael"),
+        ("arael (f64)", 7.64, 9.33, "arael"),
+        ("g2o (LM)", 17.17, 29.93, "other"),
+        ("SymForce (f64)", 17.19, 54.27, "other"),
+        ("Ceres (LM)", 24.84, 43.80, "other"),
+        ("factrs (LM)", 34.68, 52.80, "other"),
+        ("GTSAM (LM)", 45.77, 51.64, "other"),
     ]),
     # Pi Zero W panel: 2026-10-04, min of 16 rounds.
     ("60 poses, 1,080 params -- Raspberry Pi Zero W (ARMv6)", 1, (2000.0, 500.0), [
@@ -68,8 +69,8 @@ FOOT = [
      "is omitted. Every bar reaches the common optimum."),
     ("The Pi Zero W (ARMv6) has no C++ cross-build, so only arael and "
      "factrs run there."),
-    ("The Raspberry Pi panels take one iteration as a two-iteration solve "
-     "minus a one-iteration solve; the M4 Pro panels time it inside the solve."),
+    ("The Pi Zero W panel takes one iteration as a two-iteration solve "
+     "minus a one-iteration solve; the others time it inside the solve."),
 ]
 
 THEMES = {
