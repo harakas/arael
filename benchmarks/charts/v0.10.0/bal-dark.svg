@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="508" viewBox="0 0 980 508" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="979" height="507" rx="8" fill="#1a1a19" stroke="#2c2c2a"/>
+<text x="18" y="30" font-size="15" font-weight="600" fill="#ffffff">Bundle adjustment (BAL): per-iteration cost and one-time setup</text>
+<text x="962" y="30" font-size="11.5" text-anchor="end" fill="#908f88">arael 0.10.0</text>
+<text x="18" y="48" font-size="11.5" fill="#c0bfb8">Solid: one complete iteration. Faded: the setup, paid once. Apple M4 Pro, single thread. Lower is better.</text>
+<text x="18" y="70" font-size="12.5" font-weight="600" fill="#ffffff">Ladybug-49 -- 23,769 params</text>
+<line x1="154.0" y1="78" x2="154.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="154.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="236.7" y1="78" x2="236.7" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="236.7" y="226" font-size="10" text-anchor="middle" fill="#908f88">20</text>
+<line x1="319.3" y1="78" x2="319.3" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="319.3" y="226" font-size="10" text-anchor="middle" fill="#908f88">40</text>
+<line x1="402.0" y1="78" x2="402.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="402.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">60 ms</text>
+<text x="146" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 Schur</text>
+<path d="M154,81.5 L183.86,81.5 Q186.86,81.5 186.86,84.5 L186.86,90.5 Q186.86,93.5 183.86,93.5 L154,93.5 Z" fill="#3987e5"/>
+<path d="M188.86,81.5 L194.58133333333336,81.5 Q197.58133333333336,81.5 197.58133333333336,84.5 L197.58133333333336,90.5 Q197.58133333333336,93.5 194.58133333333336,93.5 L188.86,93.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="203.6" y="91.0" font-size="10.5" font-weight="600" fill="#ffffff">8.0 + 2.1</text>
+<text x="146" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 Schur</text>
+<path d="M154,100.5 L190.96933333333334,100.5 Q193.96933333333334,100.5 193.96933333333334,103.5 L193.96933333333334,109.5 Q193.96933333333334,112.5 190.96933333333334,112.5 L154,112.5 Z" fill="#3987e5"/>
+<path d="M195.96933333333334,100.5 L202.228,100.5 Q205.228,100.5 205.228,103.5 L205.228,109.5 Q205.228,112.5 202.228,112.5 L195.96933333333334,112.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="211.2" y="110.0" font-size="10.5" font-weight="600" fill="#ffffff">9.7 + 2.2</text>
+<text x="146" y="129.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 sparse</text>
+<path d="M154,119.5 L197.66533333333334,119.5 Q200.66533333333334,119.5 200.66533333333334,122.5 L200.66533333333334,128.5 Q200.66533333333334,131.5 197.66533333333334,131.5 L154,131.5 Z" fill="#3987e5"/>
+<path d="M202.66533333333334,119.5 L255.548,119.5 Q258.548,119.5 258.548,122.5 L258.548,128.5 Q258.548,131.5 255.548,131.5 L202.66533333333334,131.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="264.5" y="129.0" font-size="10.5" font-weight="600" fill="#ffffff">11.3 + 13.5</text>
+<text x="146" y="148.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 sparse</text>
+<path d="M154,138.5 L209.85866666666666,138.5 Q212.85866666666666,138.5 212.85866666666666,141.5 L212.85866666666666,147.5 Q212.85866666666666,150.5 209.85866666666666,150.5 L154,150.5 Z" fill="#3987e5"/>
+<path d="M214.85866666666666,138.5 L277.57866666666666,138.5 Q280.57866666666666,138.5 280.57866666666666,141.5 L280.57866666666666,147.5 Q280.57866666666666,150.5 277.57866666666666,150.5 L214.85866666666666,150.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="286.6" y="148.0" font-size="10.5" font-weight="600" fill="#ffffff">14.2 + 15.9</text>
+<text x="146" y="167.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres dense_schur</text>
+<path d="M154,157.5 L235.36133333333333,157.5 Q238.36133333333333,157.5 238.36133333333333,160.5 L238.36133333333333,166.5 Q238.36133333333333,169.5 235.36133333333333,169.5 L154,169.5 Z" fill="#77766f"/>
+<path d="M240.36133333333333,157.5 L336.68533333333335,157.5 Q339.68533333333335,157.5 339.68533333333335,160.5 L339.68533333333335,166.5 Q339.68533333333335,169.5 336.68533333333335,169.5 L240.36133333333333,169.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="345.7" y="167.0" font-size="10.5" fill="#ffffff">20.4 + 24.0</text>
+<text x="146" y="186.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (Schur)</text>
+<path d="M154,176.5 L236.35333333333332,176.5 Q239.35333333333332,176.5 239.35333333333332,179.5 L239.35333333333332,185.5 Q239.35333333333332,188.5 236.35333333333332,188.5 L154,188.5 Z" fill="#77766f"/>
+<path d="M241.35333333333332,176.5 L299.89866666666666,176.5 Q302.89866666666666,176.5 302.89866666666666,179.5 L302.89866666666666,185.5 Q302.89866666666666,188.5 299.89866666666666,188.5 L241.35333333333332,188.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="308.9" y="186.0" font-size="10.5" fill="#ffffff">20.6 + 14.9</text>
+<text x="146" y="205.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres sparse_schur</text>
+<path d="M154,195.5 L236.35333333333332,195.5 Q239.35333333333332,195.5 239.35333333333332,198.5 L239.35333333333332,204.5 Q239.35333333333332,207.5 236.35333333333332,207.5 L154,207.5 Z" fill="#77766f"/>
+<path d="M241.35333333333332,195.5 L366.36266666666666,195.5 Q369.36266666666666,195.5 369.36266666666666,198.5 L369.36266666666666,204.5 Q369.36266666666666,207.5 366.36266666666666,207.5 L241.35333333333332,207.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="375.4" y="205.0" font-size="10.5" fill="#ffffff">20.6 + 31.0</text>
+<text x="498" y="70" font-size="12.5" font-weight="600" fill="#ffffff">Ladybug-138 -- 60,876 params</text>
+<line x1="634.0" y1="78" x2="634.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="634.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="696.0" y1="78" x2="696.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="696.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">50</text>
+<line x1="758.0" y1="78" x2="758.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="758.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">100</text>
+<line x1="820.0" y1="78" x2="820.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="820.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">150</text>
+<line x1="882.0" y1="78" x2="882.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="882.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">200 ms</text>
+<text x="626" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 Schur</text>
+<path d="M634,81.5 L664.7156,81.5 Q667.7156,81.5 667.7156,84.5 L667.7156,90.5 Q667.7156,93.5 664.7156,93.5 L634,93.5 Z" fill="#3987e5"/>
+<path d="M669.7156,81.5 L674.5896,81.5 Q677.5896,81.5 677.5896,84.5 L677.5896,90.5 Q677.5896,93.5 674.5896,93.5 L669.7156,93.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="683.6" y="91.0" font-size="10.5" font-weight="600" fill="#ffffff">27.2 + 6.3</text>
+<text x="626" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 Schur</text>
+<path d="M634,100.5 L675.7268,100.5 Q678.7268,100.5 678.7268,103.5 L678.7268,109.5 Q678.7268,112.5 675.7268,112.5 L634,112.5 Z" fill="#3987e5"/>
+<path d="M680.7268,100.5 L685.6504,100.5 Q688.6504,100.5 688.6504,103.5 L688.6504,109.5 Q688.6504,112.5 685.6504,112.5 L680.7268,112.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="694.7" y="110.0" font-size="10.5" font-weight="600" fill="#ffffff">36.1 + 6.4</text>
+<text x="626" y="129.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 sparse</text>
+<path d="M634,119.5 L678.2812,119.5 Q681.2812,119.5 681.2812,122.5 L681.2812,128.5 Q681.2812,131.5 678.2812,131.5 L634,131.5 Z" fill="#3987e5"/>
+<path d="M683.2812,119.5 L729.0876000000001,119.5 Q732.0876000000001,119.5 732.0876000000001,122.5 L732.0876000000001,128.5 Q732.0876000000001,131.5 729.0876000000001,131.5 L683.2812,131.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="738.1" y="129.0" font-size="10.5" font-weight="600" fill="#ffffff">38.1 + 39.4</text>
+<text x="626" y="148.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 sparse</text>
+<path d="M634,138.5 L693.9548,138.5 Q696.9548,138.5 696.9548,141.5 L696.9548,147.5 Q696.9548,150.5 693.9548,150.5 L634,150.5 Z" fill="#3987e5"/>
+<path d="M698.9548,138.5 L753.6024,138.5 Q756.6024,138.5 756.6024,141.5 L756.6024,147.5 Q756.6024,150.5 753.6024,150.5 L698.9548,150.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="762.6" y="148.0" font-size="10.5" font-weight="600" fill="#ffffff">50.8 + 46.5</text>
+<text x="626" y="167.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (Schur)</text>
+<path d="M634,157.5 L718.048,157.5 Q721.048,157.5 721.048,160.5 L721.048,166.5 Q721.048,169.5 718.048,169.5 L634,169.5 Z" fill="#77766f"/>
+<path d="M723.048,157.5 L788.2976,157.5 Q791.2976,157.5 791.2976,160.5 L791.2976,166.5 Q791.2976,169.5 788.2976,169.5 L723.048,169.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="797.3" y="167.0" font-size="10.5" fill="#ffffff">70.2 + 55.0</text>
+<text x="626" y="186.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres sparse_schur</text>
+<path d="M634,176.5 L718.6556,176.5 Q721.6556,176.5 721.6556,179.5 L721.6556,185.5 Q721.6556,188.5 718.6556,188.5 L634,188.5 Z" fill="#77766f"/>
+<path d="M723.6556,176.5 L845.8584000000001,176.5 Q848.8584000000001,176.5 848.8584000000001,179.5 L848.8584000000001,185.5 Q848.8584000000001,188.5 845.8584000000001,188.5 L723.6556,188.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="854.9" y="186.0" font-size="10.5" fill="#ffffff">70.7 + 101.0</text>
+<text x="626" y="205.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres dense_schur</text>
+<path d="M634,195.5 L726.8272,195.5 Q729.8272,195.5 729.8272,198.5 L729.8272,204.5 Q729.8272,207.5 726.8272,207.5 L634,207.5 Z" fill="#77766f"/>
+<path d="M731.8272,195.5 L809.6132,195.5 Q812.6132,195.5 812.6132,198.5 L812.6132,204.5 Q812.6132,207.5 809.6132,207.5 L731.8272,207.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="818.6" y="205.0" font-size="10.5" fill="#ffffff">77.3 + 65.2</text>
+<text x="18" y="263" font-size="12.5" font-weight="600" fill="#ffffff">Ladybug-372 -- 145,617 params</text>
+<line x1="154.0" y1="271" x2="154.0" y2="407" stroke="#2c2c2a" stroke-width="1"/>
+<text x="154.0" y="419" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="216.0" y1="271" x2="216.0" y2="407" stroke="#2c2c2a" stroke-width="1"/>
+<text x="216.0" y="419" font-size="10" text-anchor="middle" fill="#908f88">200</text>
+<line x1="278.0" y1="271" x2="278.0" y2="407" stroke="#2c2c2a" stroke-width="1"/>
+<text x="278.0" y="419" font-size="10" text-anchor="middle" fill="#908f88">400</text>
+<line x1="340.0" y1="271" x2="340.0" y2="407" stroke="#2c2c2a" stroke-width="1"/>
+<text x="340.0" y="419" font-size="10" text-anchor="middle" fill="#908f88">600</text>
+<line x1="402.0" y1="271" x2="402.0" y2="407" stroke="#2c2c2a" stroke-width="1"/>
+<text x="402.0" y="419" font-size="10" text-anchor="middle" fill="#908f88">800 ms</text>
+<text x="146" y="284.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 Schur</text>
+<path d="M154,274.5 L188.0326,274.5 Q191.0326,274.5 191.0326,277.5 L191.0326,283.5 Q191.0326,286.5 188.0326,286.5 L154,286.5 Z" fill="#3987e5"/>
+<path d="M193.0326,274.5 L197.59040000000002,274.5 Q200.59040000000002,274.5 200.59040000000002,277.5 L200.59040000000002,283.5 Q200.59040000000002,286.5 197.59040000000002,286.5 L193.0326,286.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="206.6" y="284.0" font-size="10.5" font-weight="600" fill="#ffffff">119.5 + 24.4</text>
+<text x="146" y="303.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 sparse</text>
+<path d="M154,293.5 L194.89600000000002,293.5 Q197.89600000000002,293.5 197.89600000000002,296.5 L197.89600000000002,302.5 Q197.89600000000002,305.5 194.89600000000002,305.5 L154,305.5 Z" fill="#3987e5"/>
+<path d="M199.89600000000002,293.5 L229.6413,293.5 Q232.6413,293.5 232.6413,296.5 L232.6413,302.5 Q232.6413,305.5 229.6413,305.5 L199.89600000000002,305.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="238.6" y="303.0" font-size="10.5" font-weight="600" fill="#ffffff">141.6 + 105.6</text>
+<text x="146" y="322.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 Schur</text>
+<path d="M154,312.5 L209.0599,312.5 Q212.0599,312.5 212.0599,315.5 L212.0599,321.5 Q212.0599,324.5 209.0599,324.5 L154,324.5 Z" fill="#3987e5"/>
+<path d="M214.0599,312.5 L221.6371,312.5 Q224.6371,312.5 224.6371,315.5 L224.6371,321.5 Q224.6371,324.5 221.6371,324.5 L214.0599,324.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="230.6" y="322.0" font-size="10.5" font-weight="600" fill="#ffffff">187.3 + 34.1</text>
+<text x="146" y="341.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 sparse</text>
+<path d="M154,331.5 L216.78199999999998,331.5 Q219.78199999999998,331.5 219.78199999999998,334.5 L219.78199999999998,340.5 Q219.78199999999998,343.5 216.78199999999998,343.5 L154,343.5 Z" fill="#3987e5"/>
+<path d="M221.78199999999998,331.5 L254.95899999999995,331.5 Q257.95899999999995,331.5 257.95899999999995,334.5 L257.95899999999995,340.5 Q257.95899999999995,343.5 254.95899999999995,343.5 L221.78199999999998,343.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="264.0" y="341.0" font-size="10.5" font-weight="600" fill="#ffffff">212.2 + 116.7</text>
+<text x="146" y="360.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres sparse_schur</text>
+<path d="M154,350.5 L232.75009999999997,350.5 Q235.75009999999997,350.5 235.75009999999997,353.5 L235.75009999999997,359.5 Q235.75009999999997,362.5 232.75009999999997,362.5 L154,362.5 Z" fill="#77766f"/>
+<path d="M237.75009999999997,350.5 L327.7191,350.5 Q330.7191,350.5 330.7191,353.5 L330.7191,359.5 Q330.7191,362.5 327.7191,362.5 L237.75009999999997,362.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="336.7" y="360.0" font-size="10.5" fill="#ffffff">263.7 + 299.9</text>
+<text x="146" y="379.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (Schur)</text>
+<path d="M154,369.5 L236.6406,369.5 Q239.6406,369.5 239.6406,372.5 L239.6406,378.5 Q239.6406,381.5 236.6406,381.5 L154,381.5 Z" fill="#77766f"/>
+<path d="M241.6406,369.5 L286.0303,369.5 Q289.0303,369.5 289.0303,372.5 L289.0303,378.5 Q289.0303,381.5 286.0303,381.5 L241.6406,381.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="295.0" y="379.0" font-size="10.5" fill="#ffffff">276.3 + 152.9</text>
+<text x="146" y="398.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres dense_schur</text>
+<path d="M154,388.5 L294.0836,388.5 Q297.0836,388.5 297.0836,391.5 L297.0836,397.5 Q297.0836,400.5 294.0836,400.5 L154,400.5 Z" fill="#77766f"/>
+<path d="M299.0836,388.5 L358.406,388.5 Q361.406,388.5 361.406,391.5 L361.406,397.5 Q361.406,400.5 358.406,400.5 L299.0836,400.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="367.4" y="398.0" font-size="10.5" fill="#ffffff">461.6 + 201.0</text>
+<text x="498" y="263" font-size="12.5" font-weight="600" fill="#ffffff">Ladybug-1723-clean -- 484,842 params (exploratory)</text>
+<line x1="634.0" y1="271" x2="634.0" y2="388" stroke="#2c2c2a" stroke-width="1"/>
+<text x="634.0" y="400" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="716.7" y1="271" x2="716.7" y2="388" stroke="#2c2c2a" stroke-width="1"/>
+<text x="716.7" y="400" font-size="10" text-anchor="middle" fill="#908f88">1500</text>
+<line x1="799.3" y1="271" x2="799.3" y2="388" stroke="#2c2c2a" stroke-width="1"/>
+<text x="799.3" y="400" font-size="10" text-anchor="middle" fill="#908f88">3000</text>
+<line x1="882.0" y1="271" x2="882.0" y2="388" stroke="#2c2c2a" stroke-width="1"/>
+<text x="882.0" y="400" font-size="10" text-anchor="middle" fill="#908f88">4500 ms</text>
+<text x="626" y="284.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 Schur</text>
+<path d="M634,274.5 L685.3500266666666,274.5 Q688.3500266666666,274.5 688.3500266666666,277.5 L688.3500266666666,283.5 Q688.3500266666666,286.5 685.3500266666666,286.5 L634,286.5 Z" fill="#3987e5"/>
+<path d="M690.3500266666666,274.5 L695.8057244444444,274.5 Q698.8057244444444,274.5 698.8057244444444,277.5 L698.8057244444444,283.5 Q698.8057244444444,286.5 695.8057244444444,286.5 L690.3500266666666,286.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="704.8" y="284.0" font-size="10.5" font-weight="600" fill="#ffffff">986 + 153</text>
+<text x="626" y="303.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f32 sparse</text>
+<path d="M634,293.5 L710.1461688888888,293.5 Q713.1461688888888,293.5 713.1461688888888,296.5 L713.1461688888888,302.5 Q713.1461688888888,305.5 710.1461688888888,305.5 L634,305.5 Z" fill="#3987e5"/>
+<path d="M715.1461688888888,293.5 L734.5725333333332,293.5 Q737.5725333333332,293.5 737.5725333333332,296.5 L737.5725333333332,302.5 Q737.5725333333332,305.5 734.5725333333332,305.5 L715.1461688888888,305.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="743.6" y="303.0" font-size="10.5" font-weight="600" fill="#ffffff">1436 + 407</text>
+<text x="626" y="322.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 Schur</text>
+<path d="M634,312.5 L724.3565688888889,312.5 Q727.3565688888889,312.5 727.3565688888889,315.5 L727.3565688888889,321.5 Q727.3565688888889,324.5 724.3565688888889,324.5 L634,324.5 Z" fill="#3987e5"/>
+<path d="M729.3565688888889,312.5 L736.7935111111111,312.5 Q739.7935111111111,312.5 739.7935111111111,315.5 L739.7935111111111,321.5 Q739.7935111111111,324.5 736.7935111111111,324.5 L729.3565688888889,324.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="745.8" y="322.0" font-size="10.5" font-weight="600" fill="#ffffff">1694 + 189</text>
+<text x="626" y="341.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael f64 sparse</text>
+<path d="M634,331.5 L767.09248,331.5 Q770.09248,331.5 770.09248,334.5 L770.09248,340.5 Q770.09248,343.5 767.09248,343.5 L634,343.5 Z" fill="#3987e5"/>
+<path d="M772.09248,331.5 L792.4077866666667,331.5 Q795.4077866666667,331.5 795.4077866666667,334.5 L795.4077866666667,340.5 Q795.4077866666667,343.5 792.4077866666667,343.5 L772.09248,343.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="801.4" y="341.0" font-size="10.5" font-weight="600" fill="#ffffff">2469 + 423</text>
+<text x="626" y="360.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (Schur)</text>
+<path d="M634,350.5 L757.9765511111111,350.5 Q760.9765511111111,350.5 760.9765511111111,353.5 L760.9765511111111,359.5 Q760.9765511111111,362.5 757.9765511111111,362.5 L634,362.5 Z" fill="#77766f"/>
+<path d="M762.9765511111111,350.5 L794.9605333333334,350.5 Q797.9605333333334,350.5 797.9605333333334,353.5 L797.9605333333334,359.5 Q797.9605333333334,362.5 794.9605333333334,362.5 L762.9765511111111,362.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="804.0" y="360.0" font-size="10.5" fill="#ffffff">2304 + 635</text>
+<text x="626" y="379.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres sparse_schur</text>
+<path d="M634,369.5 L791.8142222222223,369.5 Q794.8142222222223,369.5 794.8142222222223,372.5 L794.8142222222223,378.5 Q794.8142222222223,381.5 791.8142222222223,381.5 L634,381.5 Z" fill="#77766f"/>
+<path d="M796.8142222222223,369.5 L860.8359466666667,369.5 Q863.8359466666667,369.5 863.8359466666667,372.5 L863.8359466666667,378.5 Q863.8359466666667,381.5 860.8359466666667,381.5 L796.8142222222223,381.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="869.8" y="379.0" font-size="10.5" fill="#ffffff">2918 + 1216</text>
+<text x="18" y="442" font-size="10.5" fill="#908f88">Setup is assembly, ordering and symbolic factorization: done once, reused by every later iteration.</text>
+<text x="18" y="456" font-size="10.5" fill="#908f88">Not plotted: the CG rows -- arael Schur-CG and CG-implicit, Ceres iterative_schur, g2o PCG. Their inexact steps vary in size, so they report no full-iter; the bal README reads them on total ms.</text>
+<text x="18" y="470" font-size="10.5" fill="#908f88">Ladybug-1723-clean is exploratory: no system reaches the shared tolerances there, and its f32 rows stop well above the plateau the f64 rows reach, so their iterations are not doing the same work.</text>
+<text x="18" y="484" font-size="10.5" fill="#908f88">The Ladybug-1723-clean panel takes one iteration as a two-iteration solve minus a one-iteration solve; the others time it inside the solve.</text>
+</svg>

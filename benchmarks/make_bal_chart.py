@@ -15,38 +15,40 @@
 
 # Per panel: (title, value decimals, (x_max, tick),
 #             [(label, full_iter_ms, first_iter_ms, kind)])
-# full-iter is one complete iteration (t(2 iters) - t(1 iter), setup
-# cancelled); first-iter is that same iteration plus the setup paid once.
-# Rows: arael first, then the rest, each group by full-iter ascending.
+# full-iter is one complete iteration, first-iter one iteration plus the
+# setup paid once. The first three panels take them as the second and the
+# first iteration of the full solve, medians over the rounds; the
+# Ladybug-1723-clean panel as t(2 iters) - t(1 iter) and t(1 iter) of capped
+# solves. Rows: arael first, then the rest, each group by full-iter ascending.
 PANELS = [
-    # The first three panels: 2026-10-03, min of 32 rounds at Ladybug-49, 8 at
-    # 138, 4 at 372.
+    # The first three panels: 2026-12-01, 32 rounds at Ladybug-49, 8 at 138,
+    # 4 at 372.
     ("Ladybug-49 -- 23,769 params", 1, (60.0, 20.0), [
-        ("arael f32 Schur", 7.21, 9.80, "arael"),
-        ("arael f64 Schur", 8.67, 11.93, "arael"),
-        ("arael f32 sparse", 10.35, 25.22, "arael"),
-        ("arael f64 sparse", 12.89, 27.94, "arael"),
-        ("Ceres dense_schur", 18.72, 37.01, "other"),
-        ("Ceres sparse_schur", 19.45, 48.01, "other"),
-        ("g2o (Schur)", 19.74, 32.91, "other"),
+        ("arael f32 Schur", 7.95, 10.06, "arael"),
+        ("arael f64 Schur", 9.67, 11.91, "arael"),
+        ("arael f32 sparse", 11.29, 24.81, "arael"),
+        ("arael f64 sparse", 14.24, 30.14, "arael"),
+        ("Ceres dense_schur", 20.41, 44.44, "other"),
+        ("g2o (Schur)", 20.65, 35.54, "other"),
+        ("Ceres sparse_schur", 20.65, 51.62, "other"),
     ]),
     ("Ladybug-138 -- 60,876 params", 1, (200.0, 50.0), [
-        ("arael f32 Schur", 25.17, 33.31, "arael"),
-        ("arael f64 Schur", 34.36, 42.62, "arael"),
-        ("arael f32 sparse", 36.46, 78.26, "arael"),
-        ("arael f64 sparse", 47.21, 90.71, "arael"),
-        ("g2o (Schur)", 67.42, 119.43, "other"),
-        ("Ceres sparse_schur", 69.47, 165.81, "other"),
-        ("Ceres dense_schur", 73.02, 134.34, "other"),
+        ("arael f32 Schur", 27.19, 33.54, "arael"),
+        ("arael f64 Schur", 36.07, 42.46, "arael"),
+        ("arael f32 sparse", 38.13, 77.49, "arael"),
+        ("arael f64 sparse", 50.77, 97.26, "arael"),
+        ("g2o (Schur)", 70.20, 125.24, "other"),
+        ("Ceres sparse_schur", 70.69, 171.66, "other"),
+        ("Ceres dense_schur", 77.28, 142.43, "other"),
     ]),
     ("Ladybug-372 -- 145,617 params", 1, (800.0, 200.0), [
-        ("arael f32 Schur", 115.71, 144.26, "arael"),
-        ("arael f32 sparse", 134.39, 249.80, "arael"),
-        ("arael f64 Schur", 177.61, 217.10, "arael"),
-        ("arael f64 sparse", 202.88, 324.57, "arael"),
-        ("Ceres sparse_schur", 261.19, 552.58, "other"),
-        ("g2o (Schur)", 275.77, 420.09, "other"),
-        ("Ceres dense_schur", 467.80, 643.84, "other"),
+        ("arael f32 Schur", 119.46, 143.84, "arael"),
+        ("arael f32 sparse", 141.60, 247.23, "arael"),
+        ("arael f64 Schur", 187.29, 221.41, "arael"),
+        ("arael f64 sparse", 212.20, 328.90, "arael"),
+        ("Ceres sparse_schur", 263.71, 563.61, "other"),
+        ("g2o (Schur)", 276.26, 429.13, "other"),
+        ("Ceres dense_schur", 461.56, 662.60, "other"),
     ]),
     # 2026-10-03, one round. Exploratory: no system meets the shared tolerances
     # here, and the f32 rows stop far above the plateau the f64 rows reach --
@@ -73,6 +75,8 @@ FOOT = [
     ("Ladybug-1723-clean is exploratory: no system reaches the shared "
      "tolerances there, and its f32 rows stop well above the plateau the f64 "
      "rows reach, so their iterations are not doing the same work."),
+    ("The Ladybug-1723-clean panel takes one iteration as a two-iteration "
+     "solve minus a one-iteration solve; the others time it inside the solve."),
 ]
 
 THEMES = {
