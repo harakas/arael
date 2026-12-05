@@ -16,36 +16,35 @@
 THREADS = [1, 2, 4, 8]
 
 # Per panel: (title, [(label, [full_iter_ms at each of THREADS], kind, gpu_ms)])
-# full-iter is one complete iteration (t(2 iters) - t(1 iter), setup cancelled).
+# full-iter is one complete iteration: the second iteration of the full
+# solve, timed inside it, the median over the rounds (benchmarks/README.md).
 # kind: "arael" the blue ramp, "other" the neutral ramp. gpu_ms: the full
 # iteration on the GPU with 8 host threads, None for a system without one.
 #
-# Every run: ROUNDS=6 BENCH_PIN=0 BENCH_NO_MEM=1, BENCH_THREADS=n with
+# Every run: ROUNDS=12 BENCH_PIN=0 BENCH_NO_MEM=1, BENCH_THREADS=n with
 # OPENBLAS_NUM_THREADS=n OMP_NUM_THREADS=n; the GPU rows add ARAEL_GPU=cuda
 # and --features gpu-cuda at BENCH_THREADS=8.
 #
-# The data: 2026-11-28, arael 0.10.0-dev, rustc 1.99.1 with the repository's
-# flags, Ceres 2.2.0, CUDA 12.9. Two runs of each, pooled as the harness
-# pools its rounds: t(1 iter) = 1st-iter and t(2 iters) = 1st-iter +
-# full-iter are each the minimum over both runs, and the bar is their
-# difference.
+# The data: 2026-12-05, arael 0.10.0-dev (afe0b1be), rustc 1.99.1 with the
+# repository's flags, Ceres 2.2.0, CUDA 12.9; one run of each. full-iter's
+# standard error is at most 2.3% in every cell.
 PANELS = [
     # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
     # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky'.
     # Ceres is sparse_cholesky, its best validated configuration on this scene.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [260.93, 148.29, 98.55, 68.36], "arael", 16.83),
-        ("arael (f32)", [187.59, 104.79, 62.35, 45.16], "arael", 4.02),
-        ("Ceres (LM)", [926.36, 656.73, 496.50, 426.96], "other", None),
+        ("arael (f64)", [257.38, 150.17, 95.05, 69.71], "arael", 17.23),
+        ("arael (f32)", [187.61, 113.40, 64.44, 47.00], "arael", 4.48),
+        ("Ceres (LM)", [946.81, 648.08, 506.08, 454.46], "other", None),
     ]),
     # benchmarks/bal: BAL_ONLY=372
     # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur'.
     # arael is its Schur route, Ceres sparse_schur; the iterative rows are
     # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [179.96, 99.55, 64.92, 46.16], "arael", 9.16),
-        ("arael (f32)", [121.77, 76.71, 44.14, 31.35], "arael", 2.73),
-        ("Ceres (LM)", [279.83, 177.54, 103.29, 74.36], "other", None),
+        ("arael (f64)", [174.78, 105.58, 66.69, 45.86], "arael", 9.18),
+        ("arael (f32)", [114.13, 68.44, 42.74, 28.73], "arael", 2.73),
+        ("Ceres (LM)", [286.77, 176.84, 106.05, 98.03], "other", None),
     ]),
 ]
 
@@ -60,8 +59,10 @@ FOOT = [
      "the GPU, with 8 threads on the host."),
     ("The number after the 8-thread bar and after the GPU bar is the speedup "
      "over one thread."),
-    ("One complete iteration, unpinned. Time excludes setup -- assembly, "
-     "ordering and symbolic factorization -- which every system pays once."),
+    ("One complete iteration: the second of each solve, the median over 12 "
+     "rounds, unpinned."),
+    ("Time excludes setup -- assembly, ordering and symbolic factorization -- "
+     "which every system pays once, in its first iteration."),
     ("Every bar reaches its problem's common optimum, cross-validated "
      "against Ceres."),
 ]
