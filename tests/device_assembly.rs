@@ -465,6 +465,21 @@ fn consistent_optimum() -> f64 {
     arael::simple_lm::lm_solve(&x, &mut solver, &mut s, &to_the_optimum()).unwrap().end_cost
 }
 
+/// An f64 root's scalar is its wide scalar, so the body's `with_wide`
+/// scopes are dropped: the residuals read the rotation the derivatives
+/// read. The f32 twin keeps the scopes and reads the wide rotation in them.
+#[test]
+fn an_f64_root_s_kernels_drop_the_wide_scopes() {
+    let (cameras, points, observations) = consistent_scene::<f64>();
+    let wide = Scene { cameras, points, observations };
+    let (cameras, points, observations) = consistent_scene::<f32>();
+    let narrow = SceneF { cameras, points, observations };
+    let source = LmProblemInternals::<f64>::device_root(&wide).unwrap().device_cpp();
+    assert!(!source.contains("rotation_matrix_wide"), "the f64 root's kernels read the wide rotation");
+    let source = LmProblemInternals::<f32>::device_root(&narrow).unwrap().device_cpp();
+    assert!(source.contains("rotation_matrix_wide"), "the f32 root's kernels lost the wide rotation");
+}
+
 /// The same for an f32 root, run to the optimum: the device route, its sums
 /// wide, lands on the f64 model's optimum to 1e-4; the CPU's f32 route, its
 /// gradient and Hessian summed in f32, to 1e-3.

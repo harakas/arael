@@ -751,6 +751,11 @@ dropped: `with_wide` widens a value, not the Jacobian. In f64 code with the
 f64 wide scalar it is the identity, and the simplifier removes it around a
 symbol, a constant expression, or inside another `with_wide`.
 
+`strip_with_wide(e)` is `e` with every scope removed. A generator for code
+whose scalar is the wide scalar strips the scopes before the CSE, so the
+wrapped expressions share subexpressions with the code around them; the
+arael macro does on a root whose scalar is its wide scalar (an f64 root).
+
 ```rust,ignore
 // A residual whose intermediates are thousands of times its own size:
 // in f32 the predicted pixel rounds at f * eps_f32, about 6e-5 px at a
@@ -765,7 +770,8 @@ again in the wide scalar. Every `with_wide` of one scope level fuses into
 one wide block that shares the work between them (`cse_scoped` emits it as
 `let (__w0, __w1) = { ... };`), and a scope inside a `branch` or `select`
 arm belongs to that arm. The cost is one wide evaluation of the wrapped
-expressions per residual. Literals inside a block are written in the wide
+expressions per residual, also where the wide scalar is the code's own:
+strip the scopes there (`strip_with_wide`). Literals inside a block are written in the wide
 scalar: suffixed for `f32` / `f64`, through
 `arael::utils::WideScalar::from_f64` for any other type. `to_rust` on an
 expression that still holds a scope writes it inline, in f64.

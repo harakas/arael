@@ -1117,7 +1117,10 @@ code. The dialect:
   its N-way forms.
 - **Precision scope**: `with_wide(x)` computes `x` in f64 whatever the
   root's scalar and narrows the value back; the derivatives of `x` stay
-  in the root's scalar, and on an f64 root the scope is the identity.
+  in the root's scalar. On an f64 root, whose scalar is the wide scalar,
+  the macro drops the scope: the body generates the code it would
+  without it, so one body serves an f32 and an f64 root at no cost to
+  the f64 one.
   Use it in an f32 model around a residual whose intermediates are far
   larger than the residual itself, such as a projection at a focal
   length of 1000 whose predicted pixel rounds at 6e-5 px in f32:
@@ -1136,8 +1139,8 @@ code. The dialect:
   "Parameter types"); outside the scope, and in every derivative, the
   body reads the rounded one. Every other precomputed value, the plain
   rotation params' matrices, `symbolic =` fields and transforms, enters
-  the scope at its own precision. The cost is one wide evaluation of
-  the wrapped expressions per residual. Code generation: [SYM.md](SYM.md),
+  the scope at its own precision. The cost on an f32 root is one wide
+  evaluation of the wrapped expressions per residual. Code generation: [SYM.md](SYM.md),
   "Precision: `with_wide`".
 - **`match`**: `match k { 0 => a, 1 => b, _ => d }` on a scalar picks
   an arm by an integer at runtime. It compiles to a `match` that

@@ -2322,9 +2322,20 @@ pub fn with_wide_arg(e: &E) -> Option<&E> {
     }
 }
 
-/// `e` with every [`with_wide`] scope in it removed: the inside of a scope
-/// is already wide, so a scope nested in it is the identity.
-pub(crate) fn strip_with_wide(e: &E) -> E {
+/// `e` with every [`with_wide`] scope in it removed, the wrapped
+/// expressions left in their place. For code whose scalar is the wide
+/// scalar, where a scope computes what the code around it computes:
+/// without the scopes the CSE shares subexpressions across them. Also what
+/// a scope nested in another is: the inside is already wide.
+///
+/// ```
+/// use arael_sym::{strip_with_wide, symbol, with_wide};
+/// let (x, y) = (symbol("x"), symbol("y"));
+/// assert_eq!(strip_with_wide(&with_wide(x.clone() * y.clone())), x.clone() * y.clone());
+/// let e = with_wide(x.clone() * y.clone()) + y.clone();
+/// assert_eq!(strip_with_wide(&e).simplify(), (x * y.clone() + y).simplify());
+/// ```
+pub fn strip_with_wide(e: &E) -> E {
     if let Some(inner) = with_wide_arg(e) {
         return strip_with_wide(inner);
     }

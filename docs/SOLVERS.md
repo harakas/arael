@@ -1089,8 +1089,10 @@ is in the GPU's wide scalar, chosen with `GpuDevice::with_wide`:
 
 In the wide scalar are an f64 root's values (with df32 they compute in
 48 bits instead of the host's 53), an f32 root's cost with `cost_f64`, a
-`MixedEulerAngleParam`'s reference, the `with_wide` scopes of constraint
-bodies, the norms the stopping rules read and the refinement's residual.
+`MixedEulerAngleParam`'s reference, the `with_wide` scopes of an f32
+root's constraint bodies (an f64 root has none: the macro drops them, and
+the wrapped values compute in f64 with the rest of the body), the norms
+the stopping rules read and the refinement's residual.
 The GPU sums without atomic operations, in trees: `cost_kahan`,
 `grad_kahan` and `grad_f64` have no effect on its assembly.
 

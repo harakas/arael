@@ -218,6 +218,14 @@ struct RotPlainMixedF32 { rows: refs::Vec<RotPlainMixed<f32>> }
 #[arael(root, f32, jacobian)]
 struct RotScopeEulerF32 { rows: refs::Vec<RotScopeEuler<f32>> }
 
+#[arael::model]
+#[arael(root, jacobian)]
+struct RotScopeMixedF64 { rows: refs::Vec<RotScopeMixed<f64>> }
+
+#[arael::model]
+#[arael(root, jacobian)]
+struct RotPlainMixedF64 { rows: refs::Vec<RotPlainMixed<f64>> }
+
 /// A camera at a general rotation looking at a point 2000 units out:
 /// an f32 transform carries about 1e-4 of error into a residual of 1e-2.
 /// Every value is an exact f32.
@@ -274,6 +282,33 @@ fn a_mixed_rotation_is_read_in_f64_inside_the_scope() {
     let (r_euler, _, _) = evaluate(&mut build_rotation!(RotScopeEulerF32, RotScopeEuler, EulerAngleParam::new));
     let worst = worst_rotation_error(&r_euler);
     assert!(worst > 1e-4, "an f32 EulerAngleParam in the scope was expected to be bounded by its rounding, worst {worst:e}");
+}
+
+/// An f64 root's scalar is the wide scalar: the scope is dropped, so the
+/// body with it is the body without it, a mixed rotation included.
+#[test]
+fn an_f64_root_computes_a_scoped_mixed_rotation_as_the_plain_one() {
+    macro_rules! build {
+        ($root:ident, $row:ident) => {{
+            let mut rows = refs::Vec::new();
+            for i in 0..N {
+                let (ea, p, t) = rotation_inputs(i);
+                let (d, _) = rotation_reference(i);
+                rows.push($row {
+                    ea: MixedEulerAngleParam::new(ea.cast::<f64>()),
+                    p: p.cast(), t: t.cast(), d: d as f64, hb: SelfBlock::new(),
+                });
+            }
+            $root { rows }
+        }};
+    }
+    let (r_scope, d_scope, g_scope) = evaluate(&mut build!(RotScopeMixedF64, RotScopeMixed));
+    let (r_plain, d_plain, g_plain) = evaluate(&mut build!(RotPlainMixedF64, RotPlainMixed));
+    assert_eq!(r_scope, r_plain);
+    assert_eq!(d_scope, d_plain);
+    assert_eq!(g_scope, g_plain);
+    let worst = worst_rotation_error(&r_scope);
+    assert!(worst < 1e-9, "the f64 residuals are off by {worst:e} relative");
 }
 
 /// Re-centering the mixed param's reference a thousand times leaves it a

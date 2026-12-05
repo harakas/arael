@@ -2762,13 +2762,33 @@ fn off_branch_guard(exprs: &[arael_sym::E]) -> Option<arael_sym::E> {
     }
 }
 
-/// Apply substitutions to a list of expressions. Returns the modified expressions.
-fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions) {
+/// Whether a root's scalar is its wide scalar (an f64 root with the f64
+/// wide scalar): a `with_wide` scope then computes what the code around it
+/// computes. Compared by the last path segment, as [`check_wide_field`]
+/// compares.
+fn wide_is_scalar(precision: &str, wide: &str) -> bool {
+    wide.rsplit("::").next().unwrap_or(wide).trim() == precision
+}
+
+/// Apply substitutions to a list of expressions, in place. `drop_wide`
+/// ([`wide_is_scalar`]) removes the `with_wide` scopes instead of pointing
+/// them at the wide rotation copies.
+fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions, drop_wide: bool) {
     // Every target is a cached()/symbol node matched by exact structural
     // equality; replace_many resolves them all in one memoized pass, applying
     // subs in list order (first mapping wins on a duplicate target).
     for e in exprs.iter_mut() {
         *e = arael_sym::cse::replace_many(e, &subs.subs);
+    }
+    // Where the scalar is the wide scalar the scopes go: their contents
+    // then share subexpressions with the rest of the body, and read the
+    // same rotation entries as it, which hold the same values as the wide
+    // copies.
+    if drop_wide {
+        for e in exprs.iter_mut() {
+            *e = arael_sym::strip_with_wide(e);
+        }
+        return;
     }
     // Inside a `with_wide` scope a cached rotation reads its f64 copy: the
     // rotation params keep `rotation_matrix_wide` next to `rotation_matrix`
@@ -4811,6 +4831,7 @@ pub fn generate_root_methods(
     serde: bool,
 ) -> syn::Result<TokenStream2> {
     let stashed = crate::registry_constraints();
+    let drop_wide = wide_is_scalar(precision, wide);
     // The device head (docs/dev/GPU.md, E9 stage 3): the constraints with a
     // device form, and why the root has no device assembly when one lacks it.
     let mut device_constraints: Vec<crate::device::DevConstraint> = Vec::new();
@@ -6902,7 +6923,7 @@ pub fn generate_root_methods(
             let Some(loss_e) = &loss_expr else { return Ok(quote! {}); };
             let mut exprs = vec![loss_e.clone()];
             if want_weight { exprs.push(loss_e.diff(LOSS_ARG_SYM)); }
-            apply_substitutions(&mut exprs, &all_subs);
+            apply_substitutions(&mut exprs, &all_subs, drop_wide);
             if fast_atan { replace_atan_fast(&mut exprs); }
             let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
             let stmts = cse_stmts(&ints, Some(""))?;
@@ -6932,7 +6953,7 @@ pub fn generate_root_methods(
         let loss_off_cost: Option<TokenStream2> = match &loss_off {
             Some(rho0) => {
                 let mut exprs = vec![rho0.clone()];
-                apply_substitutions(&mut exprs, &all_subs);
+                apply_substitutions(&mut exprs, &all_subs, drop_wide);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
                 let stmts = cse_stmts(&ints, Some(""))?;
@@ -6946,7 +6967,7 @@ pub fn generate_root_methods(
         // and the weight for its assembly kernel.
         let device_loss: Option<crate::device::DevLoss> = loss_expr.as_ref().map(|loss_e| {
             let cse = |mut exprs: Vec<arael_sym::E>| {
-                apply_substitutions(&mut exprs, &all_subs);
+                apply_substitutions(&mut exprs, &all_subs, drop_wide);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 arael_sym::cse_scoped_wide(&exprs, wide)
             };
@@ -6986,7 +7007,7 @@ pub fn generate_root_methods(
         // --- Cost-only code: differentiate FIRST, then apply substitutions, then CSE ---
         // Apply substitutions to residuals (cost-only, no derivatives)
         let mut cost_exprs = residual_exprs.clone();
-        apply_substitutions(&mut cost_exprs, &all_subs);
+        apply_substitutions(&mut cost_exprs, &all_subs, drop_wide);
         if fast_atan { replace_atan_fast(&mut cost_exprs); }
         finish_batch(&mut cost_exprs, proc_macro2::Span::call_site(), false)?;
         let (cost_intermediates, cost_simplified) = arael_sym::cse_scoped_wide(&cost_exprs, wide);
@@ -7014,7 +7035,7 @@ pub fn generate_root_methods(
             }
         }
         // Apply substitutions AFTER differentiation, BEFORE CSE
-        apply_substitutions(&mut all_gh_exprs, &all_subs);
+        apply_substitutions(&mut all_gh_exprs, &all_subs, drop_wide);
         if fast_atan { replace_atan_fast(&mut all_gh_exprs); }
         // Dead-branch skip: when every row and derivative sits under one
         // `branch` condition with zero on its other side, the rows are all
@@ -7616,7 +7637,7 @@ pub fn generate_root_methods(
             let (jac_w_finalize, row_scale): (TokenStream2, TokenStream2) = if loss_present {
                 let loss_e = loss_expr.as_ref().unwrap();
                 let mut exprs = vec![loss_e.diff(LOSS_ARG_SYM)];
-                apply_substitutions(&mut exprs, &all_subs);
+                apply_substitutions(&mut exprs, &all_subs, drop_wide);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
                 let stmts = cse_stmts(&ints, Some(""))?;
@@ -12188,4 +12209,60 @@ pub(crate) fn struct_uses_coo(struct_name: &str) -> bool {
                 &g.stream().into_iter().collect::<Vec<_>>(), &err_ident);
             matches!(parsed, Ok(Some(c)) if c.block_fields.iter().any(|bf| bf == "coo"))
         })
+}
+
+#[cfg(test)]
+mod wide_scope_tests {
+    use super::*;
+    use arael_sym::{cached, symbol, wide, with_wide, with_wide_arg, E};
+
+    /// A residual value in a scope plus a term outside it, both through
+    /// one cached rotation entry, and the entry's substitutions.
+    fn scoped() -> (E, Substitutions) {
+        let entry = cached(symbol("r00"));
+        let plain = symbol("cam.ea.rotation_matrix[0].x");
+        let subs = Substitutions {
+            subs: vec![(entry.clone(), plain.clone())],
+            wide: vec![(plain, wide(symbol("cam.ea.rotation_matrix_wide[0].x")))],
+        };
+        (with_wide(entry.clone() * symbol("p") - symbol("d")) + entry * symbol("q"), subs)
+    }
+
+    fn scopes(e: &E) -> usize {
+        let mut n = 0;
+        e.for_each_node(&mut |node| n += with_wide_arg(node).is_some() as usize);
+        n
+    }
+
+    #[test]
+    fn a_scope_reads_the_wide_rotation() {
+        let (e, subs) = scoped();
+        let mut exprs = vec![e];
+        apply_substitutions(&mut exprs, &subs, false);
+        let text = exprs[0].to_string();
+        assert_eq!(scopes(&exprs[0]), 1, "{text}");
+        assert!(text.contains("rotation_matrix_wide[0].x") && text.contains("rotation_matrix[0].x"), "{text}");
+    }
+
+    #[test]
+    fn the_scopes_go_where_the_scalar_is_the_wide_scalar() {
+        let (e, subs) = scoped();
+        let mut exprs = vec![e];
+        apply_substitutions(&mut exprs, &subs, true);
+        let text = exprs[0].to_string();
+        assert_eq!(scopes(&exprs[0]), 0, "{text}");
+        assert!(!text.contains("rotation_matrix_wide") && text.contains("rotation_matrix[0].x"), "{text}");
+        // one read of the entry is left for the CSE to share
+        let (inters, _) = arael_sym::cse_scoped_wide(&exprs, "f64");
+        assert!(inters.iter().all(|i| !matches!(i, arael_sym::cse::Intermediate::Wide { .. })));
+    }
+
+    #[test]
+    fn the_wide_scalar_is_compared_by_its_last_segment() {
+        assert!(wide_is_scalar("f64", "f64"));
+        assert!(wide_is_scalar("f64", "core::primitive::f64"));
+        assert!(!wide_is_scalar("f32", "f64"));
+        assert!(!wide_is_scalar("f32", "arael::df32"));
+        assert!(!wide_is_scalar("f64", "df32"));
+    }
 }
