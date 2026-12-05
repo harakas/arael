@@ -28,6 +28,7 @@ license = "MIT"
 repository = "https://github.com/harakas/arael"
 keywords = ["optimization", "nonlinear", "least-squares", "symbolic-math", "slam"]
 categories = ["science::robotics", "mathematics", "algorithms"]
+exclude = ["docs/*.pdf", "docs/dev/"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs-header.html"]
