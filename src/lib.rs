@@ -122,6 +122,10 @@
 //! adjustment, against Ceres on the same machine (see [Threads](#threads)
 //! and [Solving on a GPU](#solving-on-a-gpu)).
 //!
+//! Landmark SLAM at 1200 poses and bundle adjustment on Ladybug-372 run
+//! about 4 times faster on eight threads than on one, and 15 to 42 times
+//! faster on an NVIDIA GeForce RTX 4090 GPU.
+//!
 //! # Scope
 //!
 //! Arael is a nonlinear optimization framework, not a complete SLAM or

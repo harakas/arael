@@ -6,8 +6,10 @@
 # each a group of bars per system: one complete iteration at 1, 2, 4 and 8
 # threads, light to dark, and for arael a fifth bar, the GPU with 8 host
 # threads. The number after the darkest bar and after the GPU bar is its
-# speedup over one thread. Update the data after re-running the benchmarks
-# (the commands are with each panel), then run:
+# speedup over one thread. The Benchmarks text of README.md and src/lib.rs
+# quotes the speedups at 8 threads and on the GPU: update it with the data.
+# Update the data after re-running the benchmarks (the commands are with each
+# panel), then run:
 #
 #   python3 make_threads_chart.py
 #
