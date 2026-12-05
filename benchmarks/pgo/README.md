@@ -332,7 +332,7 @@ same `PANELS` table -- one bar per system, its best validated
 configuration -- so they cannot disagree. After re-running the benchmark,
 update that table from the results below and re-run it.
 
-## Results (2026-11-29, aarch64 VM, single core enforced by the harness, 32 interleaved rounds)
+## Results (2026-11-29, Apple M4 Pro, single core enforced by the harness, 32 interleaved rounds)
 
 full-norm is relative to `arael LM f64` (the columns:
 [benchmarks/README.md](../README.md#reading-a-table)). The g2o PCG rows
