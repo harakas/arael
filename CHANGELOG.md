@@ -31,6 +31,17 @@ is cut.
   `bal_demo` in cxx-examples does bundle adjustment from C++ on the CPU
   or a GPU.
 
+### Breaking
+
+- For hand-written backends: `LmSolver::compute` and
+  `LmSolver::solve_damped` report a failure as a `SolveFailureKind`.
+  Before, `compute` returned a `SetupError` and `solve_damped` a bool.
+- `SolveFailureKind` has a new variant, `Device`, and is no longer
+  `Copy`. `ReducedOrdering` has a new variant, `Natural`.
+- arael-faer: `supernodal_solve` and `supernodal_solve_multi` take a
+  thread count.
+- arael-sym: `cse::Intermediate` has a new variant, `Wide`.
+
 ### Changed
 
 - With landmarks marginalized, `SolveOrdering::Amd` and
