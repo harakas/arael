@@ -478,7 +478,7 @@ silicon); the runtimes load their libraries at run time, so a build needs
 no CUDA toolkit or ROCm.
 
 ```toml
-arael = { version = "0.9", features = ["gpu-cuda", "gpu-hip"] }
+arael = { version = "0.10", features = ["gpu-cuda", "gpu-hip"] }
 ```
 
 ```rust,ignore

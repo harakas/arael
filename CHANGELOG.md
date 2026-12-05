@@ -3,6 +3,89 @@
 Released versions only; entries are written from the commit log when a release
 is cut.
 
+## 0.10.0 - unreleased
+
+### Added
+
+- **Solving on a GPU.** With the `gpu-cuda` (NVIDIA), `gpu-hip` (AMD) or
+  `gpu-metal` (Apple silicon) feature, `SparseFaerOptions::with_gpu`
+  runs a sparse solve on the GPU: the assembly, the factorization or
+  conjugate gradients, and the solver loop. Kernels are compiled at
+  first use and cached on disk. The runtime is the new `arael-gpu`
+  crate. See docs/SOLVERS.md.
+- `GpuDevice::detect()` and `GpuDevice::available()` find the machine's
+  GPUs. `LmResult::gpu` reports what a solve did on one.
+- **Mixed precision.** `MixedPrecision` factors in f32 under an f64
+  solve and refines the solution to f64, on the CPU and on a GPU.
+- `with_wide(x)` in a constraint body computes `x` in f64 inside an f32
+  model, for residuals that lose digits in f32.
+  `MixedEulerAngleParam` keeps its rotation in f64 for such bodies.
+- `df32`, two f32 numbers used as one wider number, for targets without
+  f64; `wide = df32` on the root makes `with_wide` use it.
+- `grad_kahan` and `grad_f64` on the root sum the gradient with more
+  precision, as `cost_kahan` and `cost_f64` do for the cost.
+- A timed solve reports where its setup time went.
+- arael-sym: `to_cpp` and `to_cubecl` print an expression as C++ or
+  CubeCL code for GPU kernels; `strip_with_wide`.
+- Examples: `slam_demo` solves on the machine's GPU when it has one;
+  `bal_demo` in cxx-examples does bundle adjustment from C++ on the CPU
+  or a GPU.
+
+### Changed
+
+- With landmarks marginalized, `SolveOrdering::Amd` and
+  `SolveOrdering::Natural` now order the reduced system as asked.
+  Before, only nested dissection was honoured.
+
+### Fixed
+
+- An f32 solve could stop short of the optimum, taken for converged.
+- After a long f32 solve the model could cost slightly more than the
+  solve reported.
+- A custom loss that is not zero at zero was miscounted for constraints
+  switched off by a `branch`.
+- The Cauchy, Tukey and soft-L1 losses lost precision for residuals far
+  below their scale.
+- `CovMode::AllMarginals` could panic, and a covariance query on a
+  single parameter returned an empty matrix.
+- A constraint writing a block of a parent that has parameters
+  panicked.
+- A constant as the first argument of `atan2` or `pow` in a constraint
+  body did not compile.
+- An integer or bool field used as a number in a constraint body is
+  now a clear macro error.
+- A data race in the threaded supernodal factorization.
+- `cargo arael export` left behind files it no longer generates.
+
+### Performance
+
+- The analysis of a problem's structure, paid on its first solve, is
+  faster, and runs on threads in a threaded solve.
+
+### C++, Python and JavaScript
+
+- Solving on a GPU from C++ and Python, and mixed precision from C++,
+  Python and JavaScript.
+- `set_log_sink` sends arael's log messages to a callback
+  (`setLogSink` in JavaScript). The JavaScript interface also gets
+  `setLogLevel`, and writes to the console when no sink is set.
+- A root deriving serde's `Serialize` and `Deserialize` gets
+  `save_json` and `load_json` in C, C++ and Python.
+- C++ collections fill and read many elements in one call, as Python's
+  already did.
+- The C++ and Python enums `FaerOrdering` and `SchurSolve` are renamed
+  `SolveOrdering` and `SchurMethod`, as in Rust. The old names still
+  work, deprecated.
+- `cargo arael kernels` writes out a model's GPU kernels; it needs no
+  GPU.
+- CMake: `ARAEL_GPU` selects the GPU runtimes to build in.
+- Fixed: from Python on arm64, small vectors and matrices passed by
+  value could arrive corrupted.
+
+### arael-sketch
+
+- Updated to egui 0.37.
+
 ## 0.9.3 - 2026-10-27
 
 ### Added
