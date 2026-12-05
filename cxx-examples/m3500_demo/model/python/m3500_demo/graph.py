@@ -75,6 +75,31 @@ def set_log_level(level):
     _f.graph_set_log_level(int(level))
 
 
+_log_sink = None
+
+
+def set_log_sink(sink):
+    """Send arael's log messages to `sink(level, message)` instead of
+    stderr, `level` a LogLevel and `message` a str; None puts stderr
+    back. Process-wide: all models and roots share it. The sink is
+    called on whichever thread logs. An exception it raises is printed
+    and dropped. Must not be called from inside a sink."""
+    global _log_sink
+    load()
+    if sink is None:
+        _f.graph_set_log_sink(_solver.log_sink_fn(), None)
+        _log_sink = None
+        return
+
+    def trampoline(_user, level, message):
+        sink(LogLevel(level), message.decode("utf-8", "replace"))
+
+    keep = _solver.log_sink_fn(trampoline)
+    _f.graph_set_log_sink(keep, None)
+    # the shim returned, so no call of the previous sink is running
+    _log_sink = keep
+
+
 def pool_shutdown():
     """Stop and join arael's sweep worker threads; the next threaded
     solve spawns them again. Process-wide, and a no-op when arael was

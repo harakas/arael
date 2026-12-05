@@ -118,6 +118,9 @@ fn wasm_interface_matches_rust_exactly() {
     parity_verify::fill(&mut fit);
     assert_eq!(g("clean"), 1.0);
     parity_verify::version_matches(&g);
+    parity_verify::log_sink_works(&g);
+    // without a sink the module logs to the console
+    assert_eq!(g("log_console"), 1.0);
     assert_eq!(g("n_obs"), 6.0);
     assert_eq!(g("n_items"), 3.0);
     assert_eq!(g("obs3_y"), fit.obs[3].y);

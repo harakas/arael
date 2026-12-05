@@ -216,6 +216,29 @@ an entity handle. The tags are the C ABI's: `cfg.covariance` is a
 `{ major, minor, patch, pre }`, `pre` the tag after the dash (`"dev"`
 in `0.9.0-dev`, empty for a release).
 
+## Log
+
+arael's messages (the `verbose` trace, the backend's report, warnings)
+go to the console: an error to `console.error`, a warning to
+`console.warn`, the rest to `console.log`, each line as
+`[arael INFO] ...`. Under node `console.log` is the standard output.
+
+`setLogLevel(level)` drops the messages above a level (`LogLevel.Info`,
+everything, is the default; `LogLevel.Off` drops all).
+`setLogSink(sink)` sends them to `sink(level, message)` instead of the
+console, `level` a `LogLevel` value and `message` without the prefix;
+`null` puts the console back.
+
+```js
+setLogLevel(LogLevel.Warn);
+setLogSink((level, message) => {
+  myLog.write(level === LogLevel.Error ? "error" : "info", message);
+});
+```
+
+Both are shared by every model of the module. An exception the sink
+throws is dropped. Do not call `setLogSink` from inside a sink.
+
 ## Memory
 
 Every class instance lives on the WebAssembly side. Built with
@@ -230,4 +253,4 @@ per-constraint cost table and
 `calcJacobian` of a `jacobian` root, the structured failure and the
 partial result of a failed solve, the transform views of the C++ and
 Python skins (the flat `<name>Translation` / `<name>Rotation` properties
-are there), `setLogLevel`, `poolShutdown`, and the g2o loader.
+are there), `poolShutdown`, and the g2o loader.

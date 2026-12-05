@@ -291,6 +291,19 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   parameters already live in the model.
   `set_log_level(LogLevel::Warn)` quiets arael's diagnostics
   process-wide (Info, everything, is the default).
+  `set_log_sink(sink)` sends them to `sink(level, message)` instead of
+  stderr, and an empty `sink` puts stderr back:
+
+  ```cpp
+  set_log_sink([](LogLevel level, const char* message) {
+      my_logger::write(int(level), message);
+  });
+  ```
+
+  The sink is process-wide. `message` is valid only during the call. With
+  threads it is called from the solve's worker threads, several at once,
+  so it must be safe to call from any thread. An exception it throws is
+  dropped. Do not call `set_log_sink` from inside a sink.
 - Observer: `cfg.observer` (+ `cfg.observer_user`, passed back as
   its first argument) is called once per damped attempt with an
   `LmIter` -- iteration counts, accepted flag, costs, lambda, and the

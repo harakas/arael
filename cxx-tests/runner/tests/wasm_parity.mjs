@@ -7,6 +7,10 @@ const require = createRequire(import.meta.url);
 const pkg = process.argv[2];
 const w = require(pkg + "/cxx_fit_wasm.js");
 
+// The module logs to the console: Warn keeps the backends' Info lines
+// out of the output this script prints.
+w.setLogLevel(w.LogLevel.Warn);
+
 const fit = new w.Fit();
 const obs = fit.obs();
 for (let i = 0; i < 6; i++) {
@@ -81,3 +85,40 @@ p("cfg_cov_item0", rc.covariance().marginalN(items.at(0))[0]);
 let absent = 0;
 try { r.covariance(); } catch (e) { absent = 1; }
 p("cfg_cov_absent", absent);
+
+// The log sink: a verbose solve's trace reaches it, at Info; nothing
+// does at Off; a second sink takes the first one's place; null puts the
+// console back, which gets the lines as arael prints them.
+const cfgl = new w.LmConfig();
+cfgl.maxIters = 50;
+cfgl.verbose = true;
+const log = { first: 0, second: 0, bad: 0 };
+w.setLogSink((level, message) => {
+  log.first += 1;
+  if (level !== w.LogLevel.Info || typeof message !== "string" || message.length === 0) {
+    log.bad += 1;
+  }
+});
+w.setLogLevel(w.LogLevel.Info);
+fit.solveDense(cfgl);
+const seen = log.first;
+p("log_sink_called", seen > 0 ? 1 : 0);
+p("log_sink_messages_ok", log.bad === 0 ? 1 : 0);
+w.setLogLevel(w.LogLevel.Off);
+fit.solveDense(cfgl);
+p("log_sink_at_off", log.first - seen);
+w.setLogLevel(w.LogLevel.Info);
+w.setLogSink(() => { log.second += 1; });
+fit.solveDense(cfgl);
+const replaced = log.second;
+p("log_sink_replaced", log.first === seen && replaced > 0 ? 1 : 0);
+const lines = [];
+const consoleLog = console.log;
+console.log = (line) => { lines.push(line); };
+w.setLogSink(null);
+fit.solveDense(cfgl);
+console.log = consoleLog;
+w.setLogLevel(w.LogLevel.Warn);
+p("log_sink_reset", log.second === replaced ? 1 : 0);
+p("log_console", lines.length > 0
+  && lines.every((s) => typeof s === "string" && s.startsWith("[arael INFO] ")) ? 1 : 0);

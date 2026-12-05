@@ -1518,6 +1518,44 @@ pub extern "C" fn path_set_log_level(level: u32) {
     });
 }
 
+/// The C log sink: the user pointer given with it, the message's level
+/// (1 Error, 2 Warn, 3 Info) and the message, NUL-terminated and valid
+/// only during the call.
+type CLogSinkFn = extern "C" fn(*mut core::ffi::c_void, u32, *const c_char);
+
+struct CLogSink {
+    f: CLogSinkFn,
+    user: *mut core::ffi::c_void,
+}
+
+// The sink is called on whichever thread logs: the caller hands over a
+// function and a pointer that may be used from any thread.
+unsafe impl Send for CLogSink {}
+unsafe impl Sync for CLogSink {}
+
+impl CLogSink {
+    fn call(&self, level: arael::log::Level, msg: &str) {
+        let c = CString::new(msg.replace('\0', " ")).unwrap();
+        (self.f)(self.user, level as u32, c.as_ptr());
+    }
+}
+
+/// Send arael's log messages to `sink` instead of stderr; a null `sink`
+/// puts stderr back. Process-wide: all models and roots share it. The
+/// sink is called on whichever thread logs, several at once under
+/// threads. Returns once no call of the previous sink is running; must
+/// not be called from inside a sink.
+#[no_mangle]
+pub extern "C" fn path_set_log_sink(sink: Option<CLogSinkFn>, user: *mut core::ffi::c_void) {
+    match sink {
+        Some(f) => {
+            let s = CLogSink { f, user };
+            arael::log::set_sink(move |level, msg| s.call(level, msg));
+        }
+        None => arael::log::reset_sink(),
+    }
+}
+
 /// Stop and join arael's sweep worker threads; the next threaded solve
 /// spawns them again. Process-wide. Without the `threads` feature no
 /// worker is ever spawned and it returns at once.

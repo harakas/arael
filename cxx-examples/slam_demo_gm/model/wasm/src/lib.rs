@@ -13,6 +13,30 @@ use slam_demo_gm as m;
 #[wasm_bindgen(start)]
 pub fn __arael_start() {
     console_error_panic_hook::set_once();
+    arael::log::set_sink(console_sink);
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_namespace = console, js_name = log)]
+    fn console_log(s: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_namespace = console, js_name = warn)]
+    fn console_warn(s: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_namespace = console, js_name = error)]
+    fn console_error(s: &str) -> Result<(), JsValue>;
+}
+
+/// The module's own log sink, the console: an error to `console.error`,
+/// a warning to `console.warn`, the rest to `console.log`, each line as
+/// arael prints it to stderr elsewhere. A console that is missing or
+/// throws is ignored.
+fn console_sink(level: arael::log::Level, msg: &str) {
+    let line = format!("[arael {}] {}", level.tag(), msg);
+    let _ = match level {
+        arael::log::Level::Error => console_error(&line),
+        arael::log::Level::Warn => console_warn(&line),
+        _ => console_log(&line),
+    };
 }
 
 /// The arael version the module was built with: `{ major, minor, patch,
@@ -26,6 +50,56 @@ pub fn arael_version() -> JsValue {
     js_set(&o, "patch", &JsValue::from_f64(v.patch as f64));
     js_set(&o, "pre", &JsValue::from_str(v.pre));
     JsValue::from(o)
+}
+
+/// The level of an arael log message, and the threshold `setLogLevel`
+/// takes: a level admits everything at or below itself.
+#[wasm_bindgen(js_name = "LogLevel")]
+pub enum JsLogLevel { Off = 0, Error = 1, Warn = 2, Info = 3 }
+
+/// Drop arael log messages above `level` (Info, everything, is the
+/// default). Every model of the module shares it.
+#[wasm_bindgen(js_name = "setLogLevel")]
+pub fn set_log_level(level: JsLogLevel) {
+    arael::log::set_level(match level {
+        JsLogLevel::Off => arael::log::Level::Off,
+        JsLogLevel::Error => arael::log::Level::Error,
+        JsLogLevel::Warn => arael::log::Level::Warn,
+        JsLogLevel::Info => arael::log::Level::Info,
+    });
+}
+
+/// A JavaScript log sink. WebAssembly runs one thread, so it is never
+/// called from another.
+struct JsLogSink(js_sys::Function);
+
+unsafe impl Send for JsLogSink {}
+unsafe impl Sync for JsLogSink {}
+
+impl JsLogSink {
+    fn call(&self, level: arael::log::Level, msg: &str) {
+        // an exception the sink throws is dropped
+        let _ = self.0.call2(
+            &JsValue::NULL,
+            &JsValue::from_f64(level as u8 as f64),
+            &JsValue::from_str(msg),
+        );
+    }
+}
+
+/// Send arael's log messages to `sink(level, message)` instead of the
+/// console, `level` a `LogLevel` value; `null` or `undefined` puts the
+/// console back. Every model of the module shares it. Must not be
+/// called from inside a sink.
+#[wasm_bindgen(js_name = "setLogSink")]
+pub fn set_log_sink(sink: Option<js_sys::Function>) {
+    match sink {
+        Some(f) => {
+            let s = JsLogSink(f);
+            arael::log::set_sink(move |level, msg| s.call(level, msg));
+        }
+        None => arael::log::set_sink(console_sink),
+    }
 }
 
 fn js_err(msg: &str) -> JsValue {

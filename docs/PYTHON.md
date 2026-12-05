@@ -467,8 +467,22 @@ g = fit.Fit()
 g.load_json("case.json")  # g solves as f would
 ```
 `fit.set_log_level(fit.LogLevel.WARN)` quiets arael's diagnostics
-process-wide (INFO is the default). A model is freed on garbage
-collection; `free()` forces it.
+process-wide (INFO is the default). `fit.set_log_sink(sink)` sends them
+to `sink(level, message)` instead of stderr, `level` a `LogLevel` and
+`message` a `str`; `None` puts stderr back:
+
+```python
+import logging
+levels = {fit.LogLevel.ERROR: logging.ERROR, fit.LogLevel.WARN: logging.WARNING,
+          fit.LogLevel.INFO: logging.INFO}
+fit.set_log_sink(lambda level, message: logging.log(levels[level], message))
+```
+
+The sink is process-wide and is called on whichever thread logs. An
+exception it raises is printed and dropped. Do not call `set_log_sink`
+from inside a sink.
+
+A model is freed on garbage collection; `free()` forces it.
 
 ## Covariance and diagnostics
 

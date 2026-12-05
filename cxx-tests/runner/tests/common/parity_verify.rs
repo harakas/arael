@@ -82,6 +82,18 @@ pub fn version_matches(g: &dyn Fn(&str) -> f64) {
     assert_eq!(g("arael_version_pre_len"), v.pre.len() as f64);
 }
 
+/// The skin's `log_sink_*` lines: a verbose solve's trace reached the
+/// sink at Info with a message each time, nothing reached it at Off, a
+/// second sink took the first one's place, and taking the sink away
+/// stopped the calls.
+pub fn log_sink_works(g: &dyn Fn(&str) -> f64) {
+    assert_eq!(g("log_sink_called"), 1.0);
+    assert_eq!(g("log_sink_messages_ok"), 1.0);
+    assert_eq!(g("log_sink_at_off"), 0.0);
+    assert_eq!(g("log_sink_replaced"), 1.0);
+    assert_eq!(g("log_sink_reset"), 1.0);
+}
+
 pub fn verify(got: &std::collections::HashMap<String, f64>) {
     let g = |n: &str| *got.get(n).unwrap_or_else(|| panic!("output missing `{n}`"));
 
@@ -92,6 +104,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
     fill(&mut fit);
     assert!(fit.validate().is_clean());
     assert_eq!(g("log_smoke"), 1.0);
+    log_sink_works(&g);
     version_matches(&g);
     {
         use arael::simple_lm::LmStatus::*;

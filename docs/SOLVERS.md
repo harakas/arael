@@ -1284,6 +1284,11 @@ log::reset_sink();               // back to stderr
 `Level` is ordered `Off < Error < Warn < Info`. The check happens at the call
 site before the message is formatted, so a silenced arael allocates nothing.
 
+The sink is called on whichever thread logs, several at once under threads,
+and must not set the sink itself. The generated C++, Python and JavaScript
+interfaces have the same two controls (`set_log_level` and `set_log_sink`,
+`setLogLevel` and `setLogSink`).
+
 ## Reporting a solve -- `LmResult::print`
 
 ```rust,ignore

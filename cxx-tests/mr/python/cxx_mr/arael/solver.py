@@ -123,6 +123,11 @@ class LogLevel(enum.IntEnum):
     INFO = 3
 
 
+# The C log sink: the user pointer, the message's level and the message.
+log_sink_fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32,
+                               ctypes.c_char_p)
+
+
 class ReducedOrdering(enum.IntEnum):
     """How the reduced system was ordered (matches the Rust enum)."""
     NATURAL_BANDED = 0

@@ -32,6 +32,7 @@ SIGS = [
     ("line_last_failure", [ctypes.c_void_p, ctypes.POINTER(_solver.SolveFailure)], ctypes.c_bool),
     ("line_validate", [ctypes.c_void_p], ctypes.c_char_p),
     ("line_set_log_level", [ctypes.c_uint32], None),
+    ("line_set_log_sink", [_solver.log_sink_fn, ctypes.c_void_p], None),
     ("line_pool_shutdown", [], None),
     ("line_arael_version", [ctypes.POINTER(_solver.AraelVersion)], None),
     ("line_gpu_available", [ctypes.POINTER(_solver.GpuInfoRaw), ctypes.c_uint64], ctypes.c_uint64),

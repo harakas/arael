@@ -87,7 +87,9 @@ pub fn enabled(level: Level) -> bool {
 }
 
 /// Send messages here instead of to stderr. The sink is called with the message
-/// already formatted, on whichever thread logged it.
+/// already formatted, on whichever thread logged it, several threads at once
+/// under threads. Returns once no call of the previous sink is running. A sink
+/// must not call `set_sink` or [`reset_sink`]: it would wait on itself.
 pub fn set_sink(sink: impl Fn(Level, &str) + Send + Sync + 'static) {
     if let Ok(mut slot) = SINK.write() {
         *slot = Some(Box::new(sink));

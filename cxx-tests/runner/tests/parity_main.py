@@ -1007,3 +1007,50 @@ fa.pose_translation = (0.3, -0.2, 0.5)
 p("tf_read_back", fa.pose.translation.y)
 fa.dir_optimize = False
 pi("tf_dir_frozen", 1 if (not fa.dir_optimize and fb.dir_optimize) else 0)
+
+
+# The log sink: a verbose solve's trace reaches it, at INFO; nothing
+# does at OFF; a second sink takes the first one's place; None puts
+# stderr back.
+cfgl = fit.LmConfig()
+cfgl.max_iters = 50
+cfgl.verbose = True
+
+
+def solve_verbose():
+    fl = fit.Fit()
+    fill(fl)
+    fl.solve_dense(cfgl)
+
+
+log_state = {"first": 0, "second": 0, "bad": 0}
+
+
+def first_sink(level, message):
+    log_state["first"] += 1
+    if level != fit.LogLevel.INFO or not isinstance(message, str) or not message:
+        log_state["bad"] += 1
+
+
+def second_sink(level, message):
+    log_state["second"] += 1
+
+
+fit.set_log_sink(first_sink)
+fit.set_log_level(fit.LogLevel.INFO)
+solve_verbose()
+seen = log_state["first"]
+pi("log_sink_called", 1 if seen > 0 else 0)
+pi("log_sink_messages_ok", 1 if log_state["bad"] == 0 else 0)
+fit.set_log_level(fit.LogLevel.OFF)
+solve_verbose()
+pi("log_sink_at_off", log_state["first"] - seen)
+fit.set_log_level(fit.LogLevel.INFO)
+fit.set_log_sink(second_sink)
+solve_verbose()
+pi("log_sink_replaced", 1 if (log_state["first"] == seen
+                              and log_state["second"] == seen) else 0)
+fit.set_log_level(fit.LogLevel.WARN)
+fit.set_log_sink(None)
+solve_verbose()
+pi("log_sink_reset", 1 if log_state["second"] == seen else 0)

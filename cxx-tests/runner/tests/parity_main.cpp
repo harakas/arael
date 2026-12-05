@@ -1,6 +1,7 @@
 // Builds the fixture problem through the generated C++ interface,
 // solves, and prints "name value" lines for the Rust side to compare.
 #include <fit.hpp>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -875,6 +876,43 @@ int main() {
     p("tf_read_back", fa.pose().translation().y);
     fa.set_dir_optimize(false);
     pi("tf_dir_frozen", (!fa.dir_optimize() && fb.dir_optimize()) ? 1 : 0);
+
+    // The log sink: a verbose solve's trace reaches it, at Info; nothing
+    // does at Off; a second sink takes the first one's place; an empty
+    // one puts stderr back.
+    {
+        LmConfig cfgl;
+        cfgl.max_iters = 50;
+        cfgl.verbose = true;
+        const auto solve = [&] {
+            Fit f;
+            fill(f);
+            f.solve_dense(cfgl).value();
+        };
+        std::atomic<long> first{0}, second{0}, bad{0};
+        set_log_sink([&](LogLevel level, const char* message) {
+            first++;
+            if (level != LogLevel::Info || message == nullptr || message[0] == 0) {
+                bad++;
+            }
+        });
+        set_log_level(LogLevel::Info);
+        solve();
+        const long seen = first;
+        pi("log_sink_called", seen > 0 ? 1 : 0);
+        pi("log_sink_messages_ok", bad == 0 ? 1 : 0);
+        set_log_level(LogLevel::Off);
+        solve();
+        pi("log_sink_at_off", first - seen);
+        set_log_level(LogLevel::Info);
+        set_log_sink([&](LogLevel, const char*) { second++; });
+        solve();
+        pi("log_sink_replaced", (first == seen && second == seen) ? 1 : 0);
+        set_log_level(LogLevel::Warn);
+        set_log_sink(nullptr);
+        solve();
+        pi("log_sink_reset", second == seen ? 1 : 0);
+    }
 
     return 0;
 }

@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <vector>
 #include "arael/math.hpp"
 #include "arael/result.hpp"
@@ -151,6 +154,7 @@ const char* line_last_error(const Line*);
 bool line_last_failure(const Line*, SolveFailure*);
 const char* line_validate(Line*);
 void line_set_log_level(uint32_t);
+void line_set_log_sink(void (*)(void*, uint32_t, const char*), void*);
 void line_pool_shutdown(void);
 void line_arael_version(AraelVersion*);
 uint64_t line_gpu_available(GpuInfo*, uint64_t);
@@ -189,6 +193,35 @@ inline SparseOptions::SparseOptions() {
 /// the default). Process-wide: all models and roots share it.
 inline void set_log_level(LogLevel level) {
     ffi::line_set_log_level(uint32_t(level));
+}
+
+/// Send arael's log messages to `sink(level, message)` instead of
+/// stderr; an empty `sink` puts stderr back. Process-wide: all models
+/// and roots share it. `message` is valid only during the call. The sink
+/// is called on whichever thread logs, several at once under threads, so
+/// it must be safe to call from any thread; an exception it throws is
+/// dropped. Must not be called from inside a sink.
+inline void set_log_sink(std::function<void(LogLevel, const char*)> sink) {
+    using Sink = std::function<void(LogLevel, const char*)>;
+    static std::mutex installing;
+    static std::unique_ptr<Sink> installed;
+    std::lock_guard<std::mutex> lock(installing);
+    if (!sink) {
+        ffi::line_set_log_sink(nullptr, nullptr);
+        installed.reset();
+        return;
+    }
+    auto next = std::make_unique<Sink>(std::move(sink));
+    ffi::line_set_log_sink(
+        [](void* user, uint32_t level, const char* message) {
+            try {
+                (*static_cast<Sink*>(user))(LogLevel(level), message);
+            } catch (...) {
+            }
+        },
+        next.get());
+    // the shim returned, so no call of the previous sink is running
+    installed = std::move(next);
 }
 
 /// Stop and join arael's sweep worker threads; the next threaded solve
