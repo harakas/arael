@@ -1819,10 +1819,14 @@ fn test_meta_marker_select_open_delete() {
 #[test]
 fn test_offset_tool_edit_preview_and_marker() {
     let mut gui = Gui::new();
-    gui.cmd("add_line 0,0 3,0 3,2; offset L0 L1 1");
+    // Drawn low on the canvas, so the marker is clear of the tool's
+    // window, which opens at the canvas's top left.
+    gui.cmd("add_line 0,-4 3,-4 3,-2; offset L0 L1 1");
     gui.app.enter_offset_tool();
     gui.frames(2);
     let mid = gui.sketch().metas[0].mid;
+    let window = gui.ctx.memory(|m| m.area_rect(egui::Id::unique("offset_tool_window"))).expect("the tool's window");
+    assert!(!window.contains(gui.app.meta_markers[0].pos), "the marker is under the tool's window");
     let p = gui.app.to_sketch(gui.app.meta_markers[0].pos);
     gui.click(p);
     let st = gui.app.offset_tool.as_ref().unwrap();

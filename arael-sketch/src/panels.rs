@@ -58,9 +58,9 @@ impl EditorApp {
 impl EditorApp {
     /// Left toolbar: view toggles, tools, constraint buttons, file,
     /// history, stats, and help.
-    pub(crate) fn side_panel(&mut self, ctx: &egui::Context) {
+    pub(crate) fn side_panel(&mut self, ui: &mut egui::Ui) {
         // Side panel: toolbar
-        egui::SidePanel::left("toolbar").min_width(50.0).default_width(50.0).show(ctx, |ui| {
+        egui::Panel::left("toolbar").min_size(50.0).default_size(50.0).show(ui, |ui| {
             // Toggle buttons (2x3 grid)
             egui::Grid::new("toggle_grid").num_columns(2).show(ui, |ui| {
                 if ui.selectable_label(self.dark_mode, "Dark").clicked() {
@@ -397,10 +397,10 @@ impl EditorApp {
 
 impl EditorApp {
     /// Top parameters table (toggled).
-    pub(crate) fn params_panel(&mut self, ctx: &egui::Context) {
+    pub(crate) fn params_panel(&mut self, ui: &mut egui::Ui) {
         // Parameters panel (top, toggled)
         if self.show_params {
-            egui::TopBottomPanel::top("parameters").show(ctx, |ui| {
+            egui::Panel::top("parameters").show(ui, |ui| {
                 use egui_extras::{TableBuilder, Column};
                 ui.horizontal(|ui| {
                     ui.heading("Parameters");
@@ -445,7 +445,7 @@ impl EditorApp {
                                         }
                                     } else {
                                         ui.colored_label(color, &p.name);
-                                        if ui.interact(ui.max_rect(), ui.id().with(("name", i)), egui::Sense::click()).clicked() {
+                                        if ui.interact(ui.max_rect(), ui.scope_id().with(("name", i)), egui::Sense::click()).clicked() {
                                             start_edit = Some((i, false));
                                         }
                                     }
@@ -460,7 +460,7 @@ impl EditorApp {
                                         }
                                     } else {
                                         ui.colored_label(color, &p.expr_str);
-                                        if ui.interact(ui.max_rect(), ui.id().with(("expr", i)), egui::Sense::click()).clicked() {
+                                        if ui.interact(ui.max_rect(), ui.scope_id().with(("expr", i)), egui::Sense::click()).clicked() {
                                             start_edit = Some((i, true));
                                         }
                                     }
@@ -565,25 +565,25 @@ impl EditorApp {
 
 impl EditorApp {
     /// Bottom command panel (toggled with /).
-    pub(crate) fn command_panel(&mut self, ctx: &egui::Context) {
+    pub(crate) fn command_panel(&mut self, ui: &mut egui::Ui) {
         // Command panel (bottom, toggled with /)
         if self.show_command {
             let default_h = if self.help_expand {
                 self.help_expand = false;
-                ctx.screen_rect().height() * 0.5
+                ui.ctx().content_rect().height() * 0.5
             } else {
                 150.0
             };
-            egui::TopBottomPanel::bottom("command_panel")
+            egui::Panel::bottom("command_panel")
                 .resizable(true)
-                .min_height(60.0)
-                .default_height(default_h)
-                .show(ctx, |ui| {
+                .min_size(60.0)
+                .default_size(default_h)
+                .show(ui, |ui| {
                 // Layout: input pinned to bottom, scroll area fills the rest above
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     // Input area (at the bottom, fixed height)
                     // Multiline: Shift+Enter adds newline, Enter executes all lines
-                    let cmd_id = egui::Id::new("command_input");
+                    let cmd_id = egui::Id::unique("command_input");
                     let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
                     let num_rows = self.command_input.lines().count().max(1).min(8);
                     let input_h = line_height * num_rows as f32 + 10.0;
@@ -708,7 +708,7 @@ impl EditorApp {
                     if r.has_focus() && !self.completion_suppressed {
                         let cursor_pos = egui::TextEdit::load_state(ui.ctx(), cmd_id)
                             .and_then(|s| s.cursor.char_range())
-                            .map(|cr| cr.primary.index)
+                            .map(|cr| cr.primary.index.0)
                             .unwrap_or(self.command_input.len());
                         self.completions = arael_sketch_backend::commands::complete(
                             &self.sketch, &self.session_names,
@@ -768,12 +768,12 @@ impl EditorApp {
                         // Get cursor screen X by measuring text up to cursor
                         let cursor_pos = egui::TextEdit::load_state(ui.ctx(), cmd_id)
                             .and_then(|s| s.cursor.char_range())
-                            .map(|cr| cr.primary.index)
+                            .map(|cr| cr.primary.index.0)
                             .unwrap_or(self.command_input.len());
                         let text_before_cursor = &self.command_input[..cursor_pos.min(self.command_input.len())];
                         let current_line_text = text_before_cursor.lines().last().unwrap_or("");
                         let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-                        let text_width = ui.fonts(|f| f.layout_no_wrap(
+                        let text_width = ui.ctx().fonts_mut(|f| f.layout_no_wrap(
                             current_line_text.to_string(), font_id.clone(), egui::Color32::WHITE)).size().x;
                         let cursor_x = r.rect.left() + 4.0 + text_width;
                         let popup_x = cursor_x.min(r.rect.right() - 150.0).max(r.rect.left());
@@ -781,11 +781,11 @@ impl EditorApp {
 
                         // Compute min width from longest suggestion
                         let max_len = self.completions.iter().take(8).map(|s| s.len()).max().unwrap_or(10);
-                        let char_w = ui.fonts(|f| f.layout_no_wrap(
+                        let char_w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(
                             "M".to_string(), font_id.clone(), egui::Color32::WHITE)).size().x;
                         let min_w = (max_len as f32 * char_w + 20.0).max(120.0);
 
-                        egui::Area::new(egui::Id::new("cmd_completions"))
+                        egui::Area::new(egui::Id::unique("cmd_completions"))
                             .fixed_pos(popup_pos)
                             .order(egui::Order::Foreground)
                             .show(ui.ctx(), |ui| {
@@ -793,7 +793,7 @@ impl EditorApp {
                                     ui.set_min_width(min_w);
                                     for (i, suggestion) in self.completions.iter().enumerate().take(8) {
                                         let selected = i == self.completion_idx;
-                                        if ui.add(egui::SelectableLabel::new(selected, suggestion)).clicked() {
+                                        if ui.selectable_label(selected, suggestion).clicked() {
                                             clicked_completion = Some(suggestion.clone());
                                         }
                                     }
@@ -803,7 +803,7 @@ impl EditorApp {
                     if let Some(completion) = clicked_completion {
                         let cursor_pos = egui::TextEdit::load_state(ui.ctx(), cmd_id)
                             .and_then(|s| s.cursor.char_range())
-                            .map(|cr| cr.primary.index)
+                            .map(|cr| cr.primary.index.0)
                             .unwrap_or(self.command_input.len());
                         let input_before = &self.command_input[..cursor_pos.min(self.command_input.len())];
                         let cl = input_before.lines().last().unwrap_or("");
@@ -828,16 +828,16 @@ impl EditorApp {
                         if scroll_bottom { self.command_scroll_to_bottom = false; }
                         // Reset scroll state to force position
                         if scroll_top || scroll_bottom {
-                            let scroll_id = ui.make_persistent_id(egui::Id::new("scroll_area"));
-                            let mut state = egui::scroll_area::State::default();
-                            if scroll_top {
-                                state.offset.y = 0.0;
-                            }
-                            // scroll_stuck_to_end defaults to TRUE, so stick_to_bottom
-                            // will snap to end on next frame for scroll_bottom case
-                            state.store(ui.ctx(), scroll_id);
+                            let scroll_id = ui.make_persistent_id(egui::IdSalt::new("scroll_area"));
+                            // A fresh state is at the top. scroll_stuck_to_end
+                            // defaults to TRUE, so stick_to_bottom will snap to
+                            // end on next frame for scroll_bottom case
+                            egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
                         }
-                        let scroll_id = ui.make_persistent_id(egui::Id::new("scroll_area"));
+                        // The offset the keyboard asks for this frame.
+                        let mut set_offset: Option<f32> = None;
+                        // The id the ScrollArea below keeps its state under.
+                        let scroll_id = ui.make_persistent_id(egui::IdSalt::new("scroll_area"));
                         // Keyboard scrolling when command input is not focused
                         let mut kbd_scrolling_up = false;
                         if !self.command_has_focus {
@@ -858,22 +858,23 @@ impl EditorApp {
                                 let state = egui::scroll_area::State::default();
                                 state.store(ui.ctx(), scroll_id);
                             } else if dy != 0.0 || jump.is_some() {
-                                if let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
-                                    if let Some(target) = jump {
-                                        state.offset.y = target;
-                                    } else {
-                                        state.offset.y = (state.offset.y + dy).max(0.0);
-                                    }
-                                    state.store(ui.ctx(), scroll_id);
+                                if let Some(state) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+                                    set_offset = Some(match jump {
+                                        Some(target) => target,
+                                        None => (state.clamped_offset().y + dy).max(0.0),
+                                    });
                                 }
                                 if dy < 0.0 || jump == Some(0.0) {
                                     kbd_scrolling_up = true;
                                 }
                             }
                         }
-                        let scroll = egui::ScrollArea::vertical()
+                        let mut scroll = egui::ScrollArea::vertical()
                             .max_height(scroll_h)
                             .stick_to_bottom(!scroll_top && !kbd_scrolling_up);
+                        if let Some(y) = set_offset {
+                            scroll = scroll.vertical_scroll_offset(y);
+                        }
                         scroll.show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             for (text, is_err, is_md) in self.command_output.iter() {

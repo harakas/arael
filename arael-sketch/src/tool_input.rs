@@ -369,10 +369,10 @@ impl EditorApp {
                 if self.show_command && self.command_has_focus {
                     if let Some(name) = self.selection_command_name(&sel) {
                         // Insert at cursor position, not at end
-                        let cmd_id = egui::Id::new("command_input");
+                        let cmd_id = egui::Id::unique("command_input");
                         let cursor_pos = egui::TextEdit::load_state(ui.ctx(), cmd_id)
                             .and_then(|s| s.cursor.char_range())
-                            .map(|r| r.primary.index)
+                            .map(|r| r.primary.index.0)
                             .unwrap_or(self.command_input.len());
                         let pos = cursor_pos.min(self.command_input.len());
                         // Add space before if needed

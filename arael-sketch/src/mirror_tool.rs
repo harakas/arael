@@ -197,7 +197,7 @@ impl EditorApp {
             None => "(pick)".to_string(),
         };
         egui::Window::new("Mirror")
-            .id(egui::Id::new("mirror_tool_window"))
+            .id(egui::Id::unique("mirror_tool_window"))
             .default_pos(egui::pos2(self.canvas_rect.left() + 12.0, self.canvas_rect.top() + 12.0))
             .resizable(false)
             .collapsible(false)

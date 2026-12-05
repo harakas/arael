@@ -54,15 +54,18 @@ impl Gui {
     /// Run one frame with the queued events, then check invariants.
     pub fn frame(&mut self) {
         self.time += DT;
+        // The modifiers held this frame come first, as an event.
+        let mut events = vec![egui::Event::ModifiersChanged(self.modifiers)];
+        events.append(&mut self.events);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
             time: Some(self.time),
-            modifiers: self.modifiers,
-            events: std::mem::take(&mut self.events),
+            events,
             ..Default::default()
         };
         let ctx = self.ctx.clone();
-        let _ = ctx.run(input, |c| self.app.update_app(c));
+        // Nothing paints here, so the frame's texture changes go unapplied.
+        ctx.run_ui(input, |ui| self.app.update_app(ui)).drop_without_applying_deltas();
         self.check_invariants();
     }
 

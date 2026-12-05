@@ -17,9 +17,9 @@ arael-sketch-solver = { workspace = true }
 arael-sketch-backend = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-eframe = "0.31"
-egui_extras = "0.31"
-egui_commonmark = "0.20"
+eframe = "0.37"
+egui_extras = "0.37"
+egui_commonmark = "0.26"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rfd = "0.17"
 pollster = "0.4"

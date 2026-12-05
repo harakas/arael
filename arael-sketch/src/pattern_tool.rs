@@ -491,11 +491,11 @@ impl EditorApp {
         };
         // A text field: returns (changed, committed by Enter).
         let text_field = |ui: &mut egui::Ui, text: &mut String, id: &str, width: f32| -> (bool, bool) {
-            let r = ui.add(egui::TextEdit::singleline(text).desired_width(width).id(egui::Id::new(id)));
+            let r = ui.add(egui::TextEdit::singleline(text).desired_width(width).id(egui::Id::unique(id)));
             (r.changed(), r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         };
         egui::Window::new(title)
-            .id(egui::Id::new("pattern_tool_window"))
+            .id(egui::Id::unique("pattern_tool_window"))
             .default_pos(egui::pos2(self.canvas_rect.left() + 12.0, self.canvas_rect.top() + 12.0))
             .resizable(false)
             .collapsible(false)

@@ -450,7 +450,7 @@ impl EditorApp {
         let mut text_committed = false;
         let editing = state.edit.is_some();
         egui::Window::new(title)
-            .id(egui::Id::new("offset_tool_window"))
+            .id(egui::Id::unique("offset_tool_window"))
             .default_pos(egui::pos2(self.canvas_rect.left() + 12.0, self.canvas_rect.top() + 12.0))
             .resizable(false)
             .collapsible(false)
@@ -462,7 +462,7 @@ impl EditorApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Distance");
-                    let r = ui.add(egui::TextEdit::singleline(&mut state.distance).desired_width(80.0).id(egui::Id::new("offset_distance")));
+                    let r = ui.add(egui::TextEdit::singleline(&mut state.distance).desired_width(80.0).id(egui::Id::unique("offset_distance")));
                     if state.focus_distance {
                         r.request_focus();
                         let mut ts = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
@@ -482,7 +482,7 @@ impl EditorApp {
                     }
                     if state.kind == OffsetKind::TwoSides {
                         ui.label("and");
-                        let r2 = ui.add(egui::TextEdit::singleline(&mut state.distance2).desired_width(80.0).id(egui::Id::new("offset_distance2")));
+                        let r2 = ui.add(egui::TextEdit::singleline(&mut state.distance2).desired_width(80.0).id(egui::Id::unique("offset_distance2")));
                         if r2.changed() {
                             changed = true;
                             if editing { state.pending_text = true; }

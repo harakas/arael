@@ -32,8 +32,8 @@ pub fn hv_snap_from(start: arael::vect::vect2d, end: arael::vect::vect2d, scale:
 }
 
 impl eframe::App for EditorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_app(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_app(ui);
     }
 }
 
@@ -42,11 +42,13 @@ impl EditorApp {
     /// overlays. Separated from the eframe::App impl so the GUI test
     /// harness can drive frames headlessly (eframe::Frame is not
     /// constructible outside eframe).
-    pub(crate) fn update_app(&mut self, ctx: &egui::Context) {
+    pub(crate) fn update_app(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         // Tool-button hints must appear the moment the mouse is over
         // the button, not after egui's default hover delay.
         if !self.style_tuned {
-            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
             self.style_tuned = true;
         }
 
@@ -188,12 +190,12 @@ impl EditorApp {
             }
         }
 
-        self.side_panel(ctx);
-        self.params_panel(ctx);
-        self.command_panel(ctx);
+        self.side_panel(ui);
+        self.params_panel(ui);
+        self.command_panel(ui);
 
         // Central panel: canvas
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let (response, painter) = ui.allocate_painter(
                 ui.available_size(),
                 egui::Sense::click_and_drag(),
@@ -210,7 +212,7 @@ impl EditorApp {
             // Keyboard shortcuts (skip when any text field has focus).
             // One ctrl/cmd gate for the whole block: Ctrl+S/C/V/X/A and
             // friends belong to the system, not the tool palette.
-            if !ctx.wants_keyboard_input()
+            if !ctx.egui_wants_keyboard_input()
                 && !ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd) {
             // Select has no key: Escape returns to it.
             if ui.input(|i| i.key_pressed(egui::Key::P)) { self.tool = Tool::DrawPoint; }
@@ -300,7 +302,7 @@ impl EditorApp {
 
             // Delete selected entities/constraints with Backspace/Delete
             // (skip when editing dimension text — Backspace edits the text field)
-            if self.grab.is_none() && !ctx.wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)) {
+            if self.grab.is_none() && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)) {
                 // One batch, one history entry, one DOF refresh: a
                 // per-item exec pays a rank analysis per delete, and the
                 // half-deleted states are pathological for it. Entities,
@@ -335,7 +337,14 @@ impl EditorApp {
             }
 
             // Zoom (scroll wheel, only when mouse is over the canvas)
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            // The wheel events of this frame, unsmoothed: one notch is
+            // one zoom step.
+            let scroll = ui.input(|i| {
+                i.events.iter().map(|e| match e {
+                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                    _ => 0.0,
+                }).sum::<f32>()
+            });
             if scroll != 0.0 && response.hovered() {
                 let zoom_factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
                 if let Some(mouse) = ui.input(|i| i.pointer.hover_pos()) {
@@ -429,7 +438,7 @@ impl EditorApp {
             // Offset down-right of the label so the input doesn't cover
             // the dimension text itself.
             let offset = egui::Vec2::new(12.0, 12.0);
-            egui::Area::new("dim_input_overlay".into())
+            egui::Area::new(egui::Id::unique("dim_input_overlay"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(anchor + offset)
                 .show(ctx, |ui| {
