@@ -16,10 +16,9 @@
 # Per panel: (title, value decimals, (x_max, tick),
 #             [(label, full_iter_ms, first_iter_ms, kind)])
 # full-iter is one complete iteration, first-iter one iteration plus the
-# setup paid once. The first three panels take them as the second and the
-# first iteration of the full solve, medians over the rounds; the
-# Ladybug-1723-clean panel as t(2 iters) - t(1 iter) and t(1 iter) of capped
-# solves. Rows: arael first, then the rest, each group by full-iter ascending.
+# setup paid once: the second and the first iteration of the full solve,
+# medians over the rounds. Rows: arael first, then the rest, each group by
+# full-iter ascending.
 PANELS = [
     # The first three panels: 2026-12-01, 32 rounds at Ladybug-49, 8 at 138,
     # 4 at 372.
@@ -50,16 +49,15 @@ PANELS = [
         ("g2o (Schur)", 276.26, 429.13, "other"),
         ("Ceres dense_schur", 461.56, 662.60, "other"),
     ]),
-    # 2026-10-03, one round. Exploratory: no system meets the shared tolerances
-    # here, and the f32 rows stop far above the plateau the f64 rows reach --
-    # see the panel footnote.
+    # 2026-12-05, one round. Exploratory: no system meets the shared tolerances
+    # here -- see the panel footnote.
     ("Ladybug-1723-clean -- 484,842 params (exploratory)", 0, (4500.0, 1500.0), [
-        ("arael f32 Schur", 986.19, 1139.62, "arael"),
-        ("arael f32 sparse", 1436.12, 1843.05, "arael"),
-        ("arael f64 Schur", 1693.97, 1883.35, "arael"),
-        ("arael f64 sparse", 2469.42, 2892.48, "arael"),
-        ("g2o (Schur)", 2304.01, 2938.80, "other"),
-        ("Ceres sparse_schur", 2918.00, 4134.12, "other"),
+        ("arael f32 Schur", 1028.68, 1122.56, "arael"),
+        ("arael f32 sparse", 1511.88, 1873.83, "arael"),
+        ("arael f64 Schur", 1783.25, 1918.30, "arael"),
+        ("arael f64 sparse", 2653.78, 3046.24, "arael"),
+        ("g2o (Schur)", 2403.70, 3108.95, "other"),
+        ("Ceres sparse_schur", 2968.86, 4297.72, "other"),
     ]),
 ]
 
@@ -73,10 +71,7 @@ FOOT = [
      "iterative_schur, g2o PCG. Their inexact steps vary in size, so they "
      "report no full-iter; the bal README reads them on total ms."),
     ("Ladybug-1723-clean is exploratory: no system reaches the shared "
-     "tolerances there, and its f32 rows stop well above the plateau the f64 "
-     "rows reach, so their iterations are not doing the same work."),
-    ("The Ladybug-1723-clean panel takes one iteration as a two-iteration "
-     "solve minus a one-iteration solve; the others time it inside the solve."),
+     "tolerances there, and it is one round."),
 ]
 
 THEMES = {

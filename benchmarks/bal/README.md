@@ -168,7 +168,7 @@ here. A run also prints two columns of its own, not in the tables below:
 
 All thirteen rows validate on all three datasets.
 
-### Ladybug-1723-clean (485k parameters, exploratory: `BAL_ONLY=1723-clean`, measured 2026-10-03, one round)
+### Ladybug-1723-clean (485k parameters, exploratory: `BAL_ONLY=1723-clean`, measured 2026-12-05, one round)
 
 The raw Ladybug-1723 carries observations no solver can use: 199 points behind
 the camera and fourteen on the optical centre (`pc.z` down to 3.65e-9), where
@@ -184,67 +184,62 @@ different plateaus of a long descent, 765440 to 779612, a 1.9% spread. The
 dataset is excluded from the default suite until it has a termination criterion
 the systems can share. `full-iter` is the only column here that means what it
 means elsewhere; `total ms`, `iters` and `final cost` are each reporting a
-different, arbitrary stopping point. This table takes full-iter as t(2
-iterations) - t(1 iteration) of two capped solves and 1st-iter as t(1
-iteration).
+different, arbitrary stopping point. One round, so the table has no `+-%`.
 
-| system                                | total ms |   iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB |   final cost |
-|---------------------------------------|---------:|--------:|--------:|----------:|----------:|------------:|--------:|-------------:|
-| arael LM f64 sparse                   | 67386.81 |  18(27) | 2495.81 |   2469.42 |     1.458 |     2892.48 |  1172.3 |  771218.8250 |
-| arael LM f32 sparse\*\*               | 37549.97 |  18(26) | 1444.23 |   1436.12 |     0.848 |     1843.05 |   676.9 | 4531892.8629 |
-| arael LM f64 schur                    | 45642.07 |  18(27) | 1690.45 |   1693.97 |     1.000 |     1883.35 |   914.2 |  771218.8250 |
-| arael LM f32 schur\*\*                | 25453.66 |  18(26) |  978.99 |    986.19 |     0.582 |     1139.62 |   528.2 | 4537518.0794 |
-| arael LM f64 schur-cg\*               |  8504.60 |  23(32) |  265.77 |         - |         - |      374.05 |   595.4 |  765600.3135 |
-| arael LM f32 schur-cg\* \*\*          |  5999.44 |  22(30) |  199.98 |         - |         - |      286.82 |   384.2 | 4325287.3213 |
-| arael LM f64 schur-cg-implicit\*      |  6831.11 |  23(32) |  213.47 |         - |         - |      317.02 |   518.4 |  765600.3135 |
-| arael LM f32 schur-cg-implicit\* \*\* |  5256.20 |  22(30) |  175.21 |         - |         - |      275.80 |   344.1 | 4322810.7372 |
-| ceres sparse_schur                    | 75088.60 |  18(26) | 2888.02 |   2918.00 |     1.723 |     4134.12 |  1244.1 |  765439.5587 |
-| ceres iterative_schur\*               |  9385.67 |  19(25) |  375.43 |         - |         - |     1216.90 |   618.5 |  769150.2812 |
-| g2o LM (schur)                        | 348239.43 | 92(142) | 2452.39 |   2304.01 |     1.360 |     2938.80 |  1539.8 |  779611.7031 |
-| g2o LM (pcg)\*                        | 278831.63 | 100(158) | 1764.76 |         - |         - |      996.03 |   789.9 |  771546.7358 |
+| system                           |  total ms |    iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB |  final cost |
+|----------------------------------|----------:|---------:|--------:|----------:|----------:|------------:|--------:|------------:|
+| arael LM f64 sparse              |  71479.85 |   18(27) | 2647.40 |   2653.78 |     1.488 |     3046.24 |  1166.7 | 771218.8250 |
+| arael LM f32 sparse              |  50110.65 |   26(33) | 1518.50 |   1511.88 |     0.848 |     1873.83 |   670.6 | 768701.0744 |
+| arael LM f64 schur               |  48292.56 |   18(27) | 1788.61 |   1783.25 |     1.000 |     1918.30 |   903.6 | 771218.8250 |
+| arael LM f32 schur               |  34905.78 |   27(34) | 1026.64 |   1028.68 |     0.577 |     1122.56 |   517.1 | 768690.0716 |
+| arael LM f64 schur-cg\*          |   8584.14 |   23(32) |  268.25 |         - |         - |      363.09 |   584.9 | 765600.3130 |
+| arael LM f32 schur-cg\*          |   5953.83 |   20(29) |  205.30 |         - |         - |      284.66 |   370.0 | 768649.3990 |
+| arael LM f64 schur-cg-implicit\* |   6809.68 |   23(32) |  212.80 |         - |         - |      308.23 |   510.9 | 765600.3130 |
+| arael LM f32 schur-cg-implicit\* |   4724.07 |   17(25) |  188.96 |         - |         - |      266.18 |   333.0 | 768689.8098 |
+| ceres sparse_schur               |  77007.86 |   18(26) | 2961.84 |   2968.86 |     1.665 |     4297.72 |  1244.0 | 765439.5587 |
+| ceres iterative_schur\*          |  10086.78 |   19(25) |  403.47 |         - |         - |     1216.93 |   618.9 | 769150.2812 |
+| g2o LM (schur)                   | 364129.49 |  92(142) | 2564.29 |   2403.70 |     1.348 |     3108.95 |  1539.7 | 779611.7031 |
+| g2o LM (pcg)\*                   | 170497.30 | 100(158) | 1079.10 |         - |         - |     1022.38 |   789.8 | 771546.7358 |
 
-6/12 at the common optimum, anchored by two external systems. The six that miss
-are the four f32 rows (below) and both g2o rows, whose camera centres land
-6.9e-3 out against a 5e-3 gate -- the plateaus are close in cost and further
-apart in geometry. g2o `schur` also stops 1.9% above the plateau, outside the
-1% cost gate.
+10/12 at the common optimum, anchored by two external systems. The two that
+miss are the g2o rows, whose camera centres land 6.9e-3 out against a 5e-3
+gate -- the plateaus are close in cost and further apart in geometry. g2o
+`schur` also stops 1.9% above the plateau, outside the 1% cost gate.
 
 Conjugate gradients is the whole story at this size. The ratios below are in
 ms/iter, the column the inexact rows are read on, taken on both sides.
 
-Arael's `schur-cg` iterates 6.4x cheaper than its own factorized Schur route
-(266 vs 1690 ms) and `schur-cg-implicit`, which never forms the reduced camera
-system at all, 7.9x cheaper (213 ms) on 518 MB against 914. Both reach a lower
+Arael's `schur-cg` iterates 6.7x cheaper than its own factorized Schur route
+(268 vs 1789 ms) and `schur-cg-implicit`, which never forms the reduced camera
+system at all, 8.4x cheaper (213 ms) on 511 MB against 904. Both reach a lower
 cost than either direct route. The crossover is visible across the suite --
 against arael's factorized Schur route, `schur-cg` costs the same at
-Ladybug-49, 1.1x less at 138, 1.9x less at 372 and 6.4x less here;
+Ladybug-49, 1.1x less at 138, 1.9x less at 372 and 6.7x less here;
 `schur-cg-implicit` is 2.4x more expensive at 49 and only overtakes at 372.
 Forming the reduced system is worth it until it isn't, and the implicit route
 is for when it isn't.
 
 Ceres's `iterative_schur` shows the same crossover from the other side: 2.9x
 more expensive than arael's factorized Schur route at Ladybug-49, 2.7x at 138,
-then 1.3x cheaper at 372 and 4.5x cheaper here -- but 1.4x more expensive than
-arael's own CG route on this dataset, and 1.8x more than the implicit one.
+then 1.3x cheaper at 372 and 4.4x cheaper here -- but 1.5x more expensive than
+arael's own CG route on this dataset, and 1.9x more than the implicit one.
 
-The factorized Schur route still beats the full sparse solve (1694 vs 2469 ms),
+The factorized Schur route still beats the full sparse solve (1783 vs 2654 ms),
 on the largest reduced system in the suite -- 15,498 parameters. That holds only
 under nested dissection; see the section below.
 
-\*\* arael's f32 rows run on the cleaned data but stop far short in this
-table, which was measured without the near-plane guard and without the
-`with_wide` scope around each residual. All four land at 4.32-4.54M against
-the 765440 plateau -- 1.06 px reprojection RMS for the f64 rows against
-2.5-2.6 px for these. Their camera centres are close (3.4-3.5e-3, inside the
-gate the f32 rows are given), so the geometry is roughly right and the fine
-fit is not. Two things hold them back (`f32_floor` measures both): the
-near-plane observations the cleaning does not remove (274 within 0.001 of
-depth at the optimum) and the f32 evaluation of the residual values. With
-`BAL_GUARD_Z=1e-2` and the `with_wide` scope the f32 rows reach the f64 rows'
-optimum on this file and on the raw Ladybug-1723 (2026-10-31, one round):
-f64 schur 764716.85 against f32 schur 764488.89 and f32 sparse 764631.65
-on the cleaned file, 764676.53 against 764717.02 and 764736.38 on the raw
-one, the percentiles 0.535/2.227 and 0.535/2.232 on every row.
+arael's f32 rows stop on the plateau with the f64 rows, at 768649 to 768701.
+What gets them there is the `with_wide` scope around each residual, which
+computes its value in f64: without it the four rows stopped at 4.32-4.54M on
+this file, 2.5-2.6 px of reprojection RMS against 1.06 px. The other limit
+on an f32 model is the near-plane observations the cleaning leaves in (274
+within 0.001 of depth at the optimum; `f32_floor` measures both), and the raw
+Ladybug-1723 still stops it at iteration 0. `BAL_GUARD_Z=1e-2` drops those
+observations: with it the f32 rows run the raw file too and reach the f64 rows'
+optimum on both (2026-10-31, one round): f64 schur 764716.85 against f32 schur
+764488.89 and f32 sparse 764631.65 on the cleaned file, 764676.53 against
+764717.02 and 764736.38 on the raw one, the percentiles 0.535/2.227 and
+0.535/2.232 on every row.
 
 The four tables above, drawn as one iteration plus the setup it pays once,
 one cell per dataset:
@@ -291,8 +286,8 @@ ratio the policy decides on from 1.21 to 0.55, which is the difference between
 declining the reduction and taking it.
 
 With that ordering the Schur route has the cheaper iteration on every dataset in
-the suite, including the 1723-clean exploratory one (1694 ms against the full
-system's 2469). `schur_stats` reports S's size, density, fill and the split
+the suite, including the 1723-clean exploratory one (1783 ms against the full
+system's 2654). `schur_stats` reports S's size, density, fill and the split
 between forming it and factorizing it, per dataset.
 
 ## Covariance recovery (2026-08-06, Apple M4 Pro, single core)
