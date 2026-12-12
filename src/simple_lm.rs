@@ -2504,6 +2504,8 @@ pub trait ResidentLoop<T> {
 pub struct ResidentAttempt {
     /// The damped system was positive definite.
     pub solved: bool,
+    /// The cost at the parameters, as the last linearization computed it.
+    pub cost: f64,
     /// The cost at the trial point.
     pub new_cost: f64,
     /// The squared norms of the step and of the trial point.
@@ -2855,7 +2857,7 @@ pub struct LmIter<'a, T> {
     /// The damped system could not be factorized -- no trial point was
     /// produced (`new_cost` is NaN).
     pub factorization_failed: bool,
-    /// Best accepted cost before this attempt.
+    /// Cost at the parameters this attempt steps from.
     pub cost: T,
     /// The attempt's trial cost (NaN when the factorization failed).
     pub new_cost: T,
@@ -3383,9 +3385,8 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
         // loop's linearizations, which do not make it.
         let computed = !resident;
         let computed_cost = if resident {
-            // In place on the device, no wait. Only the first
-            // linearization's cost is used, and that one comes from
-            // `compute`.
+            // In place on the device, no wait: its cost comes with the
+            // first attempt's read.
             if let Err(e) = solver.resident().expect("a resident solver keeps its loop").linearize() {
                 failure = Some(SolveFailureKind::Device(e));
                 break;
@@ -3473,6 +3474,16 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     threads: report_threads(threads_asked, ctx.sweeps()),
                     covariance: cov_placeholder(config) });
             }
+        } else if computed {
+            // The cost of the parameters the solve stands on, which every
+            // step from here is compared with. It is not the cost the
+            // accepted trial point evaluated to: that point was re-centered
+            // since and its references rounded to the scalar, which moves
+            // an f32 bundle adjustment's cost by parts per million. A
+            // reference left at the trial's cost, when the parameters'
+            // cost is above it, rejects every step up to the damping
+            // ceiling.
+            end_cost = computed_cost;
         }
 
         // Constant across every retry at this linearization point, so it is
@@ -3647,6 +3658,9 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 if lin_pending {
                     lin_pending = false;
                     grad_max = a.grad_max;
+                    // The cost of the parameters the device stands on, as
+                    // the host takes it from its own linearizations.
+                    end_cost = T::from(a.cost).unwrap();
                     if let Some((param, fault)) = a.fault {
                         iter -= 1;
                         let value = match fault {

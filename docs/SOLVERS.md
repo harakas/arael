@@ -1615,7 +1615,7 @@ pub struct LmIter<'a, T> {
     pub inner: usize,            // retry index within this linearization
     pub accepted: bool,
     pub factorization_failed: bool, // no trial point; new_cost is NaN
-    pub cost: T,                 // best accepted cost before this attempt
+    pub cost: T,                 // at the parameters this attempt steps from
     pub new_cost: T,             // this attempt's trial cost
     pub lambda: T,
     pub accepted_total: usize,

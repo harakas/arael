@@ -145,6 +145,7 @@ fn resident_attempt(solved: bool, s: &arael_gpu::lm::Scalars) -> ResidentAttempt
     use arael_gpu::lm::DiagFault;
     ResidentAttempt {
         solved,
+        cost: s.cost_x,
         new_cost: s.cost_try,
         step2: s.step2,
         try2: s.try2,

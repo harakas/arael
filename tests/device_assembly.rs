@@ -1112,6 +1112,73 @@ fn an_f32_device_solve_writes_the_model_back_and_a_warm_one_reads_it_again() {
     }
 }
 
+/// The attempts of a solve as (cost stepped from, cost at the trial point,
+/// accepted), the attempts without a trial point left out.
+fn attempt_costs(timing: &Option<arael::simple_lm::LmTiming>) -> Vec<(f64, f64, bool)> {
+    let steps = &timing.as_ref().expect("gather_timing").steps;
+    steps.iter().filter(|s| !s.factorization_failed).map(|s| (s.cost, s.new_cost, s.accepted)).collect()
+}
+
+/// A device solve compares its steps with the cost of the parameters it
+/// stands on, which each linearization computes there: in f64 the cost the
+/// accepted trial point evaluated to, to rounding, and the same over the
+/// retries of one linearization.
+#[test]
+fn a_device_solve_steps_from_the_cost_of_its_parameters() {
+    use arael::simple_lm::SparseFaer;
+    for d in devices() {
+        let name = label(&d);
+        let (cameras, points, observations) = consistent_scene::<f64>();
+        let mut s = Scene { cameras, points, observations };
+        let cfg = arael::simple_lm::LmConfig::<f64> { gather_timing: true, ..to_the_optimum() };
+        let mut solver = SparseFaer::<f64>::from_options(&options(Some(&d), true));
+        let r = s.solve_with(&mut solver, &cfg).unwrap();
+        assert!(looped(solver.gpu_report()), "{name}");
+        let costs = attempt_costs(&r.timing);
+        let mut after_accepted = 0;
+        for w in costs.windows(2) {
+            let ((cost, new_cost, accepted), (next, _, _)) = (w[0], w[1]);
+            if accepted {
+                assert!((next - new_cost).abs() <= 1e-10 * new_cost, "{name}: stepping from {next} after a trial at {new_cost}");
+                after_accepted += 1;
+            } else {
+                assert_eq!(next, cost, "{name}: a retry at the same parameters");
+            }
+        }
+        assert!(after_accepted >= 3, "{name}: {after_accepted} linearizations on the device");
+    }
+}
+
+/// The f32 twin: the cost of the device's parameters is the accepted
+/// trial's to 1e-4 (the trial point is re-centered, its references
+/// rounded to f32, before the device linearizes it), and the same over
+/// the retries of one linearization.
+#[test]
+fn an_f32_device_solve_steps_from_the_cost_of_its_parameters() {
+    use arael::simple_lm::SparseFaer;
+    for d in f32_devices() {
+        let name = label(&d);
+        let (cameras, points, observations) = consistent_scene::<f32>();
+        let mut s = SceneF { cameras, points, observations };
+        let cfg = arael::simple_lm::LmConfig::<f32> { gather_timing: true, ..to_the_optimum() };
+        let mut solver = SparseFaer::<f32>::from_options(&options(Some(&d), true));
+        let r = s.solve_with(&mut solver, &cfg).unwrap();
+        assert!(looped(solver.gpu_report()), "{name}");
+        let costs = attempt_costs(&r.timing);
+        let mut after_accepted = 0;
+        for w in costs.windows(2) {
+            let ((cost, new_cost, accepted), (next, _, _)) = (w[0], w[1]);
+            if accepted {
+                assert!((next - new_cost).abs() <= 1e-4 * new_cost, "{name}: stepping from {next} after a trial at {new_cost}");
+                after_accepted += 1;
+            } else {
+                assert_eq!(next, cost, "{name}: a retry at the same parameters");
+            }
+        }
+        assert!(after_accepted >= 3, "{name}: {after_accepted} linearizations on the device");
+    }
+}
+
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, Vec<f64>)>>>;
 
 /// A lambda driver that records what it is handed: the vectors' lengths
