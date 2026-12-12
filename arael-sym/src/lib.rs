@@ -2336,10 +2336,31 @@ pub fn with_wide_arg(e: &E) -> Option<&E> {
 /// assert_eq!(strip_with_wide(&e).simplify(), (x * y.clone() + y).simplify());
 /// ```
 pub fn strip_with_wide(e: &E) -> E {
-    if let Some(inner) = with_wide_arg(e) {
-        return strip_with_wide(inner);
+    // One rewrite per node, by address, and a node with no scope below it
+    // is returned as it is: an expression is a DAG of shared nodes, and a
+    // rewrite per path to a node would unfold it into a tree.
+    fn walk(e: &E, memo: &mut std::collections::HashMap<*const Expr, (E, E)>) -> E {
+        let key = Rc::as_ptr(&e.0);
+        if let Some((_, stripped)) = memo.get(&key) {
+            return stripped.clone();
+        }
+        let stripped = match with_wide_arg(e) {
+            Some(inner) => walk(inner, memo),
+            None => {
+                let mut changed = false;
+                let rebuilt = crate::cse::map_children(e, &mut |c| {
+                    let child = walk(c, memo);
+                    changed |= !Rc::ptr_eq(&child.0, &c.0);
+                    child
+                });
+                if changed { rebuilt } else { e.clone() }
+            }
+        };
+        // The memo keeps the node alive, so that its address stays its own.
+        memo.insert(key, (e.clone(), stripped.clone()));
+        stripped
     }
-    crate::cse::map_children(e, &mut |c| strip_with_wide(c))
+    walk(e, &mut std::collections::HashMap::new())
 }
 
 /// A read of `x` that is already in the wide scalar inside a [`with_wide`]
