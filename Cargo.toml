@@ -76,7 +76,7 @@ nalgebra = "0.33"
 rand = "0.9"
 rand_distr = "0.5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 lapack-sys = { version = "0.15", optional = true }
 faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
 

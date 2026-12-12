@@ -19,5 +19,5 @@ faer = { version = "0.24", default-features = false, features = ["std", "sparse-
 web-time = "1"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
