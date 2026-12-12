@@ -68,11 +68,16 @@ FitF32 = "f32"
 pub struct FitF32 { /* ... */ }
 ```
 
-`export` and `check` build the crate with these features. The root's
-part of the capi crate is compiled only with the capi feature of the
-same name (`f32 = ["mymodel/f32"]` in `capi/Cargo.toml`; `export` names
-the line when a file written earlier lacks it), and the CMake glue takes
-the features to build in `ARAEL_FEATURES`:
+`export` and `check` build the crate once, with these features on, and
+read every root from that build: a feature listed here must not change
+a root that is not behind it. The feature cannot be named `gpu-cuda`,
+`gpu-hip`, `gpu-metal` or `gpu-cpu`, which the capi crate defines
+itself.
+
+The root's part of the capi crate is compiled only with the capi
+feature of the same name (`f32 = ["mymodel/f32"]` in `capi/Cargo.toml`;
+`export` names the line when a file written earlier lacks it), and the
+CMake glue takes the features to build in `ARAEL_FEATURES`:
 
 ```
 cmake -S path/to/mymodel/cxx -B build -DARAEL_FEATURES=f32

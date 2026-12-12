@@ -61,6 +61,33 @@ fn the_manifest_key_is_read_under_package_metadata_arael() {
     // The same key in another table is not the export's.
     let elsewhere = "[package.metadata.other]\ninterfaces = [\"nope\"]\n";
     assert_eq!(manifest_interfaces(elsewhere).unwrap(), None);
+
+    // The table's header with a comment, spaces or quotes.
+    for header in ["[package.metadata.arael] # the export", "[ package.metadata.arael ]",
+                   "[package.metadata.\"arael\"]"] {
+        let text = format!("{header}\ninterfaces = [\"cxx\"]\n");
+        assert_eq!(manifest_interfaces(&text).unwrap().unwrap().names(), ["capi", "cxx"], "{header}");
+    }
+}
+
+#[test]
+fn a_table_header_is_spelled_one_way() {
+    use cargo_arael::export::section_header;
+    for (line, header) in [
+        ("[package]", "[package]"),
+        ("  [ package . metadata.arael ]  # ours", "[package.metadata.arael]"),
+        ("[features]#gpu", "[features]"),
+        ("[[bin]] # a binary", "[[bin]]"),
+        ("[package.'metadata'.\"arael\"]", "[package.metadata.arael]"),
+        // a part that needs its quotes keeps them, with what is inside
+        ("[target.'cfg(target_os = \"linux\")'.dependencies]", "[target.'cfg(target_os = \"linux\")'.dependencies]"),
+        ("[target.\"cfg(feature = \\\"a.b\\\")\".dependencies] # x", "[target.\"cfg(feature = \\\"a.b\\\")\".dependencies]"),
+    ] {
+        assert_eq!(section_header(line).as_deref(), Some(header), "{line}");
+    }
+    for line in ["name = \"m\"", "# [package]", "[1, 2],", "[\"a\", \"b\"]", "[package", "[[bin]", "[package] name"] {
+        assert_eq!(section_header(line), None, "{line}");
+    }
 }
 
 #[test]

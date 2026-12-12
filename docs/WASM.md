@@ -7,6 +7,11 @@ over the root model, shaped like the Python package, for a web page that
 builds a model, sets its parameters, solves and reads the result back.
 The whole solver runs in the page, in WebAssembly, on one thread.
 
+A root behind a cargo feature of the model crate (`root-features`, see
+[CXX.md](CXX.md)) is not exported to JavaScript: the export of a
+crate with such a root fails while `wasm` is selected, so leave `wasm`
+out of `interfaces`.
+
 [cxx-examples/m3500_demo](../cxx-examples/m3500_demo) has a working
 page under `web/`, live at [arael.mare.ee/pgo](https://arael.mare.ee/pgo/):
 a pose graph composed from a g2o file, solved through one session,

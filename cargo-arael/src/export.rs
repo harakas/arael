@@ -87,6 +87,87 @@ impl Interfaces {
     }
 }
 
+/// The table a manifest line opens, as `[name]` (`[[name]]` for an array
+/// of tables), `None` for any other line. The name is spelled one way: a
+/// trailing comment and the spaces around its parts are taken off, and so
+/// are the quotes of a part that needs none.
+///
+/// ```
+/// use cargo_arael::export::section_header;
+/// assert_eq!(section_header("[ package . \"metadata\" ]  # ours").as_deref(), Some("[package.metadata]"));
+/// assert_eq!(section_header("[target.'cfg(unix)'.dependencies]").as_deref(),
+///            Some("[target.'cfg(unix)'.dependencies]"));
+/// assert_eq!(section_header("name = \"m\""), None);
+/// ```
+pub fn section_header(line: &str) -> Option<String> {
+    let t = line.trim();
+    let (open, close) = if t.starts_with("[[") {
+        ("[[", "]]")
+    } else if t.starts_with('[') {
+        ("[", "]")
+    } else {
+        return None;
+    };
+    // The parts of the name: split at the dots outside quotes, up to the
+    // closing bracket.
+    let body = &t[open.len()..];
+    let mut parts: Vec<String> = Vec::new();
+    let mut part = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after = None;
+    for (i, c) in body.char_indices() {
+        match (quote, c) {
+            (Some(_), _) if escaped => {
+                escaped = false;
+                part.push(c);
+            }
+            (Some(q), _) => {
+                part.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                }
+            }
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                part.push(c);
+            }
+            (None, '.') => parts.push(std::mem::take(&mut part)),
+            (None, ']') => {
+                after = Some(&body[i..]);
+                break;
+            }
+            // A list, not a name.
+            (None, ',') => return None,
+            (None, _) => part.push(c),
+        }
+    }
+    let after = after?.strip_prefix(close)?.trim_start();
+    if !(after.is_empty() || after.starts_with('#')) {
+        return None;
+    }
+    parts.push(part);
+    let bare = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let parts: Vec<&str> = parts.iter()
+        .map(|p| p.trim())
+        .map(|p| if bare(unquoted(p)) { unquoted(p) } else { p })
+        .collect();
+    Some(format!("{open}{}{close}", parts.join(".")))
+}
+
+/// `s` without the pair of quotes around it, `"` or `'`; `s` itself when
+/// it has none.
+fn unquoted(s: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    s
+}
+
 /// The `interfaces = [...]` list under `[package.metadata.arael]` of a
 /// manifest's text, `None` when there is none. The list may span lines.
 pub fn manifest_interfaces(text: &str) -> Result<Option<Interfaces>, String> {
@@ -99,8 +180,8 @@ pub fn manifest_interfaces(text: &str) -> Result<Option<Interfaces>, String> {
         if let Some(acc) = list.as_mut() {
             acc.push(' ');
             acc.push_str(t);
-        } else if t.starts_with('[') {
-            section = t.to_string();
+        } else if let Some(header) = section_header(line) {
+            section = header;
             continue;
         } else if section == "[package.metadata.arael]" {
             let Some(value) = t.strip_prefix("interfaces")
@@ -133,27 +214,47 @@ pub fn manifest_interfaces(text: &str) -> Result<Option<Interfaces>, String> {
 /// the capi crate's feature of the same name, and the C++ build takes the
 /// features to build in `ARAEL_FEATURES`.
 pub fn manifest_root_features(text: &str) -> Result<Vec<(String, String)>, String> {
+    const TABLE: &str = "package.metadata.arael.root-features";
     const KEY_ERR: &str = "a line under [package.metadata.arael.root-features] is \
-                           `Root = \"feature\"`";
-    let mut section = String::new();
+                           `Root = \"feature\"`, the names of letters, digits, `_` and `-`";
+    const FORM_ERR: &str = "`root-features` is read as a table of its own: write \
+                            [package.metadata.arael.root-features] with a `Root = \"feature\"` \
+                            line for each root";
+    // Under TABLE itself, or deeper.
+    let within = |path: &str| path.strip_prefix(TABLE).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    let mut table = String::new();
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            section = t.to_string();
+        if let Some(header) = section_header(line) {
+            table = header.trim_matches(['[', ']']).to_string();
+            if within(&table) && table != TABLE {
+                return Err(format!("{FORM_ERR}: `{}`", line.trim()));
+            }
             continue;
         }
-        if section != "[package.metadata.arael.root-features]" || t.is_empty() || t.starts_with('#') {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if table != TABLE {
+            // The key written another way, as an inline table or a
+            // dotted key, is not read: an error, not a root left out.
+            if let Some((key, _)) = t.split_once('=') {
+                let key: Vec<&str> = key.split('.').map(|part| unquoted(part.trim())).collect();
+                let path = if table.is_empty() { key.join(".") } else { format!("{table}.{}", key.join(".")) };
+                if within(&path) {
+                    return Err(format!("{FORM_ERR}: `{t}`"));
+                }
+            }
             continue;
         }
         let (root, value) = t.split_once('=').ok_or_else(|| format!("{KEY_ERR}: `{t}`"))?;
-        let root = root.trim();
+        let root = unquoted(root.trim());
         let value = value.split('#').next().unwrap_or("").trim();
-        let feature = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
-            .ok_or_else(|| format!("{KEY_ERR}: `{t}`"))?;
+        let feature = unquoted(value);
         let name_ok = |n: &str| !n.is_empty()
             && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !name_ok(root) || !name_ok(feature) {
+        if feature.len() == value.len() || !name_ok(root) || !name_ok(feature) {
             return Err(format!("{KEY_ERR}: `{t}`"));
         }
         if out.iter().any(|(r, _)| r == root) {
@@ -172,12 +273,11 @@ pub fn capi_missing_features(capi_toml: &str, root_features: &[(String, String)]
     let mut section = String::new();
     let mut defined: Vec<&str> = Vec::new();
     for line in capi_toml.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            section = t.to_string();
+        if let Some(header) = section_header(line) {
+            section = header;
         } else if section == "[features]" {
-            if let Some((name, _)) = t.split_once('=') {
-                defined.push(name.trim());
+            if let Some((name, _)) = line.split_once('=') {
+                defined.push(unquoted(name.trim()));
             }
         }
     }
@@ -343,8 +443,8 @@ fn scan_manifest(dir: &Path) -> Result<Manifest, String> {
     let mut namespace = None;
     for line in text.lines() {
         let t = line.trim();
-        if t.starts_with('[') {
-            section = t.to_string();
+        if let Some(header) = section_header(line) {
+            section = header;
             continue;
         }
         if section == "[package]" && t.starts_with("name") {
@@ -394,6 +494,20 @@ pub fn generate_interfaces(
     generate_gated(models, crate_name, arael_dep, namespace, interfaces, &[])
 }
 
+/// The features the capi crate defines for the GPU runtimes: each passes
+/// arael's feature of the same name on.
+const CAPI_GPU_FEATURES: [&str; 4] = ["gpu-cuda", "gpu-hip", "gpu-metal", "gpu-cpu"];
+
+/// The pairs of `root_features` whose root is among `models`: the roots an
+/// export of `models` puts behind a feature. `--root` leaves the others
+/// out, and with them their features.
+pub fn gated_roots(models: &[&Model], root_features: &[(String, String)]) -> Vec<(String, String)> {
+    root_features.iter()
+        .filter(|(root, _)| models.iter().any(|m| &m.root == root))
+        .cloned()
+        .collect()
+}
+
 /// [`generate_interfaces`] with roots behind cargo features
 /// ([`manifest_root_features`]): `root_features` pairs a root of `models`
 /// with its feature. Such roots need another root beside them (the layout
@@ -407,10 +521,13 @@ pub fn generate_gated(
     interfaces: Interfaces,
     root_features: &[(String, String)],
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let root_features: Vec<(String, String)> = root_features.iter()
-        .filter(|(root, _)| models.iter().any(|m| &m.root == root))
-        .cloned()
-        .collect();
+    let root_features = gated_roots(models, root_features);
+    if let Some((root, feature)) = root_features.iter().find(|(_, f)| CAPI_GPU_FEATURES.contains(&f.as_str())) {
+        return Err(format!(
+            "root `{root}` is behind the feature `{feature}`, which the capi crate defines for a \
+             GPU runtime ({}): give the model crate's feature another name",
+            CAPI_GPU_FEATURES.join(", ")));
+    }
     if let Some((root, feature)) = root_features.first() {
         if models.len() < 2 {
             return Err(format!(
@@ -498,11 +615,8 @@ arael = {arael_dep}
 
 [features]
 # The GPU routes of SparseOptions::gpu, on CUDA, HIP, Metal or the CPU device.
-gpu-cuda = [\"arael/gpu-cuda\"]
-gpu-hip = [\"arael/gpu-hip\"]
-gpu-metal = [\"arael/gpu-metal\"]
-gpu-cpu = [\"arael/gpu-cpu\"]
-",
+{gpu_features}",
+        gpu_features = CAPI_GPU_FEATURES.map(|f| format!("{f} = [\"arael/{f}\"]\n")).concat(),
         ) + &capi_root_features(crate_name, root_features);
     Ok(vec![
         (PathBuf::from("capi/Cargo.toml"), capi_toml),
@@ -993,20 +1107,30 @@ fn harvest_manifest(dir: &Path, manifest: &Manifest) -> Result<Vec<Model>, Strin
     Ok(models)
 }
 
-/// The error for a kept `capi/Cargo.toml` without a root's feature, if any.
-fn capi_features_error(dir: &Path, manifest: &Manifest, files: &[(PathBuf, String)]) -> Option<String> {
+/// The error for a kept `capi/Cargo.toml` without the feature of one of
+/// the exported roots behind one (`gated`, from [`gated_roots`]), if any.
+/// The stub of an unfinished export is not a kept file.
+fn capi_features_error(
+    dir: &Path,
+    crate_name: &str,
+    gated: &[(String, String)],
+    files: &[(PathBuf, String)],
+) -> Option<String> {
     let rel = Path::new("capi/Cargo.toml");
     if !files.iter().any(|(p, _)| p == rel) {
         return None;
     }
     let path = dir.join(rel);
     let on_disk = std::fs::read_to_string(&path).ok()?;
-    let missing = capi_missing_features(&on_disk, &manifest.root_features);
+    if on_disk.contains(STUB_NOTE) {
+        return None;
+    }
+    let missing = capi_missing_features(&on_disk, gated);
     if missing.is_empty() {
         return None;
     }
     let lines: Vec<String> = missing.iter()
-        .map(|f| format!("{f} = [\"{}/{f}\"]", manifest.name))
+        .map(|f| format!("{f} = [\"{crate_name}/{f}\"]"))
         .collect();
     Some(format!(
         "{} defines no feature {} for the roots behind it: add `{}` under [features] \
@@ -1054,9 +1178,22 @@ pub fn run_export_with(dir: &Path, root: Option<&str>, interfaces: Option<Interf
     // Before the harvest, which is itself a build of the model.
     ensure_macro_profiles(dir);
     let models = harvest_manifest(dir, &manifest)?;
-    let picked = pick(&models, root)?;
+    export_models(dir, &manifest, &models, root, interfaces)
+}
+
+/// The export after the model's build: writes the files of `models`,
+/// `root` narrowing them to one.
+fn export_models(
+    dir: &Path,
+    manifest: &Manifest,
+    models: &[Model],
+    root: Option<&str>,
+    interfaces: Interfaces,
+) -> Result<(), String> {
+    let picked = pick(models, root)?;
+    let gated = gated_roots(&picked, &manifest.root_features);
     let files = generate_gated(&picked, &manifest.name, &manifest.arael_dep,
-        manifest.namespace.as_deref(), interfaces, &manifest.root_features)?;
+        manifest.namespace.as_deref(), interfaces, &gated)?;
     let mut unchanged = 0usize;
     for (rel, content) in &files {
         let path = dir.join(rel);
@@ -1108,7 +1245,7 @@ pub fn run_export_with(dir: &Path, root: Option<&str>, interfaces: Option<Interf
                       delete it by hand if it is gone)", dir.join(s).display());
         }
     }
-    match capi_features_error(dir, &manifest, &files) {
+    match capi_features_error(dir, &manifest.name, &gated, &files) {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -1127,10 +1264,23 @@ pub fn run_check_with(dir: &Path, root: Option<&str>, interfaces: Option<Interfa
         eprintln!("{notice}");
     }
     let models = harvest_manifest(dir, &manifest)?;
-    let picked = pick(&models, root)?;
+    check_models(dir, &manifest, &models, root, interfaces)
+}
+
+/// The check after the model's build: compares the files of `models`,
+/// `root` narrowing them to one, with those on disk.
+fn check_models(
+    dir: &Path,
+    manifest: &Manifest,
+    models: &[Model],
+    root: Option<&str>,
+    interfaces: Interfaces,
+) -> Result<(), String> {
+    let picked = pick(models, root)?;
+    let gated = gated_roots(&picked, &manifest.root_features);
     let files = generate_gated(&picked, &manifest.name, &manifest.arael_dep,
-        manifest.namespace.as_deref(), interfaces, &manifest.root_features)?;
-    if let Some(error) = capi_features_error(dir, &manifest, &files) {
+        manifest.namespace.as_deref(), interfaces, &gated)?;
+    if let Some(error) = capi_features_error(dir, &manifest.name, &gated, &files) {
         return Err(error);
     }
     let mut stale = Vec::new();
@@ -1162,5 +1312,78 @@ pub fn run_check_with(dir: &Path, root: Option<&str>, interfaces: Option<Interfa
     } else {
         Err(format!("stale generated files (rerun `cargo arael export`): {}",
             stale.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two roots, `Decay` behind the feature `f32`.
+    fn gated_crate() -> (Manifest, Vec<Model>) {
+        let manifest = Manifest {
+            name: "fit-model".to_string(),
+            arael_dep: "{ version = \"0.10\" }".to_string(),
+            namespace: None,
+            interfaces: None,
+            root_features: vec![("Decay".to_string(), "f32".to_string())],
+        };
+        let models = vec![
+            Model::parse(include_str!("../tests/golden/fit.json")).unwrap(),
+            Model::parse(include_str!("../tests/golden/mr_decay.json")).unwrap(),
+        ];
+        (manifest, models)
+    }
+
+    fn empty_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("arael-rf-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn narrowing_to_a_root_without_a_feature_needs_no_feature() {
+        let (manifest, models) = gated_crate();
+        let cxx = Interfaces::parse(["cxx"]).unwrap();
+        let dir = empty_dir("root");
+        export_models(&dir, &manifest, &models, Some("Fit"), cxx).unwrap();
+        let capi = std::fs::read_to_string(dir.join("capi/Cargo.toml")).unwrap();
+        assert!(!capi.contains("f32"), "{capi}");
+        check_models(&dir, &manifest, &models, Some("Fit"), cxx).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kept_capi_manifest_without_an_exported_roots_feature_is_an_error() {
+        let (manifest, models) = gated_crate();
+        let cxx = Interfaces::parse(["cxx"]).unwrap();
+        let dir = empty_dir("kept");
+        // The manifest of the one-root export is kept by the export of both.
+        export_models(&dir, &manifest, &models, Some("Fit"), cxx).unwrap();
+        let line = "add `f32 = [\"fit-model/f32\"]` under [features]";
+        let err = export_models(&dir, &manifest, &models, None, cxx).unwrap_err();
+        assert!(err.contains(line), "{err}");
+        let err = check_models(&dir, &manifest, &models, None, cxx).unwrap_err();
+        assert!(err.contains(line), "{err}");
+        // Deleted, it is written with the feature.
+        std::fs::remove_file(dir.join("capi/Cargo.toml")).unwrap();
+        export_models(&dir, &manifest, &models, None, cxx).unwrap();
+        let capi = std::fs::read_to_string(dir.join("capi/Cargo.toml")).unwrap();
+        assert!(capi.contains("f32 = [\"fit-model/f32\"]"), "{capi}");
+        check_models(&dir, &manifest, &models, None, cxx).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_reports_the_stub_of_an_unfinished_export_as_stale() {
+        let (manifest, models) = gated_crate();
+        let cxx = Interfaces::parse(["cxx"]).unwrap();
+        let dir = empty_dir("stub");
+        stub_capi(&dir, &manifest.name).unwrap();
+        let err = check_models(&dir, &manifest, &models, None, cxx).unwrap_err();
+        assert!(err.contains("stale generated files"), "{err}");
+        assert!(err.contains("capi/Cargo.toml"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

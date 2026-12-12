@@ -19,6 +19,11 @@ module pair per root and a vendored `arael/` subpackage (math value
 types, camera, g2o reader, solver surface, array transport). Commit
 the tree; `cargo arael check` reports drift.
 
+A root behind a cargo feature of the model crate (`root-features`, see
+[CXX.md](CXX.md)) is not exported to Python: the export of a crate
+with such a root fails while `python` is selected, so leave `python`
+out of `interfaces`.
+
 ## Using the model
 
 Build the cdylib once (`cargo build --release -p <crate>-capi`), put

@@ -4,7 +4,8 @@
 // refused.
 
 use cargo_arael::export::{
-    capi_missing_features, generate_gated, generate_interfaces, manifest_root_features, Interfaces,
+    capi_missing_features, gated_roots, generate_gated, generate_interfaces, manifest_root_features,
+    Interfaces,
 };
 use cargo_arael::ir::Model;
 use std::path::PathBuf;
@@ -121,4 +122,76 @@ fn a_kept_capi_manifest_must_define_the_features() {
                    gpu-cuda = [\"arael/gpu-cuda\"]\n";
     assert_eq!(capi_missing_features(without, &gated), ["f32", "wide"]);
     assert!(capi_missing_features(without, &[]).is_empty());
+    // a header with a comment, a quoted key
+    let spelled = "[features] # of the shim\n\"f32\" = [\"m/f32\"]\n'wide' = [\"m/wide\"]\n";
+    assert!(capi_missing_features(spelled, &gated).is_empty());
+}
+
+#[test]
+fn the_table_header_is_read_with_a_comment_spaces_or_quotes() {
+    let listed = [("FitF32".to_string(), "f32".to_string())];
+    for header in ["[package.metadata.arael.root-features] # f32 roots",
+                   "[ package.metadata.arael.root-features ]",
+                   "[package . metadata . arael . root-features]",
+                   "[package.metadata.arael.\"root-features\"]",
+                   "  [package.metadata.arael.'root-features']#x"] {
+        let text = format!("[package]\nname = \"m\"\n{header}\nFitF32 = \"f32\"\n[dependencies]\nx = \"1\"\n");
+        assert_eq!(manifest_root_features(&text).unwrap(), listed, "{header}");
+    }
+}
+
+#[test]
+fn the_key_written_another_way_is_an_error_not_a_root_left_out() {
+    for text in ["[package.metadata.arael]\ninterfaces = [\"cxx\"]\nroot-features = { FitF32 = \"f32\" }\n",
+                 "[package.metadata.arael]\nroot-features.FitF32 = \"f32\"\n",
+                 "[package.metadata]\narael.root-features.FitF32 = \"f32\"\n",
+                 "[package]\nmetadata.arael.\"root-features\" = { FitF32 = \"f32\" }\n",
+                 "[package.metadata.arael.root-features.FitF32]\nfeature = \"f32\"\n"] {
+        let err = manifest_root_features(text).unwrap_err();
+        assert!(err.contains("a table of its own"), "{text}: {err}");
+    }
+    // another tool's key of the same name is not ours
+    assert!(manifest_root_features("[package.metadata.other]\nroot-features = { A = \"x\" }\n").unwrap().is_empty());
+    assert!(manifest_root_features("[package.metadata.arael]\nroot-features-of = \"x\"\n").unwrap().is_empty());
+}
+
+#[test]
+fn a_quoted_root_or_a_single_quoted_feature_is_read() {
+    let text = "[package.metadata.arael.root-features]\n\"FitF32\" = \"f32\"\nWide = 'wide-root'\n";
+    assert_eq!(manifest_root_features(text).unwrap(),
+               [("FitF32".to_string(), "f32".to_string()), ("Wide".to_string(), "wide-root".to_string())]);
+    // a name with another character is refused with the rule
+    let err = manifest_root_features("[package.metadata.arael.root-features]\nFitF32 = \"f32.fast\"\n").unwrap_err();
+    assert!(err.contains("letters, digits, `_` and `-`"), "{err}");
+}
+
+#[test]
+fn a_feature_the_capi_crate_defines_itself_is_refused() {
+    let (fit, decay) = models();
+    for name in ["gpu-cuda", "gpu-hip", "gpu-metal", "gpu-cpu"] {
+        let err = generate_gated(&[&fit, &decay], "fit-model", "{ version = \"0.10\" }", None,
+                                 capi_cxx(), &gate(&decay.root, name)).unwrap_err();
+        assert!(err.contains("give the model crate's feature another name"), "{name}: {err}");
+    }
+    // each feature is defined once in the capi manifest
+    let files = generate_gated(&[&fit, &decay], "fit-model", "{ version = \"0.10\" }", None,
+                               capi_cxx(), &gate(&decay.root, "gpu")).unwrap();
+    let toml = content(&files, "capi/Cargo.toml");
+    let mut keys: Vec<&str> = toml.lines().filter_map(|l| l.split_once(" = [")).map(|(k, _)| k).collect();
+    let defined = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), defined, "{toml}");
+}
+
+#[test]
+fn the_roots_left_out_take_their_features_with_them() {
+    let (fit, decay) = models();
+    let listed = vec![(decay.root.clone(), "f32".to_string()), ("NotBuilt".to_string(), "x".to_string())];
+    assert_eq!(gated_roots(&[&fit, &decay], &listed), gate(&decay.root, "f32"));
+    // `--root Fit`: no root behind a feature, so the capi manifest needs none
+    let narrowed = gated_roots(&[&fit], &listed);
+    assert!(narrowed.is_empty());
+    let plain = "[package]\nname = \"m-capi\"\n\n[features]\ngpu-cuda = [\"arael/gpu-cuda\"]\n";
+    assert!(capi_missing_features(plain, &narrowed).is_empty());
 }
