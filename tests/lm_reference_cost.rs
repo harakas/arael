@@ -7,14 +7,19 @@
 //! is above it reject every step, and the solve raises the damping to its
 //! ceiling one attempt after another.
 
-use arael::simple_lm::{self, CooMatrix, LmConfig, LmProblem, LmProblemInternals, LmStatus};
+use arael::simple_lm::{
+    self, CooMatrix, DeviceFailure, DiagonalFault, LmConfig, LmProblem, LmProblemInternals, LmSolver, LmStatus,
+    ResidentAttempt, ResidentLoop, SolveFailureKind,
+};
 
 /// `cost(x) = 1000 + (x - 1)^2`, whose `advance` moves the first accepted
 /// parameters by `nudge`: their cost is then above the cost their step was
-/// accepted at.
+/// accepted at. With `every` it moves the parameters of every accepted
+/// step.
 struct Nudged<T> {
     nudge: T,
     advanced: bool,
+    every: bool,
 }
 
 macro_rules! nudged {
@@ -32,7 +37,7 @@ macro_rules! nudged {
                 unimplemented!()
             }
             fn advance(&mut self, x: &mut [$scalar]) {
-                if !self.advanced {
+                if self.every || !self.advanced {
                     x[0] += self.nudge;
                     self.advanced = true;
                 }
@@ -49,7 +54,7 @@ nudged!(f64);
 fn f32_parameters_above_their_trial_cost_do_not_exhaust_the_damping() {
     // The parameters end 1e-5 of the cost above the accepted trial: every
     // f32 trial cost from them rounds to the trial's 1000 or above it.
-    let mut problem = Nudged::<f32> { nudge: 0.1, advanced: false };
+    let mut problem = Nudged::<f32> { nudge: 0.1, advanced: false, every: false };
     let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f32>::default())
         .expect("the solve");
     assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
@@ -63,7 +68,7 @@ fn f32_parameters_above_their_trial_cost_do_not_exhaust_the_damping() {
 #[test]
 fn the_reference_follows_a_large_move_too() {
     // 1e-3 of the cost above the accepted trial.
-    let mut problem = Nudged::<f32> { nudge: 1.0, advanced: false };
+    let mut problem = Nudged::<f32> { nudge: 1.0, advanced: false, every: false };
     let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f32>::default())
         .expect("the solve");
     assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
@@ -72,10 +77,321 @@ fn the_reference_follows_a_large_move_too() {
 
 #[test]
 fn f64_ends_at_the_minimum() {
-    let mut problem = Nudged::<f64> { nudge: 0.1, advanced: false };
+    let mut problem = Nudged::<f64> { nudge: 0.1, advanced: false, every: false };
     let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
         .expect("the solve");
     assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
     assert!((r.x[0] - 1.0).abs() < 1e-6, "ended at {}", r.x[0]);
     assert!(r.iterations <= 4, "{} attempts", r.iterations);
+}
+
+/// Every accepted point ends above the cost its step was accepted at, and
+/// the next step wins that rise back and nothing more. Such a step is
+/// small whatever the tolerances, so `patience` of them end the solve:
+/// with the gain measured from the parameters' cost, tolerances under the
+/// rise accept such steps up to `max_iters`.
+#[test]
+fn a_step_that_only_wins_back_the_rise_is_small() {
+    // 1e-5 and 1e-6 of the cost, over tolerances far under both.
+    for nudge in [0.1f32, 0.03] {
+        let mut problem = Nudged::<f32> { nudge, advanced: false, every: true };
+        let cfg = LmConfig::<f32> { rel_precision: 1e-8, abs_precision: 1e-12, min_iters: 1, ..Default::default() };
+        let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &cfg).expect("the solve");
+        assert_eq!(r.status, LmStatus::Converged, "nudge {nudge}: after {} attempts", r.iterations);
+        // The step from the start, then `patience` small ones.
+        assert_eq!(r.accepted_iterations, 1 + cfg.patience, "nudge {nudge}");
+        assert_eq!(r.iterations, r.accepted_iterations, "nudge {nudge}");
+        assert_eq!(r.end_cost, 1000.0, "nudge {nudge}");
+    }
+}
+
+#[test]
+fn a_step_that_only_wins_back_the_rise_is_small_in_f64() {
+    let mut problem = Nudged::<f64> { nudge: 1e-3, advanced: false, every: true };
+    let cfg = LmConfig::<f64> { rel_precision: 1e-12, abs_precision: 1e-14, min_iters: 1, ..Default::default() };
+    let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &cfg).expect("the solve");
+    assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
+    assert!(r.iterations <= 3 + cfg.patience, "{} attempts", r.iterations);
+    assert!((r.end_cost - 1000.0).abs() < 1e-6, "ended at {}", r.end_cost);
+}
+
+/// A step that gains on the lowest cost so far is not small because the
+/// parameters stood above that cost: the solve goes on to the minimum.
+#[test]
+fn a_real_gain_after_a_rise_is_not_small() {
+    // One nudge, far from the minimum: the solve is still descending.
+    struct Slow {
+        advanced: bool,
+    }
+    impl LmProblem<f64> for Slow {
+        fn calc_cost(&mut self, x: &[f64]) -> f64 {
+            1.0 + (x[0] - 1.0).powi(4)
+        }
+        fn calc_grad_hessian_dense(&mut self, x: &[f64], g: &mut [f64], h: &mut [f64]) -> f64 {
+            g[0] = 4.0 * (x[0] - 1.0).powi(3);
+            h[0] = 12.0 * (x[0] - 1.0).powi(2);
+            self.calc_cost(x)
+        }
+        fn calc_grad_hessian_sparse(&mut self, _x: &[f64], _g: &mut [f64], _coo: &mut CooMatrix<f64>) -> f64 {
+            unimplemented!()
+        }
+        fn advance(&mut self, x: &mut [f64]) {
+            if !self.advanced {
+                x[0] += 0.5;
+                self.advanced = true;
+            }
+        }
+    }
+    impl LmProblemInternals<f64> for Slow {}
+
+    let cfg = LmConfig::<f64> { patience: 1, ..Default::default() };
+    let r = simple_lm::lm_solve(&[9.0], &mut simple_lm::Dense, &mut Slow { advanced: false }, &cfg).expect("the solve");
+    assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
+    // The step after the nudge gains on the lowest cost so far, so it is
+    // not small and the solve goes on.
+    assert!(r.accepted_iterations > 4, "{} accepted", r.accepted_iterations);
+    assert!(r.end_cost < 1.01, "ended at {}", r.end_cost);
+}
+
+/// `cost(x) = 1 + (x - 1)^2`, whose linearization number `nan_on` gives a
+/// NaN cost (and with `nan_diagonal` a NaN Hessian diagonal), and whose
+/// cost is infinite above `inf_above`.
+struct BadCost {
+    nan_on: usize,
+    nan_diagonal: bool,
+    inf_above: f64,
+    linearizations: usize,
+    cost_calls: usize,
+}
+
+impl BadCost {
+    fn new(nan_on: usize) -> Self {
+        BadCost { nan_on, nan_diagonal: false, inf_above: f64::INFINITY, linearizations: 0, cost_calls: 0 }
+    }
+    fn cost(&self, x: f64) -> f64 {
+        if x > self.inf_above { f64::INFINITY } else { 1.0 + (x - 1.0) * (x - 1.0) }
+    }
+}
+
+impl LmProblem<f64> for BadCost {
+    fn calc_cost(&mut self, x: &[f64]) -> f64 {
+        self.cost_calls += 1;
+        self.cost(x[0])
+    }
+    fn calc_grad_hessian_dense(&mut self, x: &[f64], g: &mut [f64], h: &mut [f64]) -> f64 {
+        self.linearizations += 1;
+        let bad = self.linearizations == self.nan_on;
+        g[0] = 2.0 * (x[0] - 1.0);
+        h[0] = if bad && self.nan_diagonal { f64::NAN } else { 2.0 };
+        if bad { f64::NAN } else { self.cost(x[0]) }
+    }
+    fn calc_grad_hessian_sparse(&mut self, _x: &[f64], _g: &mut [f64], _coo: &mut CooMatrix<f64>) -> f64 {
+        unimplemented!()
+    }
+}
+impl LmProblemInternals<f64> for BadCost {}
+
+const NAN_COST: SolveFailureKind =
+    SolveFailureKind::DegenerateDiagonal { param: SolveFailureKind::NO_PARAM, fault: DiagonalFault::Nan };
+
+#[test]
+fn a_nan_cost_at_the_start_fails_the_solve_before_any_attempt() {
+    let mut problem = BadCost::new(1);
+    let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
+        .expect_err("a NaN cost");
+    assert_eq!(failure.kind, NAN_COST);
+    assert!(failure.partial.is_none());
+    assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (nothing ran)");
+    assert_eq!((problem.linearizations, problem.cost_calls), (1, 0));
+}
+
+#[test]
+fn a_nan_cost_after_an_accepted_step_fails_the_solve_with_the_step_kept() {
+    let mut problem = BadCost::new(2);
+    let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
+        .expect_err("a NaN cost");
+    assert_eq!(failure.kind, NAN_COST);
+    assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (after 1 accepted steps)");
+    // No attempt from the NaN linearization.
+    assert_eq!((problem.linearizations, problem.cost_calls), (2, 1));
+    let partial = failure.into_partial().expect("the accepted step");
+    assert_eq!(partial.status, LmStatus::Aborted);
+    assert_eq!(partial.accepted_iterations, 1);
+    // The accepted trial's cost and parameters, not the NaN.
+    assert_eq!(partial.end_cost, problem.cost(partial.x[0]));
+    assert!(partial.end_cost < partial.start_cost, "{} -> {}", partial.start_cost, partial.end_cost);
+}
+
+#[test]
+fn a_nan_diagonal_under_a_nan_cost_names_its_parameter() {
+    let mut problem = BadCost { nan_diagonal: true, ..BadCost::new(1) };
+    let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
+        .expect_err("a NaN diagonal");
+    assert_eq!(failure.kind, SolveFailureKind::DegenerateDiagonal { param: 0, fault: DiagonalFault::Nan });
+}
+
+/// An infinite cost is not the failure: a finite trial point is below it.
+#[test]
+fn an_infinite_start_cost_is_stepped_away_from() {
+    let mut problem = BadCost { inf_above: 2.5, ..BadCost::new(0) };
+    let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
+        .expect("the solve");
+    assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
+    assert!(r.start_cost.is_infinite());
+    assert!((r.x[0] - 1.0).abs() < 1e-6, "ended at {}", r.x[0]);
+}
+
+fn quadratic(x: f64) -> f64 {
+    1000.0 + (x - 1.0) * (x - 1.0)
+}
+
+/// The loop's device side for `cost(x) = 1000 + (x - 1)^2`, without a
+/// device. Its linearization number `nan_on` reads back a NaN cost, and
+/// `nudge` moves every accepted point, as a re-centering that rounds.
+struct FakeDevice {
+    x: f64,
+    trial: f64,
+    linearizations: usize,
+    nan_on: usize,
+    nudge: f64,
+}
+
+impl ResidentLoop<f64> for FakeDevice {
+    fn start(&mut self, x: &[f64], _floor: Option<f64>) -> Result<(), DeviceFailure> {
+        self.x = x[0];
+        Ok(())
+    }
+    fn linearize(&mut self) -> Result<(), DeviceFailure> {
+        self.linearizations += 1;
+        Ok(())
+    }
+    fn attempt(&mut self, lambda: f64) -> Result<ResidentAttempt, DeviceFailure> {
+        let (g, h) = (2.0 * (self.x - 1.0), 2.0);
+        let step = -g / (h * (1.0 + lambda));
+        self.trial = self.x + step;
+        let cost = if self.linearizations == self.nan_on { f64::NAN } else { quadratic(self.x) };
+        Ok(ResidentAttempt {
+            solved: true,
+            cost,
+            new_cost: quadratic(self.trial),
+            step2: step * step,
+            try2: self.trial * self.trial,
+            predicted: quadratic(self.x) - quadratic(self.trial),
+            grad_max: g.abs(),
+            grad_scaled: g.abs() / h.sqrt(),
+            fault: None,
+        })
+    }
+    fn accept(&mut self) {
+        self.x = self.trial + self.nudge;
+    }
+    fn params(&mut self, x: &mut [f64]) -> Result<(), DeviceFailure> {
+        x[0] = self.x;
+        Ok(())
+    }
+    fn vectors(&mut self, grad: &mut [f64], diagonal: &mut [f64], step: &mut [f64]) -> Result<(), DeviceFailure> {
+        grad[0] = 2.0 * (self.x - 1.0);
+        diagonal[0] = 2.0;
+        step[0] = self.trial - self.x;
+        Ok(())
+    }
+    fn nonfinite(&mut self) -> Result<[usize; 4], DeviceFailure> {
+        Ok([0; 4])
+    }
+    fn finish(&mut self, _problem: &mut dyn LmProblemInternals<f64>, x: &mut [f64]) -> Result<(), DeviceFailure> {
+        x[0] = self.x;
+        Ok(())
+    }
+}
+
+/// `Dense` for the first linearization, then the loop on [`FakeDevice`].
+struct FakeDeviceSolver {
+    host: simple_lm::Dense,
+    device: FakeDevice,
+}
+
+impl FakeDeviceSolver {
+    fn new(nan_on: usize, nudge: f64) -> Self {
+        FakeDeviceSolver {
+            host: simple_lm::Dense,
+            device: FakeDevice { x: 0.0, trial: 0.0, linearizations: 0, nan_on, nudge },
+        }
+    }
+}
+
+type DenseMatrix = <simple_lm::Dense as LmSolver<f64>>::Matrix;
+
+impl LmSolver<f64> for FakeDeviceSolver {
+    type Matrix = DenseMatrix;
+
+    fn new_matrix(&self, n: usize) -> DenseMatrix {
+        LmSolver::<f64>::new_matrix(&self.host, n)
+    }
+    fn compute(
+        &mut self,
+        problem: &mut dyn LmProblemInternals<f64>,
+        params: &[f64],
+        grad: &mut [f64],
+        matrix: &mut DenseMatrix,
+        ctx: &mut arael::threads::Context,
+    ) -> Result<f64, SolveFailureKind> {
+        self.host.compute(problem, params, grad, matrix, ctx)
+    }
+    fn extract_diagonal(&self, matrix: &DenseMatrix, diagonal: &mut [f64]) {
+        LmSolver::<f64>::extract_diagonal(&self.host, matrix, diagonal)
+    }
+    fn solve_damped(
+        &mut self,
+        n: usize,
+        matrix: &mut DenseMatrix,
+        diagonal: &[f64],
+        damp: &[f64],
+        lambda: f64,
+        grad: &[f64],
+        delta: &mut [f64],
+    ) -> Result<bool, SolveFailureKind> {
+        self.host.solve_damped(n, matrix, diagonal, damp, lambda, grad, delta)
+    }
+    fn matrix_nonfinite_count(&self, matrix: &DenseMatrix) -> usize {
+        LmSolver::<f64>::matrix_nonfinite_count(&self.host, matrix)
+    }
+    fn reset(&mut self) {
+        LmSolver::<f64>::reset(&mut self.host)
+    }
+    fn resident(&mut self) -> Option<&mut dyn ResidentLoop<f64>> {
+        Some(&mut self.device)
+    }
+}
+
+/// The host's side of [`FakeDevice`]'s problem, for the first
+/// linearization.
+fn host_problem() -> Nudged<f64> {
+    Nudged::<f64> { nudge: 0.0, advanced: true, every: false }
+}
+
+#[test]
+fn a_nan_cost_read_back_from_the_device_fails_the_solve_with_the_step_kept() {
+    let mut solver = FakeDeviceSolver::new(1, 0.0);
+    let failure = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &LmConfig::<f64>::default())
+        .expect_err("a NaN cost");
+    assert_eq!(failure.kind, NAN_COST);
+    assert_eq!(solver.device.linearizations, 1);
+    let partial = failure.into_partial().expect("the accepted step");
+    assert_eq!(partial.status, LmStatus::Aborted);
+    assert_eq!((partial.iterations, partial.accepted_iterations), (1, 1));
+    // The accepted trial's cost and parameters, not the NaN.
+    assert_eq!(partial.x[0], solver.device.x);
+    assert_eq!(partial.end_cost, quadratic(partial.x[0]));
+}
+
+#[test]
+fn a_device_step_that_only_wins_back_the_rise_is_small() {
+    // Every accepted point is moved 1e-7 of the cost up, over tolerances
+    // far under that.
+    let mut solver = FakeDeviceSolver::new(0, 0.01);
+    let cfg = LmConfig::<f64> { rel_precision: 1e-12, abs_precision: 1e-14, min_iters: 1, ..Default::default() };
+    let r = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &cfg).expect("the solve");
+    assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
+    assert!(r.accepted_iterations <= 2 + cfg.patience, "{} accepted", r.accepted_iterations);
+    assert!((r.end_cost - 1000.0).abs() < 1e-6, "ended at {}", r.end_cost);
 }

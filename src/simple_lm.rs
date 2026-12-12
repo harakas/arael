@@ -104,6 +104,11 @@ pub struct LmConfig<T: Float> {
     /// A step is small when the cost drops by less than this, or by less
     /// than `rel_precision` of the cost. `patience` small steps in a row
     /// stop the solve.
+    ///
+    /// The drop is from the lowest cost so far to the step's cost. The
+    /// parameters can stand above that cost after an accepted step (an f32
+    /// model rounds its reference rotations then), and a step that only
+    /// wins the rise back is small.
     pub abs_precision: T,
     /// The relative half of the small-step test: a cost drop below this
     /// fraction of the cost is small. A solve at a large cost that improves
@@ -598,8 +603,13 @@ pub enum SolveFailureKind {
     Setup(SetupError),
     /// A parameter's Gauss-Newton Hessian diagonal went bad -- the system
     /// is degenerate at the current iterate.
+    ///
+    /// Also a cost that is NaN while every diagonal entry is good: `param`
+    /// is then [`NO_PARAM`](Self::NO_PARAM) and `fault` is
+    /// [`DiagonalFault::Nan`].
     DegenerateDiagonal {
-        /// Scalar index of the offending parameter.
+        /// Scalar index of the offending parameter, or
+        /// [`NO_PARAM`](Self::NO_PARAM).
         param: usize,
         /// How its diagonal was bad.
         fault: DiagonalFault,
@@ -607,6 +617,25 @@ pub enum SolveFailureKind {
     /// A GPU operation failed: its setup (a compile, an allocation) or a
     /// step of the solve on it.
     Device(DeviceFailure),
+}
+
+impl SolveFailureKind {
+    /// The `param` of a [`DegenerateDiagonal`](Self::DegenerateDiagonal)
+    /// that names no parameter: the cost is NaN and no diagonal entry is
+    /// at fault.
+    ///
+    /// ```
+    /// use arael::simple_lm::{DiagonalFault, SolveFailure, SolveFailureKind};
+    /// let failure = SolveFailure::<f64> {
+    ///     kind: SolveFailureKind::DegenerateDiagonal {
+    ///         param: SolveFailureKind::NO_PARAM,
+    ///         fault: DiagonalFault::Nan,
+    ///     },
+    ///     partial: None,
+    /// };
+    /// assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (nothing ran)");
+    /// ```
+    pub const NO_PARAM: usize = usize::MAX;
 }
 
 impl From<SetupError> for SolveFailureKind {
@@ -671,6 +700,9 @@ impl<T> std::fmt::Display for SolveFailure<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             SolveFailureKind::Setup(e) => write!(f, "solve setup failed: {}", e)?,
+            SolveFailureKind::DegenerateDiagonal { param: SolveFailureKind::NO_PARAM, fault: DiagonalFault::Nan } => {
+                write!(f, "the cost is NaN (poisoned assembly)")?;
+            }
             SolveFailureKind::DegenerateDiagonal { param, fault } => {
                 let why = match fault {
                     DiagonalFault::Nan => "NaN (poisoned assembly)",
@@ -3168,6 +3200,13 @@ fn report_diagonal_fault(param: usize, value: Option<f64>, fault: DiagonalFault,
     error!("arael::lm_solve: parameter {param} has a bad Hessian diagonal{value} at iteration {iter}: {why} -- terminating solve");
 }
 
+/// Log the NaN cost of a linearization whose Hessian diagonal is good,
+/// which ends the solve.
+fn report_nan_cost(iter: usize) {
+    error!("arael::lm_solve: the cost of the parameters is not a number at iteration {iter}, with no bad Hessian diagonal entry: \
+            the assembly is poisoned (a residual or its loss went NaN) -- terminating solve");
+}
+
 /// The gradient test: the Jacobi-scaled gradient's largest entry `gmax` at
 /// or below `gtol`.
 fn gradient_flat<T: Float>(gmax: T, gtol: T, verbose: bool) -> bool {
@@ -3324,6 +3363,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
     let mut started = false;
     let mut start_cost = T::zero();
     let mut end_cost = T::zero();
+    // The lowest cost so far: of the parameters at a linearization, or of
+    // an accepted trial point. The small-step test measures a step's gain
+    // from it.
+    let mut best_cost = T::infinity();
 
     let mut small_count = 0usize;
     // The exit reason. Defaults to MaxIterations; each convergence or
@@ -3449,6 +3492,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             first = false;
             start_cost = computed_cost;
             end_cost = computed_cost;
+            best_cost = computed_cost;
             // Already at zero cost -- nothing to do
             if start_cost == T::zero() {
                 if let Some(s) = solve_start { timing.total = s.elapsed(); }
@@ -3482,8 +3526,13 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // an f32 bundle adjustment's cost by parts per million. A
             // reference left at the trial's cost, when the parameters'
             // cost is above it, rejects every step up to the damping
-            // ceiling.
-            end_cost = computed_cost;
+            // ceiling. A NaN cost ends the solve below and is not taken:
+            // the cost reported with the failure stays the accepted
+            // trial's.
+            if !computed_cost.is_nan() {
+                end_cost = computed_cost;
+                best_cost = best_cost.min(end_cost);
+            }
         }
 
         // Constant across every retry at this linearization point, so it is
@@ -3548,6 +3597,17 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             if let Some((param, fault)) = bad {
                 report_diagonal_fault(param, diagonal[param].to_f64(), fault, iter);
                 failure = Some(SolveFailureKind::DegenerateDiagonal { param, fault });
+                break;
+            }
+            // A NaN cost over a good diagonal: no step can be compared
+            // with it, so every attempt would be rejected up to the
+            // damping ceiling.
+            if computed_cost.is_nan() {
+                report_nan_cost(iter);
+                failure = Some(SolveFailureKind::DegenerateDiagonal {
+                    param: SolveFailureKind::NO_PARAM,
+                    fault: DiagonalFault::Nan,
+                });
                 break;
             }
 
@@ -3660,7 +3720,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     grad_max = a.grad_max;
                     // The cost of the parameters the device stands on, as
                     // the host takes it from its own linearizations.
-                    end_cost = T::from(a.cost).unwrap();
+                    if !a.cost.is_nan() {
+                        end_cost = T::from(a.cost).unwrap();
+                        best_cost = best_cost.min(end_cost);
+                    }
                     if let Some((param, fault)) = a.fault {
                         iter -= 1;
                         let value = match fault {
@@ -3670,6 +3733,16 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                         };
                         report_diagonal_fault(param, value, fault, iter);
                         failure = Some(SolveFailureKind::DegenerateDiagonal { param, fault });
+                        done = true;
+                        break;
+                    }
+                    if a.cost.is_nan() {
+                        iter -= 1;
+                        report_nan_cost(iter);
+                        failure = Some(SolveFailureKind::DegenerateDiagonal {
+                            param: SolveFailureKind::NO_PARAM,
+                            fault: DiagonalFault::Nan,
+                        });
                         done = true;
                         break;
                     }
@@ -3976,12 +4049,17 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     }
                 }
 
-                let abs_improve = end_cost - new_cost;
-                let rel_improve = if end_cost > T::epsilon() {
-                    abs_improve / end_cost
+                // The step's gain on the lowest cost so far, not on the cost
+                // of the parameters it stepped from: re-centering can leave
+                // those above the trial point they were accepted at, and a
+                // step that wins the rise back has gained nothing.
+                let abs_improve = best_cost - new_cost;
+                let rel_improve = if best_cost > T::epsilon() {
+                    abs_improve / best_cost
                 } else {
                     T::zero()
                 };
+                best_cost = best_cost.min(new_cost);
                 // A step is "small" if EITHER the absolute improvement is
                 // negligible OR the relative improvement is negligible.
                 // This way abs_precision alone can stop when cost is tiny,

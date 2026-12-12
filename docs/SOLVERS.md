@@ -274,7 +274,7 @@ their rustdoc for the exact settings.
 | Field | Default | Meaning |
 |---|---|---|
 | `abs_precision` | `1e-6` | a step is small when the cost drops by less than this, or by less than `rel_precision` of the cost |
-| `rel_precision` | `1e-4` | a relative cost drop `(old - new) / old` below this is small |
+| `rel_precision` | `1e-4` | a relative cost drop `(lowest - new) / lowest` below this is small, `lowest` the lowest cost so far |
 | `max_iters` | `100` | the most iterations, damping retries included |
 | `max_accepted_iters` | `None` | `Option<usize>`. Stop after this many accepted steps (`LmStatus::MaxIterations`) |
 | `min_iters` | `5` | the stopping rules do not apply before this many accepted steps |
@@ -387,6 +387,11 @@ An accepted step is small when its cost improvement is below
 `abs_precision` alone can stop a solve whose cost is tiny, and
 `rel_precision` alone one that improves slowly at a large cost: lower
 it, or rescale the problem.
+
+The improvement is the drop from the lowest cost so far to the step's
+cost. After an accepted step the parameters can stand above the cost
+the step was accepted at: an f32 model rounds its reference rotations
+when it re-centers them. A step that only wins that rise back is small.
 
 The solver stops when both hold:
 
@@ -662,7 +667,10 @@ went bad at the current iterate: `Nan` and `Negative` mean the assembly
 is poisoned (the diagonal is a sum of squares, so neither can happen in
 healthy arithmetic); `Zero` means no constraint curvature reaches the
 parameter -- see `LmConfig::min_diagonal` for damping through the
-transient case.
+transient case. With `param` equal to `SolveFailureKind::NO_PARAM` and
+`fault` `Nan`, the cost is NaN while every diagonal entry is good; no
+step can be compared with it, so the solve stops at that linearization
+and `partial` holds the last accepted state.
 
 `Device` means a GPU operation failed: setting the GPU up (a kernel
 compile, an allocation) or a step of the solve (an upload, a launch, a
