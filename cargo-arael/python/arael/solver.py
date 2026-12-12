@@ -207,7 +207,9 @@ class SolveFailure(ctypes.Structure):
     """The structured failure behind AraelError.failure: the kind and
     the indices a caller can act on (-1 where not applicable). param
     is the scalar parameter index (UNCONSTRAINED_PARAMETER,
-    DEGENERATE_DIAGONAL); row/col the element (BAND_OVERFLOW) or
+    DEGENERATE_DIAGONAL; -1 with DEGENERATE_DIAGONAL and fault NAN
+    when the cost is NaN and no diagonal entry is at fault); row/col
+    the element (BAND_OVERFLOW) or
     block (COUPLED_MARGINALIZATION) position; kd the declared
     half-bandwidth; block the marginalization block index; reduced
     whether the failed symbolic factorization was of the reduced

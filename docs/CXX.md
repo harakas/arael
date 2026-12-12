@@ -394,7 +394,8 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   in) plus the indices a caller can act on -- the offending parameter
   for `UnconstrainedParameter` / `DegenerateDiagonal` with its
   `DiagonalFault`, row/col/kd for `BandOverflow`, and so on; -1 where
-  not applicable. A caught Rust panic (a stale ref, an unguarded
+  not applicable. `DegenerateDiagonal` with `param` -1 and fault `Nan`
+  is a NaN cost with no bad diagonal entry. A caught Rust panic (a stale ref, an unguarded
   Option read, a bad options tag) throws `arael::PanicError` with the
   panic text; the model's parameters are unchanged and a session in
   use was invalidated. `validate()` returns the diagnostic text (""

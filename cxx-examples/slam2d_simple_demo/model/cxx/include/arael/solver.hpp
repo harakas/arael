@@ -128,7 +128,8 @@ struct SolveFailure {
     /// DegenerateDiagonal only.
     DiagonalFault fault = DiagonalFault::None;
     /// Scalar parameter index (UnconstrainedParameter,
-    /// DegenerateDiagonal).
+    /// DegenerateDiagonal). -1 with DegenerateDiagonal and fault Nan: the
+    /// cost is NaN and no diagonal entry is at fault.
     int64_t param = -1;
     /// Element row (BandOverflow) or block row (CoupledMarginalization).
     int64_t row = -1;

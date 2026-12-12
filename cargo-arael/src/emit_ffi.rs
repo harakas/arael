@@ -1098,7 +1098,8 @@ pub struct CSolveFailure {{
     /// DegenerateDiagonal: 0 Nan, 1 Negative, 2 Zero.
     pub fault: i32,
     /// Scalar parameter index (UnconstrainedParameter,
-    /// DegenerateDiagonal).
+    /// DegenerateDiagonal; -1 there when the cost is NaN and no diagonal
+    /// entry is at fault).
     pub param: i64,
     /// Element row/col (BandOverflow) or block row/col
     /// (CoupledMarginalization).
@@ -1156,7 +1157,8 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {{
         }},
         K::DegenerateDiagonal {{ param, fault }} => {{
             c.kind = 9;
-            c.param = *param as i64;
+            // usize::MAX is SolveFailureKind::NO_PARAM, a NaN cost.
+            c.param = if *param == usize::MAX {{ -1 }} else {{ *param as i64 }};
             c.fault = match fault {{
                 D::Nan => 0,
                 D::Negative => 1,
