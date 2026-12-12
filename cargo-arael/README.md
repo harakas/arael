@@ -35,6 +35,16 @@ run. A tree left out loses its generated files: `export` removes every
 file it generated and no longer writes, never one of your own or a
 written-once `Cargo.toml`, and a directory only once it is empty.
 
+A root the model crate builds only with one of its cargo features is
+listed with that feature, and is then built only on request
+(`-DARAEL_FEATURES=f32` in the CMake build of `cxx/`); see
+[docs/CXX.md](../docs/CXX.md):
+
+```toml
+[package.metadata.arael.root-features]
+FitF32 = "f32"
+```
+
 The interfaces are additive across releases: a name once generated
 keeps its type.
 

@@ -48,6 +48,40 @@ crate's `Cargo.toml` limits `export` and `check` to the trees listed
 which they call). Without it all four are written; `--interfaces
 <list>` overrides it for one run.
 
+A root that the model crate builds only with one of its cargo features
+is listed with that feature under
+`[package.metadata.arael.root-features]`, so that a build pays for the
+root only when it asks for it:
+
+```toml
+[features]
+f32 = []
+
+[package.metadata.arael.root-features]
+FitF32 = "f32"
+```
+
+```rust
+#[cfg(feature = "f32")]
+#[arael::model]
+#[arael(root, f32)]
+pub struct FitF32 { /* ... */ }
+```
+
+`export` and `check` build the crate with these features. The root's
+part of the capi crate is compiled only with the capi feature of the
+same name (`f32 = ["mymodel/f32"]` in `capi/Cargo.toml`; `export` names
+the line when a file written earlier lacks it), and the CMake glue takes
+the features to build in `ARAEL_FEATURES`:
+
+```
+cmake -S path/to/mymodel/cxx -B build -DARAEL_FEATURES=f32
+```
+
+The root's header is written as for any root; include it only in a
+build that has its feature. Such a root needs another root beside it,
+and is exported to `capi` and `cxx` only.
+
 `capi/Cargo.toml` is written once and then left alone: edit it freely,
 or delete it to regenerate it. Only its generated first line is kept up
 to date. Every other file is regenerated on each export, but a file

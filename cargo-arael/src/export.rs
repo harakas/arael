@@ -125,6 +125,71 @@ pub fn manifest_interfaces(text: &str) -> Result<Option<Interfaces>, String> {
     }
 }
 
+/// The roots a model crate builds only under one of its cargo features:
+/// the `Root = "feature"` lines of `[package.metadata.arael.root-features]`
+/// in its `Cargo.toml`, in file order. The root's struct is under
+/// `#[cfg(feature = "feature")]` in the crate; the export builds the crate
+/// with these features to see the roots, gates each root's shim module on
+/// the capi crate's feature of the same name, and the C++ build takes the
+/// features to build in `ARAEL_FEATURES`.
+pub fn manifest_root_features(text: &str) -> Result<Vec<(String, String)>, String> {
+    const KEY_ERR: &str = "a line under [package.metadata.arael.root-features] is \
+                           `Root = \"feature\"`";
+    let mut section = String::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t.to_string();
+            continue;
+        }
+        if section != "[package.metadata.arael.root-features]" || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let (root, value) = t.split_once('=').ok_or_else(|| format!("{KEY_ERR}: `{t}`"))?;
+        let root = root.trim();
+        let value = value.split('#').next().unwrap_or("").trim();
+        let feature = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| format!("{KEY_ERR}: `{t}`"))?;
+        let name_ok = |n: &str| !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !name_ok(root) || !name_ok(feature) {
+            return Err(format!("{KEY_ERR}: `{t}`"));
+        }
+        if out.iter().any(|(r, _)| r == root) {
+            return Err(format!("root `{root}` is listed twice under \
+                                [package.metadata.arael.root-features]"));
+        }
+        out.push((root.to_string(), feature.to_string()));
+    }
+    Ok(out)
+}
+
+/// The features of `root_features` that the `[features]` section of a kept
+/// `capi/Cargo.toml` does not define. The file is written once and then
+/// the user's, so an export cannot add them.
+pub fn capi_missing_features(capi_toml: &str, root_features: &[(String, String)]) -> Vec<String> {
+    let mut section = String::new();
+    let mut defined: Vec<&str> = Vec::new();
+    for line in capi_toml.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t.to_string();
+        } else if section == "[features]" {
+            if let Some((name, _)) = t.split_once('=') {
+                defined.push(name.trim());
+            }
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for (_, feature) in root_features {
+        if !defined.contains(&feature.as_str()) && !missing.contains(feature) {
+            missing.push(feature.clone());
+        }
+    }
+    missing
+}
+
 /// The write-once scaffolds (see [`WriteAction`]).
 const SCAFFOLDS: [&str; 2] = ["capi/Cargo.toml", "wasm/Cargo.toml"];
 
@@ -259,6 +324,7 @@ struct Manifest {
     arael_dep: String,
     namespace: Option<String>,
     interfaces: Option<Interfaces>,
+    root_features: Vec<(String, String)>,
 }
 
 /// Minimal Cargo.toml scan: `name = "..."` in [package], the
@@ -270,6 +336,7 @@ fn scan_manifest(dir: &Path) -> Result<Manifest, String> {
     let text = std::fs::read_to_string(dir.join("Cargo.toml"))
         .map_err(|e| format!("read {}/Cargo.toml: {e}", dir.display()))?;
     let interfaces = manifest_interfaces(&text)?;
+    let root_features = manifest_root_features(&text)?;
     let mut section = String::new();
     let mut name = None;
     let mut arael_dep = None;
@@ -299,7 +366,7 @@ fn scan_manifest(dir: &Path) -> Result<Manifest, String> {
     }
     let name = name.ok_or("no [package] name in Cargo.toml")?;
     let arael_dep = arael_dep.ok_or("no `arael` entry under [dependencies]")?;
-    Ok(Manifest { name, arael_dep, namespace, interfaces })
+    Ok(Manifest { name, arael_dep, namespace, interfaces, root_features })
 }
 
 /// The generated files for a crate's models, as (relative path,
@@ -324,6 +391,38 @@ pub fn generate_interfaces(
     namespace: Option<&str>,
     interfaces: Interfaces,
 ) -> Result<Vec<(PathBuf, String)>, String> {
+    generate_gated(models, crate_name, arael_dep, namespace, interfaces, &[])
+}
+
+/// [`generate_interfaces`] with roots behind cargo features
+/// ([`manifest_root_features`]): `root_features` pairs a root of `models`
+/// with its feature. Such roots need another root beside them (the layout
+/// with a module and a namespace per root) and the capi and cxx trees
+/// only.
+pub fn generate_gated(
+    models: &[&Model],
+    crate_name: &str,
+    arael_dep: &str,
+    namespace: Option<&str>,
+    interfaces: Interfaces,
+    root_features: &[(String, String)],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let root_features: Vec<(String, String)> = root_features.iter()
+        .filter(|(root, _)| models.iter().any(|m| &m.root == root))
+        .cloned()
+        .collect();
+    if let Some((root, feature)) = root_features.first() {
+        if models.len() < 2 {
+            return Err(format!(
+                "root `{root}` is behind the feature `{feature}` and is the only root exported: \
+                 a root behind a feature needs another root beside it"));
+        }
+        if interfaces.python || interfaces.wasm {
+            return Err(format!(
+                "root `{root}` is behind the feature `{feature}`: such a root is exported to capi \
+                 and cxx only; leave python and wasm out of `interfaces`"));
+        }
+    }
     let rust_ident = crate_name.replace('-', "_");
     let ns = namespace.map(str::to_string).unwrap_or_else(|| rust_ident.clone());
     let multi = models.len() > 1;
@@ -338,10 +437,10 @@ pub fn generate_interfaces(
     let mut files = Vec::new();
 
     if interfaces.capi {
-        files.extend(capi_files(models, crate_name, &rust_ident, multi, &arael_dep)?);
+        files.extend(capi_files(models, crate_name, &rust_ident, multi, &arael_dep, &root_features)?);
     }
     if interfaces.cxx {
-        files.extend(cxx_files(models, &rust_ident, &ns, multi, &roots_label)?);
+        files.extend(cxx_files(models, &rust_ident, &ns, multi, &roots_label, &root_features)?);
     }
     if interfaces.python {
         files.extend(python_files(models, &rust_ident, &ns)?);
@@ -359,7 +458,10 @@ fn capi_files(
     rust_ident: &str,
     multi: bool,
     arael_dep: &str,
+    root_features: &[(String, String)],
 ) -> Result<Vec<(PathBuf, String)>, String> {
+    let feature_of = |root: &str| root_features.iter()
+        .find(|(r, _)| r == root).map(|(_, f)| f.as_str());
     let ffi = if multi {
         let roots: Vec<&str> = models.iter().map(|m| m.root.as_str()).collect();
         let mut out = format!(
@@ -369,7 +471,10 @@ fn capi_files(
 ", roots.join(" / "));
         for m in models {
             let root_sn = crate::ir::snake(&m.root);
-            out.push_str(&format!("\npub mod {root_sn} {{\n\n{}\n}} // mod {root_sn}\n",
+            let gate = feature_of(&m.root)
+                .map(|f| format!("#[cfg(feature = \"{f}\")]\n"))
+                .unwrap_or_default();
+            out.push_str(&format!("\n{gate}pub mod {root_sn} {{\n\n{}\n}} // mod {root_sn}\n",
                 crate::emit_ffi::emit_body(m, rust_ident)?));
         }
         out
@@ -398,11 +503,83 @@ gpu-hip = [\"arael/gpu-hip\"]
 gpu-metal = [\"arael/gpu-metal\"]
 gpu-cpu = [\"arael/gpu-cpu\"]
 ",
-        );
+        ) + &capi_root_features(crate_name, root_features);
     Ok(vec![
         (PathBuf::from("capi/Cargo.toml"), capi_toml),
         (PathBuf::from("capi/src/lib.rs"), ffi),
     ])
+}
+
+/// The distinct features of `root_features`, each with its roots, in
+/// order of first appearance.
+fn features_with_roots(root_features: &[(String, String)]) -> Vec<(&str, Vec<&str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (root, feature) in root_features {
+        match out.iter_mut().find(|(f, _)| f == feature) {
+            Some((_, roots)) => roots.push(root),
+            None => out.push((feature, vec![root])),
+        }
+    }
+    out
+}
+
+/// The `[features]` lines of the capi crate for the roots behind features:
+/// each passes the model crate's feature on.
+fn capi_root_features(crate_name: &str, root_features: &[(String, String)]) -> String {
+    let features = features_with_roots(root_features);
+    if features.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Roots built only with a feature of the model crate ([package.metadata.arael.root-features]).\n");
+    for (feature, roots) in features {
+        out.push_str(&format!("# {}\n{feature} = [\"{crate_name}/{feature}\"]\n", roots.join(", ")));
+    }
+    out
+}
+
+/// The CMake lines that turn the chosen features into cargo's `--features`:
+/// the GPU runtimes, and with roots behind features the `ARAEL_FEATURES`
+/// list.
+fn cmake_features(root_features: &[(String, String)]) -> String {
+    let features = features_with_roots(root_features);
+    if features.is_empty() {
+        return "set(_arael_features \"\")
+if(_arael_gpu_features)
+  list(JOIN _arael_gpu_features \",\" _arael_feature_list)
+  set(_arael_features --features ${_arael_feature_list})
+endif()
+".to_string();
+    }
+    let names: Vec<&str> = features.iter().map(|(f, _)| *f).collect();
+    let described: Vec<String> = features.iter()
+        .map(|(f, roots)| format!("{f} ({})", roots.join(", ")))
+        .collect();
+    let tests: Vec<String> = names.iter()
+        .map(|f| format!("_arael_feature STREQUAL \"{f}\""))
+        .collect();
+    format!(
+"# The roots built only on request, by the capi crate's features of their
+# names: a list of {described}, separated by commas or
+# semicolons (-DARAEL_FEATURES={first}), or empty for none.
+set(ARAEL_FEATURES \"\" CACHE STRING \"Roots of the arael interface built on request: a list of {list}, or empty\")
+string(REPLACE \",\" \";\" _arael_root_features \"${{ARAEL_FEATURES}}\")
+foreach(_arael_feature IN LISTS _arael_root_features)
+  if(NOT ({tests}))
+    message(FATAL_ERROR \"ARAEL_FEATURES is '${{ARAEL_FEATURES}}': a list of {list}, or empty\")
+  endif()
+endforeach()
+set(_arael_all_features ${{_arael_gpu_features}} ${{_arael_root_features}})
+set(_arael_features \"\")
+if(_arael_all_features)
+  list(JOIN _arael_all_features \",\" _arael_feature_list)
+  set(_arael_features --features ${{_arael_feature_list}})
+endif()
+",
+        described = described.join(", "),
+        first = names[0],
+        list = names.join(", "),
+        tests = tests.join(" OR "))
 }
 
 /// `cxx/`: the headers, the vendored math headers and the CMake glue.
@@ -412,7 +589,9 @@ fn cxx_files(
     ns: &str,
     multi: bool,
     roots_label: &str,
+    root_features: &[(String, String)],
 ) -> Result<Vec<(PathBuf, String)>, String> {
+    let features_block = cmake_features(root_features);
     let mut headers = Vec::new();
     for m in models {
         let root_sn = crate::ir::snake(&m.root);
@@ -456,12 +635,7 @@ foreach(_arael_gpu IN LISTS _arael_gpus)
     message(FATAL_ERROR \"ARAEL_GPU is '${{ARAEL_GPU}}': a list of cuda, hip, metal, cpu, or empty\")
   endif()
 endforeach()
-set(_arael_features \"\")
-if(_arael_gpu_features)
-  list(JOIN _arael_gpu_features \",\" _arael_feature_list)
-  set(_arael_features --features ${{_arael_feature_list}})
-endif()
-
+{features_block}
 # cargo runs in the shim crate's directory, as a build by hand does: it
 # and rustup read `.cargo/config.toml` and `rust-toolchain.toml` from the
 # working directory upward, not from the manifest's.
@@ -746,8 +920,10 @@ pub fn run_setup(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the model crate with the sidecar enabled and read the JSONs.
-fn harvest(dir: &Path) -> Result<Vec<Model>, String> {
+/// Build the model crate with the sidecar enabled and read the JSONs. The
+/// build enables `features`, the features of the roots behind one
+/// ([`manifest_root_features`]), so that those roots expand too.
+fn harvest(dir: &Path, features: &[String]) -> Result<Vec<Model>, String> {
     // The env var is not in cargo's fingerprint: touch the sources so
     // the crate re-expands.
     let src = dir.join("src");
@@ -767,8 +943,12 @@ fn harvest(dir: &Path) -> Result<Vec<Model>, String> {
         .unwrap_or_else(|_| dir.to_path_buf())
         .join("target/arael-sidecar");
     let _ = std::fs::remove_dir_all(&sidecar_dir);
-    let status = std::process::Command::new("cargo")
-        .arg("build")
+    let mut build = std::process::Command::new("cargo");
+    build.arg("build");
+    if !features.is_empty() {
+        build.arg("--features").arg(features.join(","));
+    }
+    let status = build
         .current_dir(dir)
         .env("ARAEL_SIDECAR_DIR", &sidecar_dir)
         .status()
@@ -790,6 +970,48 @@ fn harvest(dir: &Path) -> Result<Vec<Model>, String> {
         return Err("the build emitted no sidecar files -- does the crate have an #[arael(root)]?".to_string());
     }
     Ok(models)
+}
+
+/// The models of a crate, built with the features of its roots behind
+/// one. A root listed under `root-features` that the build did not expand
+/// is an error: a wrong name, or a feature that does not enable it.
+fn harvest_manifest(dir: &Path, manifest: &Manifest) -> Result<Vec<Model>, String> {
+    let mut features: Vec<String> = Vec::new();
+    for (_, feature) in &manifest.root_features {
+        if !features.contains(feature) {
+            features.push(feature.clone());
+        }
+    }
+    let models = harvest(dir, &features)?;
+    for (root, feature) in &manifest.root_features {
+        if !models.iter().any(|m| &m.root == root) {
+            return Err(format!(
+                "[package.metadata.arael.root-features] lists `{root}`, but the build with the \
+                 feature `{feature}` expanded no root of that name"));
+        }
+    }
+    Ok(models)
+}
+
+/// The error for a kept `capi/Cargo.toml` without a root's feature, if any.
+fn capi_features_error(dir: &Path, manifest: &Manifest, files: &[(PathBuf, String)]) -> Option<String> {
+    let rel = Path::new("capi/Cargo.toml");
+    if !files.iter().any(|(p, _)| p == rel) {
+        return None;
+    }
+    let path = dir.join(rel);
+    let on_disk = std::fs::read_to_string(&path).ok()?;
+    let missing = capi_missing_features(&on_disk, &manifest.root_features);
+    if missing.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = missing.iter()
+        .map(|f| format!("{f} = [\"{}/{f}\"]", manifest.name))
+        .collect();
+    Some(format!(
+        "{} defines no feature {} for the roots behind it: add `{}` under [features] \
+         (the file is written once and then yours), or delete it and export again",
+        path.display(), missing.join(", "), lines.join("`, `")))
 }
 
 /// Every root by default; `--root` narrows to one (flat single-root
@@ -831,10 +1053,10 @@ pub fn run_export_with(dir: &Path, root: Option<&str>, interfaces: Option<Interf
     }
     // Before the harvest, which is itself a build of the model.
     ensure_macro_profiles(dir);
-    let models = harvest(dir)?;
+    let models = harvest_manifest(dir, &manifest)?;
     let picked = pick(&models, root)?;
-    let files = generate_interfaces(&picked, &manifest.name, &manifest.arael_dep,
-        manifest.namespace.as_deref(), interfaces)?;
+    let files = generate_gated(&picked, &manifest.name, &manifest.arael_dep,
+        manifest.namespace.as_deref(), interfaces, &manifest.root_features)?;
     let mut unchanged = 0usize;
     for (rel, content) in &files {
         let path = dir.join(rel);
@@ -886,7 +1108,10 @@ pub fn run_export_with(dir: &Path, root: Option<&str>, interfaces: Option<Interf
                       delete it by hand if it is gone)", dir.join(s).display());
         }
     }
-    Ok(())
+    match capi_features_error(dir, &manifest, &files) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub fn run_check(dir: &Path, root: Option<&str>) -> Result<(), String> {
@@ -901,10 +1126,13 @@ pub fn run_check_with(dir: &Path, root: Option<&str>, interfaces: Option<Interfa
     if let Some(notice) = macro_profile_notice(dir) {
         eprintln!("{notice}");
     }
-    let models = harvest(dir)?;
+    let models = harvest_manifest(dir, &manifest)?;
     let picked = pick(&models, root)?;
-    let files = generate_interfaces(&picked, &manifest.name, &manifest.arael_dep,
-        manifest.namespace.as_deref(), interfaces)?;
+    let files = generate_gated(&picked, &manifest.name, &manifest.arael_dep,
+        manifest.namespace.as_deref(), interfaces, &manifest.root_features)?;
+    if let Some(error) = capi_features_error(dir, &manifest, &files) {
+        return Err(error);
+    }
     let mut stale = Vec::new();
     for (rel, content) in &files {
         let path = dir.join(rel);
