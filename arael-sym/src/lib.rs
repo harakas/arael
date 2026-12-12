@@ -2398,37 +2398,55 @@ pub(crate) fn is_widen(e: &E) -> bool {
 /// left as they are. A `select` index stays as it is, since it is an
 /// integer, not a value of the body's scalar.
 pub(crate) fn widen_leaves(e: &E) -> E {
-    match e.as_ref() {
-        Expr::Sym(_) => widen(e.clone()),
-        _ if is_wide_leaf(e) || is_widen(e) => e.clone(),
-        Expr::Select { index, arms, default } => E::new(Expr::Select {
-            index: index.clone(),
-            arms: arms.iter().map(widen_leaves).collect(),
-            default: default.as_ref().map(widen_leaves),
-        }),
-        _ => crate::cse::map_children(e, &mut |c| widen_leaves(c)),
+    // One rewrite per node, by address: an expression is a DAG of shared
+    // nodes, and a rewrite per path to a node would unfold it into a tree.
+    fn walk(e: &E, memo: &mut std::collections::HashMap<*const Expr, (E, E)>) -> E {
+        let key = Rc::as_ptr(&e.0);
+        if let Some((_, widened)) = memo.get(&key) {
+            return widened.clone();
+        }
+        let widened = match e.as_ref() {
+            Expr::Sym(_) => widen(e.clone()),
+            _ if is_wide_leaf(e) || is_widen(e) => e.clone(),
+            Expr::Select { index, arms, default } => E::new(Expr::Select {
+                index: index.clone(),
+                arms: arms.iter().map(|a| walk(a, memo)).collect(),
+                default: default.as_ref().map(|d| walk(d, memo)),
+            }),
+            _ => crate::cse::map_children(e, &mut |c| walk(c, memo)),
+        };
+        // The memo keeps the node alive, so that its address stays its own.
+        memo.insert(key, (e.clone(), widened.clone()));
+        widened
     }
+    walk(e, &mut std::collections::HashMap::new())
 }
 
 /// The symbol a [`with_wide`] scope narrows its result through: the first,
 /// in name order, of the symbols in `e` that are not under a [`wide`]
 /// leaf, so a value of the body's scalar. `None` when there is none.
 pub(crate) fn narrow_witness(e: &E) -> Option<String> {
-    fn walk(e: &E, out: &mut std::collections::BTreeSet<String>) {
-        match e.as_ref() {
-            Expr::Sym(name) => { out.insert(name.clone()); }
-            _ if is_wide_leaf(e) => {}
-            _ => { for c in crate::cse::children(e) { walk(c, out); } }
-        }
-    }
     let mut out = std::collections::BTreeSet::new();
-    walk(e, &mut out);
+    // each node once, and not below a `wide` leaf
+    e.for_each_node_while(&mut |n| match n.as_ref() {
+        Expr::Sym(name) => {
+            out.insert(name.clone());
+            false
+        }
+        _ => !is_wide_leaf(n),
+    });
     out.into_iter().next()
 }
 
 /// Whether `e` reads any [`wide`] leaf.
 pub(crate) fn has_wide_leaf(e: &E) -> bool {
-    is_wide_leaf(e) || crate::cse::children(e).into_iter().any(has_wide_leaf)
+    let mut found = false;
+    // each node once, and no further once one is found
+    e.for_each_node_while(&mut |n| {
+        found = found || is_wide_leaf(n);
+        !found
+    });
+    found
 }
 
 /// Safe atan2 with non-diverging derivatives.

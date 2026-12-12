@@ -1535,4 +1535,53 @@ mod tests {
         let (inters, _) = cse_scoped(&[e]);
         assert!(inters[0].to_rust("f32").contains("compile_error!("), "{inters:?}");
     }
+
+    /// `x` squared plus itself, `depth` times over: a few nodes per level
+    /// as a DAG, exponentially many as a tree.
+    fn shared_chain(depth: usize) -> E {
+        let mut e = symbol("x");
+        for _ in 0..depth {
+            e = e.clone() * e.clone() + e.clone();
+        }
+        e
+    }
+
+    /// Widening a scope's leaves keeps the sharing of its expression: a
+    /// node rebuilt along every path to it unfolds the DAG into a tree,
+    /// and a scope with a deep body then takes minutes to emit.
+    #[test]
+    fn widening_leaves_does_not_unfold_shared_nodes() {
+        let e = shared_chain(16);
+        let widened = crate::widen_leaves(&e);
+        // every node rebuilt once, and the one symbol under its `widen`
+        assert_eq!(widened.dag_size(), e.dag_size() + 1);
+        let vars = std::collections::HashMap::from([("x", 0.3)]);
+        assert_eq!(widened.eval(&vars).unwrap(), e.eval(&vars).unwrap());
+    }
+
+    /// A walk that can stop at a node sees a shared node once, as the
+    /// full walk does: what the wide-leaf searches below rely on.
+    #[test]
+    fn for_each_node_while_visits_a_shared_node_once() {
+        let e = shared_chain(16);
+        let mut visits = 0;
+        e.for_each_node_while(&mut |_| { visits += 1; true });
+        assert_eq!(visits, e.dag_size());
+    }
+
+    /// The symbol a scope narrows through is a bare one: a symbol under a
+    /// `wide` leaf does not count, unless it also has a bare use.
+    #[test]
+    fn the_narrow_witness_is_a_bare_symbol() {
+        let (a, b) = (symbol("a"), symbol("b"));
+        let e = crate::wide(a.clone()) * b.clone() + b.clone();
+        assert_eq!(crate::narrow_witness(&e).as_deref(), Some("b"));
+        assert!(crate::has_wide_leaf(&e));
+        let e = crate::wide(a.clone()) + a.clone() * b.clone();
+        assert_eq!(crate::narrow_witness(&e).as_deref(), Some("a"));
+        let only_wide = crate::wide(a.clone()) * constant(2.0);
+        assert_eq!(crate::narrow_witness(&only_wide), None);
+        assert!(crate::has_wide_leaf(&only_wide));
+        assert!(!crate::has_wide_leaf(&(a * b)));
+    }
 }
