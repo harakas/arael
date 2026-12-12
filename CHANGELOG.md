@@ -3,6 +3,13 @@
 Released versions only; entries are written from the commit log when a release
 is cut.
 
+## 0.10.1 - 2026-12-12
+
+### Fixed
+
+- In 0.10.0 a large model could take minutes and gigabytes of memory to
+  compile. The generated code is the same as before.
+
 ## 0.10.0 - 2026-12-05
 
 ### Added
