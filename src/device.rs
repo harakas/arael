@@ -711,14 +711,23 @@ impl Layout {
 
 /// A constraint's kernels: the instance kernel (records and cost parts),
 /// the sum of its cost parts, the cost alone, and the sums of its records
-/// per side and per pair's cross tiles.
+/// per side (a thread per entry, and a block per entity for entities of
+/// many instances: [`HEAVY_SIDE`]) and per pair's cross tiles.
 struct ConstraintKernels<K> {
     gh: K,
     csum: K,
     cost: K,
     sides: Vec<K>,
+    side_blocks: Vec<K>,
     pairs: Vec<K>,
 }
+
+/// The instances per entity slot, on average over a constraint side, from
+/// which the side's sums take a block of [`THREADS`] threads per entity
+/// (`reduce_entity_block`) instead of a thread per entry: a thread per entry
+/// loops over all of its entity's instances alone, a chain of thousands of
+/// dependent loads for the poses of a bundle adjustment.
+pub const HEAVY_SIDE: usize = 64;
 
 /// The kernels of one [`ReferenceKind`]: the values, the values with
 /// their derivatives, and, of a kind that re-centres, the references moved
@@ -1444,6 +1453,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         for (c, k) in shape.constraints.iter().enumerate() {
             entries.extend(["gh", "csum", "cost"].map(|e| format!("__dk{c}_{e}")));
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_r{i}")));
+            entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rb{i}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_x{p}")));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
@@ -1466,6 +1476,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     csum: k(),
                     cost: k(),
                     sides: c.sides.iter().map(|_| k()).collect(),
+                    side_blocks: c.sides.iter().map(|_| k()).collect(),
                     pairs: c.pairs.iter().map(|_| k()).collect(),
                 })
                 .collect(),
@@ -1710,11 +1721,17 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let (k, shape) = (&self.kernels.constraints[c], &self.shape.constraints[c]);
             self.run(&k.gh, n, &[b, l, Arg::U32(n as u32)])?;
             self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
-            // per side its entities' tiles and gradients, per pair its cross
-            // tiles, a thread per entry
-            for (&e, kr) in shape.sides.iter().zip(&k.sides) {
+            // per side its entities' tiles and gradients, a thread per entry
+            // or, for entities of many instances, a block per entity; per
+            // pair its cross tiles, a thread per entry
+            for ((&e, kr), kb) in shape.sides.iter().zip(&k.sides).zip(&k.side_blocks) {
                 let (ne, se) = (self.shape.entities[e], self.slots[e]);
-                self.run(kr, se * (ne * (ne + 1) / 2 + ne), &[b, l, h, g, Arg::U32(se as u32)])?;
+                let args = [b, l, h, g, Arg::U32(se as u32)];
+                if se > 0 && n >= HEAVY_SIDE * se {
+                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args)?;
+                } else {
+                    self.run(kr, se * (ne * (ne + 1) / 2 + ne), &args)?;
+                }
             }
             for (&(i, j, x), kx) in shape.pairs.iter().zip(&k.pairs) {
                 let (ni, nj, sx) = (self.shape.entities[shape.sides[i]], self.shape.entities[shape.sides[j]], self.cross_slots[x]);

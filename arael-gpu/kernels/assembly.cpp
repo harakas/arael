@@ -806,6 +806,51 @@ template <typename C> DEVICE void cost_sum(GLOBAL const C* part, u32 m, GLOBAL W
     if (t == 0) cost[0] = W(C(cost[0]) + sh[0]);
 }
 
+// An entity's entry e of N parameters: (i, j), i <= j, of its tile's upper
+// triangle (the first N (N + 1) / 2 entries, row by row), or i of its
+// gradient (grad, the N after them).
+struct EntityEntry {
+    u32 i, j;
+    bool grad;
+};
+
+template <u32 N>
+DEVICE EntityEntry entity_entry(u32 e) {
+    const u32 nt = N * (N + 1) / 2;
+    EntityEntry x;
+    x.i = 0;
+    x.j = 0;
+    x.grad = e >= nt;
+    if (x.grad) {
+        x.i = e - nt;
+    } else {
+        u32 left = e;
+        while (left >= N - x.i) {
+            left -= N - x.i;
+            x.i++;
+        }
+        x.j = x.i + left;
+    }
+    return x;
+}
+
+// An entity's summed entry (entity_entry) into H or the gradient: gi and gj
+// its parameters' global indices (gj unused for the gradient), tile the
+// slot's tile record. A stored tile (TILE_STORE) gets zeros below its
+// diagonal too.
+DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, GLOBAL const u32* RESTRICT tile, bool grad, u32 gi,
+                       u32 gj, V acc) {
+    if (grad) {
+        g[gi] += acc;
+    } else {
+        u32 base = tile[0], sw = tile[1], start = tile[2];
+        u32 stride = sw & ~TILE_STORE;
+        bool store = (sw & TILE_STORE) != 0;
+        tile_put(h, base + (gj - start) * stride + (gi - start), acc, store);
+        if (store && gi != gj) h[base + (gi - start) * stride + (gj - start)] = 0.0f;
+    }
+}
+
 // One entity side's sums, one thread per (entity slot, entry) over `slots`
 // slots: an entity of N parameters has N (N + 1) / 2 entries of its tile's
 // upper triangle, then N of the gradient. Entry (i, j) of the tile sums
@@ -814,53 +859,100 @@ template <typename C> DEVICE void cost_sum(GLOBAL const C* part, u32 m, GLOBAL W
 // row of STRIDE values of a record of R rows. idx and tile are the entity
 // array's global indices and tiles; t is the thread's global index. A slot
 // without instances here writes nothing (its tile may be another side's to
-// store). A stored tile (TILE_STORE) gets zeros below its diagonal too.
+// store). For entities of few instances; reduce_entity_block for many.
 template <u32 N, u32 R, u32 STRIDE, u32 OFF>
 DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
                           GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h,
                           GLOBAL V* RESTRICT g, u32 slots, u32 t) {
-    const u32 nt = N * (N + 1) / 2;
-    const u32 ne = nt + N;
+    const u32 ne = N * (N + 1) / 2 + N;
     if (t >= slots * ne) return;
     u32 s = t / ne;
-    u32 e = t - s * ne;
-    // the entry's (i, j), i <= j, row by row of the upper triangle
-    u32 i = 0, j = 0;
-    bool grad = e >= nt;
-    if (grad) {
-        i = e - nt;
-    } else {
-        u32 left = e;
-        while (left >= N - i) {
-            left -= N - i;
-            i++;
-        }
-        j = i + left;
-    }
+    const EntityEntry x = entity_entry<N>(t - s * ne);
     u32 q0 = off[s], q1 = off[s + 1];
     if (q0 == q1) return;
-    u32 gi = idx[s * N + i];
+    u32 gi = idx[s * N + x.i];
     if (gi == FIXED) return;
-    u32 gj = grad ? 0u : idx[s * N + j];
-    if (!grad && gj == FIXED) return;
+    u32 gj = x.grad ? 0u : idx[s * N + x.j];
+    if (!x.grad && gj == FIXED) return;
     V acc = 0.0f;
     for (u32 q = q0; q < q1; q++) {
         GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
             GLOBAL const F* rr = r + row * STRIDE;
-            acc = v_fma(acc, rr[OFF + i], grad ? rr[0] : rr[OFF + j]);
+            acc = v_fma(acc, rr[OFF + x.i], x.grad ? rr[0] : rr[OFF + x.j]);
         }
     }
     acc += acc;
-    if (grad) {
-        g[gi] += acc;
-    } else {
-        u32 base = tile[s * 3], sw = tile[s * 3 + 1], start = tile[s * 3 + 2];
-        u32 stride = sw & ~TILE_STORE;
-        bool store = (sw & TILE_STORE) != 0;
-        tile_put(h, base + (gj - start) * stride + (gi - start), acc, store);
-        if (store && gi != gj) h[base + (gi - start) * stride + (gj - start)] = 0.0f;
+    entity_put(h, g, tile + s * 3, x.grad, gi, gj, acc);
+}
+
+// reduce_entity's sums for entities of many instances (a bundle
+// adjustment's poses, each seen thousands of times), a block of BT threads
+// per slot: block s sums slot s. Each thread sums every entry over the
+// instances q0 + tid, q0 + tid + BT, ...; the warps' sums (warp_sum) meet
+// in `sh` (BT / WARP times N (N + 1) / 2 + N values), and thread e of the
+// block stores entry e as reduce_entity does. The serial chain of a slot is
+// its instances over BT, not all its instances. tid: the thread's index in
+// its block.
+template <u32 N, u32 R, u32 STRIDE, u32 OFF, u32 BT>
+DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
+                                GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
+                                GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
+                                SHARED_PTR V* sh, u32 slots, u32 s, u32 tid) {
+    const u32 nt = N * (N + 1) / 2;
+    const u32 ne = nt + N;
+    // uniform over the block: every thread returns, or none
+    if (s >= slots) return;
+    const u32 q0 = off[s], q1 = off[s + 1];
+    if (q0 == q1) return;
+    // an entity whose parameters are all fixed has nothing to sum
+    bool live = false;
+#pragma unroll
+    for (u32 k = 0; k < N; k++) live = live || idx[s * N + k] != FIXED;
+    if (!live) return;
+    V acc[ne];
+#pragma unroll
+    for (u32 e = 0; e < ne; e++) acc[e] = 0.0f;
+    for (u32 q = q0 + tid; q < q1; q += BT) {
+        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+#pragma unroll
+        for (u32 row = 0; row < R; row++) {
+            GLOBAL const F* rr = r + row * STRIDE;
+            F d[N];
+#pragma unroll
+            for (u32 k = 0; k < N; k++) d[k] = rr[OFF + k];
+            const F res = rr[0];
+#pragma unroll
+            for (u32 i = 0; i < N; i++) {
+#pragma unroll
+                for (u32 j = i; j < N; j++) {
+                    // entry (i, j): row i of the upper triangle starts at
+                    // N + (N - 1) + ... over the rows before it
+                    const u32 e = i * (2 * N - i + 1) / 2 + (j - i);
+                    acc[e] = v_fma(acc[e], d[i], d[j]);
+                }
+                acc[nt + i] = v_fma(acc[nt + i], d[i], res);
+            }
+        }
+    }
+    const u32 warp = tid / WARP, lane = tid % WARP;
+#pragma unroll
+    for (u32 e = 0; e < ne; e++) {
+        const V v = warp_sum(acc[e]);
+        if (lane == 0) sh[warp * ne + e] = v;
+    }
+    BARRIER();
+    for (u32 e = tid; e < ne; e += BT) {
+        V sum = 0.0f;
+        for (u32 w = 0; w < BT / WARP; w++) sum += sh[w * ne + e];
+        sum += sum;
+        const EntityEntry x = entity_entry<N>(e);
+        const u32 gi = idx[s * N + x.i];
+        if (gi == FIXED) continue;
+        const u32 gj = x.grad ? 0u : idx[s * N + x.j];
+        if (!x.grad && gj == FIXED) continue;
+        entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum);
     }
 }
 
