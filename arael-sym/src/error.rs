@@ -10,6 +10,7 @@ use crate::parse::ParseError;
 /// text; it is wrapped here as [`Parse`](Self::Parse) (with a `From`
 /// impl) so one `?` covers a parse followed by an eval.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum SymError {
     /// `eval` met a symbol that `vars` does not bind.
     UnboundSymbol(String),

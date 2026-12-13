@@ -705,7 +705,9 @@ diagnosis or a `LmConfig::continue_from` restart. `SolveFailure`
 implements `Display` and `std::error::Error`, so `?` works in
 `main() -> Result<(), Box<dyn Error>>`.
 
-`SolveFailureKind`, `SetupError` and `LmStatus` are `#[non_exhaustive]`:
+`SolveFailureKind`, `SetupError` and `LmStatus` are `#[non_exhaustive]`,
+like the other enums that may grow (the orderings, `SchurMethod`,
+`GpuBackend`, the GPU report's enums, the covariance and rank errors):
 a minor release may add to them, so a `match` on one needs a `_` arm.
 
 ### Cost jumps

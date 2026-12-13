@@ -136,6 +136,8 @@ fn cov_mode_tag(m: CovMode) -> u32 {
         CovMode::PerQuery => 0,
         CovMode::AllMarginals => 1,
         CovMode::TriDiagonal => 2,
+        // A value newer than this interface.
+        _ => 3,
     }
 }
 
@@ -145,6 +147,7 @@ fn cov_options_tags(o: &CovOptions) -> (u32, u32) {
         CovOrdering::Amd => 1,
         CovOrdering::NestedDissection => 2,
         CovOrdering::Natural => 3,
+        _ => 4,
     };
     let block_supernodal = match o.block_supernodal {
         arael::simple_lm::BlockSupernodalMode::Auto => 0,
@@ -1083,7 +1086,11 @@ pub enum JsSchurPolicy { Auto = 0, Force = 1, Never = 2 }
 
 /// Elimination ordering of the sparse backend (the `ordering` tag).
 #[wasm_bindgen(js_name = "SolveOrdering")]
-pub enum JsSolveOrdering { Auto = 0, Amd = 1, MarginalizeFirst = 2, Natural = 3, NestedDissection = 4 }
+pub enum JsSolveOrdering {
+    Auto = 0, Amd = 1, MarginalizeFirst = 2, Natural = 3, NestedDissection = 4,
+    /// A value newer than this interface.
+    Other = 5,
+}
 
 /// The envelope route for the reduced system (the `envelope` tag).
 #[wasm_bindgen(js_name = "EnvelopeMode")]
@@ -1111,16 +1118,28 @@ pub enum JsLmStatus {
 
 /// How the reduced system was ordered (the plan's `ordering`).
 #[wasm_bindgen(js_name = "ReducedOrdering")]
-pub enum JsReducedOrdering { NaturalBanded = 0, NaturalDense = 1, Amd = 2, NestedDissection = 3, Natural = 4 }
+pub enum JsReducedOrdering {
+    NaturalBanded = 0, NaturalDense = 1, Amd = 2, NestedDissection = 3, Natural = 4,
+    /// A value newer than this interface.
+    Other = 5,
+}
 
 /// How much covariance to prepare (`assembleCovariance`'s mode).
 #[wasm_bindgen(js_name = "CovMode")]
-pub enum JsCovMode { PerQuery = 0, AllMarginals = 1, TriDiagonal = 2 }
+pub enum JsCovMode {
+    PerQuery = 0, AllMarginals = 1, TriDiagonal = 2,
+    /// A value newer than this interface.
+    Other = 3,
+}
 
 /// Elimination ordering of a covariance assembly
 /// (`assembleCovarianceWith`'s ordering and the covariance plan's).
 #[wasm_bindgen(js_name = "CovOrdering")]
-pub enum JsCovOrdering { Auto = 0, Amd = 1, NestedDissection = 2, Natural = 3 }
+pub enum JsCovOrdering {
+    Auto = 0, Amd = 1, NestedDissection = 2, Natural = 3,
+    /// A value newer than this interface.
+    Other = 4,
+}
 
 /// The sparse backend's options as plain data, starting from the Rust
 /// defaults. The enum fields carry the tags of the C ABI, named by the
@@ -1188,6 +1207,8 @@ impl DecaySparseOptions {
                 SolveOrdering::MarginalizeFirst => 2,
                 SolveOrdering::Natural => 3,
                 SolveOrdering::NestedDissection => 4,
+                // A value newer than this interface.
+                _ => 5,
             },
             envelope: match d.envelope {
                 EnvelopeMode::Auto => 0,
@@ -1436,7 +1457,8 @@ impl DecayLmResult {
     }
     /// The sparse backend's plan, or undefined when the solve carried
     /// none. Absent statistics are undefined; `ordering` is 0
-    /// NaturalBanded, 1 NaturalDense, 2 Amd, 3 Nd, 4 Natural.
+    /// NaturalBanded, 1 NaturalDense, 2 Amd, 3 Nd, 4 Natural; 5 Other, a
+    /// value newer than this interface.
     pub fn plan(&self) -> JsValue {
         use arael::simple_lm::ReducedOrdering;
         let p = match &self.r.solver {
@@ -1461,6 +1483,7 @@ impl DecayLmResult {
             ReducedOrdering::Amd => 2.0,
             ReducedOrdering::NestedDissection => 3.0,
             ReducedOrdering::Natural => 4.0,
+            _ => 5.0,
         })));
         js_set(&o, "keptBandwidth", &JsValue::from_f64(p.kept_bandwidth as f64));
         js_set(&o, "envelope", &JsValue::from_bool(p.envelope));
@@ -1555,7 +1578,8 @@ pub struct DecayCovariance {
 #[wasm_bindgen]
 impl DecayCovariance {
     /// What the assembly decided: `ordering` 1 Amd, 2 NestedDissection,
-    /// 3 Natural; `candidateFlops` when Auto priced them; the symbolic
+    /// 3 Natural, 4 Other (a value newer than this interface);
+    /// `candidateFlops` when Auto priced them; the symbolic
     /// analyses built; whether the block route ran.
     pub fn plan(&self) -> JsValue {
         let p = self.cov.plan();
@@ -1565,6 +1589,7 @@ impl DecayCovariance {
             CovOrdering::Amd => 1.0,
             CovOrdering::NestedDissection => 2.0,
             CovOrdering::Natural => 3.0,
+            _ => 4.0,
         }));
         js_set(&o, "candidateFlops", &match p.candidate_flops {
             Some((amd, nd)) => js_obj(&[("amd", amd), ("nd", nd)]),
@@ -2021,7 +2046,11 @@ pub enum JsSchurPolicy { Auto = 0, Force = 1, Never = 2 }
 
 /// Elimination ordering of the sparse backend (the `ordering` tag).
 #[wasm_bindgen(js_name = "SolveOrdering")]
-pub enum JsSolveOrdering { Auto = 0, Amd = 1, MarginalizeFirst = 2, Natural = 3, NestedDissection = 4 }
+pub enum JsSolveOrdering {
+    Auto = 0, Amd = 1, MarginalizeFirst = 2, Natural = 3, NestedDissection = 4,
+    /// A value newer than this interface.
+    Other = 5,
+}
 
 /// The envelope route for the reduced system (the `envelope` tag).
 #[wasm_bindgen(js_name = "EnvelopeMode")]
@@ -2049,16 +2078,28 @@ pub enum JsLmStatus {
 
 /// How the reduced system was ordered (the plan's `ordering`).
 #[wasm_bindgen(js_name = "ReducedOrdering")]
-pub enum JsReducedOrdering { NaturalBanded = 0, NaturalDense = 1, Amd = 2, NestedDissection = 3, Natural = 4 }
+pub enum JsReducedOrdering {
+    NaturalBanded = 0, NaturalDense = 1, Amd = 2, NestedDissection = 3, Natural = 4,
+    /// A value newer than this interface.
+    Other = 5,
+}
 
 /// How much covariance to prepare (`assembleCovariance`'s mode).
 #[wasm_bindgen(js_name = "CovMode")]
-pub enum JsCovMode { PerQuery = 0, AllMarginals = 1, TriDiagonal = 2 }
+pub enum JsCovMode {
+    PerQuery = 0, AllMarginals = 1, TriDiagonal = 2,
+    /// A value newer than this interface.
+    Other = 3,
+}
 
 /// Elimination ordering of a covariance assembly
 /// (`assembleCovarianceWith`'s ordering and the covariance plan's).
 #[wasm_bindgen(js_name = "CovOrdering")]
-pub enum JsCovOrdering { Auto = 0, Amd = 1, NestedDissection = 2, Natural = 3 }
+pub enum JsCovOrdering {
+    Auto = 0, Amd = 1, NestedDissection = 2, Natural = 3,
+    /// A value newer than this interface.
+    Other = 4,
+}
 
 /// The sparse backend's options as plain data, starting from the Rust
 /// defaults. The enum fields carry the tags of the C ABI, named by the
@@ -2126,6 +2167,8 @@ impl LineSparseOptions {
                 SolveOrdering::MarginalizeFirst => 2,
                 SolveOrdering::Natural => 3,
                 SolveOrdering::NestedDissection => 4,
+                // A value newer than this interface.
+                _ => 5,
             },
             envelope: match d.envelope {
                 EnvelopeMode::Auto => 0,
@@ -2374,7 +2417,8 @@ impl LineLmResult {
     }
     /// The sparse backend's plan, or undefined when the solve carried
     /// none. Absent statistics are undefined; `ordering` is 0
-    /// NaturalBanded, 1 NaturalDense, 2 Amd, 3 Nd, 4 Natural.
+    /// NaturalBanded, 1 NaturalDense, 2 Amd, 3 Nd, 4 Natural; 5 Other, a
+    /// value newer than this interface.
     pub fn plan(&self) -> JsValue {
         use arael::simple_lm::ReducedOrdering;
         let p = match &self.r.solver {
@@ -2399,6 +2443,7 @@ impl LineLmResult {
             ReducedOrdering::Amd => 2.0,
             ReducedOrdering::NestedDissection => 3.0,
             ReducedOrdering::Natural => 4.0,
+            _ => 5.0,
         })));
         js_set(&o, "keptBandwidth", &JsValue::from_f64(p.kept_bandwidth as f64));
         js_set(&o, "envelope", &JsValue::from_bool(p.envelope));
@@ -2493,7 +2538,8 @@ pub struct LineCovariance {
 #[wasm_bindgen]
 impl LineCovariance {
     /// What the assembly decided: `ordering` 1 Amd, 2 NestedDissection,
-    /// 3 Natural; `candidateFlops` when Auto priced them; the symbolic
+    /// 3 Natural, 4 Other (a value newer than this interface);
+    /// `candidateFlops` when Auto priced them; the symbolic
     /// analyses built; whether the block route ran.
     pub fn plan(&self) -> JsValue {
         let p = self.cov.plan();
@@ -2503,6 +2549,7 @@ impl LineCovariance {
             CovOrdering::Amd => 1.0,
             CovOrdering::NestedDissection => 2.0,
             CovOrdering::Natural => 3.0,
+            _ => 4.0,
         }));
         js_set(&o, "candidateFlops", &match p.candidate_flops {
             Some((amd, nd)) => js_obj(&[("amd", amd), ("nd", nd)]),

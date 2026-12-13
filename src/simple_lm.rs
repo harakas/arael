@@ -479,8 +479,6 @@ impl<T: Float> LmConfig<T> {
 /// [`SolveFailureKind::Setup`]. Distinct from a numeric non-positive-definite
 /// step, which the loop re-damps and, if it cannot recover, ends the solve
 /// with [`LmStatus::LambdaCeiling`] / [`LmStatus::RetryBudgetExhausted`].
-/// New errors may be added in a minor release, so a `match` on it needs a
-/// `_` arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SetupError {
@@ -599,8 +597,7 @@ pub enum DiagonalFault {
     Zero,
 }
 
-/// What broke a solve (see [`SolveFailure`]). New kinds may be added in a
-/// minor release, so a `match` on it needs a `_` arm.
+/// What broke a solve (see [`SolveFailure`]).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum SolveFailureKind {
@@ -1370,8 +1367,7 @@ where
 {}
 
 /// Why the Levenberg-Marquardt solver stopped (see [`LmResult::status`]).
-/// Each variant is a distinct exit path in the solve loop. New statuses may
-/// be added in a minor release, so a `match` on it needs a `_` arm.
+/// Each variant is a distinct exit path in the solve loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LmStatus {
@@ -1518,6 +1514,7 @@ pub struct LmTiming {
 /// }
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct GpuTiming {
     /// The linearizations on the device, summed: the accepted step applied,
     /// the gradient and the Hessian assembled, the diagonal read off. Zero
@@ -1554,6 +1551,7 @@ pub struct GpuTiming {
 /// println!("ordering {:?} of {:?}", setup.ordering, setup.total());
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SetupTiming {
     /// Finding the model's blocks and the ones to marginalize.
     pub blocks: Duration,
@@ -1758,6 +1756,7 @@ pub struct LmResult<T> {
 /// linear solve still threads.
 /// [`fell_back`](ThreadReport::fell_back) is the test for that.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct ThreadReport {
     /// Threads the cost and assembly sweeps were asked for
     /// ([`LmConfig::assembly_threads`], else [`LmConfig::num_threads`]),
@@ -2934,6 +2933,7 @@ impl<T: Float> Clone for Box<dyn LambdaDriver<T>> {
 /// What the solve loop reports to an [`LmObserver`] about one damped
 /// attempt. `params` borrows the solver's current best state -- valid
 /// only during the callback; copy out anything you keep.
+#[non_exhaustive]
 pub struct LmIter<'a, T> {
     /// 1-based attempt counter, damping retries included (the same
     /// count `LmResult::iterations` reports).
@@ -4738,6 +4738,7 @@ pub(crate) fn partition_idx(partition: &[usize]) -> std::vec::Vec<SparseIndex> {
 /// and AMD earns its keep; a banded one is already at its fill limit in
 /// the natural order. The verbose output names the choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReducedOrdering {
     /// The matrix is banded: a landmark is seen from a bounded stretch of the
     /// trajectory, so S is banded too, and the natural order already sits at
@@ -5152,6 +5153,7 @@ pub struct FaerMatrix<T> {
 ///
 /// Backends that have nothing to say report `None`.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum SolverReport {
     /// [`SparseFaer`]: whether the reduction was used, what it
     /// marginalized, and the fill evidence behind an
@@ -5225,6 +5227,7 @@ impl Default for SchurPolicy {
 /// Hessian when there is no reduction, the reduced system when there is.
 /// It does not decide WHETHER to reduce; [`SchurPolicy`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SolveOrdering {
     /// The default: chosen from the system.
     ///
@@ -5402,6 +5405,7 @@ impl Default for MixedPrecision {
 /// reduced system, and [`SchurMethod::Iterative`] then fails the solve rather
 /// than quietly falling back to factorizing the whole thing.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SchurMethod {
     /// Cholesky. The default.
     Factorize,
@@ -5789,6 +5793,7 @@ fn probe_gpus() -> (std::vec::Vec<GpuInfo>, std::vec::Vec<String>) {
 
 /// The GPU runtimes a [`GpuDevice`] can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuBackend {
     /// NVIDIA, through the CUDA driver.
     Cuda,
@@ -5824,6 +5829,7 @@ impl GpuBackend {
 /// and the refinement's residual. An f32 root's values are f32, as on the
 /// host. See docs/SOLVERS.md, "Precision".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuWide {
     /// f64; the default on a GPU with f64.
     F64,
@@ -5959,6 +5965,7 @@ impl fmt::Display for GpuReport {
 /// assert_eq!(r.gpu.unwrap().solve, Some(GpuSolve::ConjugateGradients));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuSolve {
     /// The block supernodal Cholesky factor.
     Factor {
@@ -5973,6 +5980,7 @@ pub enum GpuSolve {
 
 /// How much of a solve ran on its GPU ([`GpuReport::work`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuWork {
     /// Nothing: the solve took a route that runs on the host (the
     /// envelope, the scalar factorization, conjugate gradients on a
@@ -5993,6 +6001,7 @@ pub enum GpuWork {
 
 /// Why a GPU solve assembled on the host ([`GpuWork::Solves`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HostAssembly {
     /// [`SparseFaerOptions::with_gpu_assembly`]`(false)` asked for it.
     Asked,
@@ -6346,6 +6355,7 @@ impl SparseFaerOptions {
 /// compile, so a caller can offer every backend and let the build decide which
 /// exist.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum SolverKind {
     /// Dense nalgebra Cholesky ([`Dense`]).
     Dense,

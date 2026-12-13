@@ -272,6 +272,8 @@ enum class SolveOrdering : uint32_t {
     MarginalizeFirst = 2,
     Natural = 3,
     NestedDissection = 4,
+    /// A value newer than this interface.
+    Other = 5,
 };
 
 /// Former name of SolveOrdering.
@@ -328,6 +330,8 @@ enum class GpuBackend : uint32_t {
     Cpu = 3,
     /// Metal, on Apple silicon, which has no f64.
     Metal = 4,
+    /// A value newer than this interface.
+    Other = 5,
 };
 
 /// Whether `b`'s GPUs compute in f64: every runtime but Metal. Without
@@ -346,6 +350,8 @@ enum class GpuWide : uint32_t {
     Df32 = 1,
     /// The GPU's default: Df32 on Metal, else F64.
     Default = 2,
+    /// A value newer than this interface.
+    Other = 3,
 };
 
 /// Where the GPU assembly writes the model's data before copying it to
@@ -577,6 +583,8 @@ enum class ReducedOrdering : int32_t {
     Amd = 2,
     Nd = 3,
     Natural = 4,
+    /// A value newer than this interface.
+    Other = 5,
 };
 
 /// Per-iteration flops down the two routes the Auto policy priced:
@@ -645,6 +653,8 @@ enum class GpuSolve : uint32_t {
     /// Preconditioned conjugate gradients on the reduced system
     /// (SchurMethod::Iterative).
     ConjugateGradients = 3,
+    /// A value newer than this interface.
+    Other = 4,
 };
 
 /// How much of a solve ran on its GPU (GpuReport::work).
@@ -658,6 +668,8 @@ enum class GpuWork : uint32_t {
     Solves = 1,
     /// The assembly, the damped solves and the LM loop.
     Loop = 2,
+    /// A value newer than this interface.
+    Other = 3,
 };
 
 /// Why a GPU solve assembled on the host (GpuReport::host_assembly).
@@ -671,6 +683,8 @@ enum class HostAssembly : uint32_t {
     NoDeviceForm = 2,
     /// An f64 model on a GPU without f64 (Metal).
     NoF64 = 3,
+    /// A value newer than this interface.
+    Other = 4,
 };
 
 /// A GPU of the machine, as a model's available_gpus() and detect_gpu()
@@ -807,6 +821,8 @@ enum class CovMode : uint32_t {
     PerQuery = 0,
     AllMarginals = 1,
     TriDiagonal = 2,
+    /// A value newer than this interface.
+    Other = 3,
 };
 
 /// Elimination ordering for a covariance assembly (mirrors arael's
@@ -822,6 +838,8 @@ enum class CovOrdering : uint32_t {
     NestedDissection = 2,
     /// Natural order, no permutation.
     Natural = 3,
+    /// A value newer than this interface.
+    Other = 4,
 };
 
 /// How to assemble a covariance (mirrors arael's CovOptions).

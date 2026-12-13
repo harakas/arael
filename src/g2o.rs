@@ -12,6 +12,7 @@ use crate::vect::{vect2d, vect3d};
 
 /// Failure to read or parse a .g2o file.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum G2oError {
     /// The file could not be read.
     Io(std::io::Error),

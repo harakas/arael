@@ -285,10 +285,12 @@ fn label(d: &GpuDevice) -> String {
         arael::simple_lm::GpuBackend::Hip => "hip",
         arael::simple_lm::GpuBackend::Cpu => "cpu",
         arael::simple_lm::GpuBackend::Metal => "metal",
+        other => panic!("a backend this test does not name: {other:?}"),
     };
     match d.wide() {
         arael::simple_lm::GpuWide::F64 => runtime.to_string(),
         arael::simple_lm::GpuWide::Df32 => format!("{runtime} df32"),
+        other => panic!("a wide scalar this test does not name: {other:?}"),
     }
 }
 

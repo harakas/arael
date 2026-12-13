@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 /// Why a covariance could not be assembled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CovError {
     /// `H` is not positive definite. The usual cause is an unfixed gauge: with
     /// no anchor the problem has unobservable directions and `H` is singular
@@ -114,6 +115,7 @@ impl std::error::Error for CovError {}
 
 /// How much of the covariance to prepare when assembling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CovMode {
     /// Factor `H` and answer each query by solving for its columns. faer may pick
     /// a supernodal factor when it pays off, so a handful of entities are as fast
@@ -134,6 +136,7 @@ pub enum CovMode {
 /// the covariance, only what it costs to compute: it decides how much fill the
 /// factor carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum CovOrdering {
     /// Prices minimum degree against nested dissection over the model's block
     /// graph and keeps whichever factors in fewer flops. The default.
@@ -220,6 +223,7 @@ pub struct CovAssembly {
 
 /// What a covariance assembly decided. Read with [`CovAssembly::plan`].
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct CovPlan {
     /// The ordering that produced the factor. [`CovOrdering::Auto`] resolves
     /// to the candidate it kept, so this never reads `Auto`.

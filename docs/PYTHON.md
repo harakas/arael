@@ -383,8 +383,9 @@ entry (`e.failure.lowest` holds the lowest cost before it), `COST_JUMP`
 a cost that jumped after an accepted step (the cost
 is not continuous there; `e.failure.lowest` and `e.failure.cost` hold
 the two costs, see [Cost jumps](SOLVERS.md#cost-jumps)), and `OTHER` a
-kind newer than this interface, described by the message;
-`LmStatus.OTHER` is the same for a status.
+kind newer than this interface, described by the message. Every enum
+the interface reports back (`LmStatus`, the orderings, the GPU
+report's) has an `OTHER` value the same way.
 
 ```python
 try:

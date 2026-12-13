@@ -88,6 +88,7 @@ fn detection_lists_the_machines_gpus_and_picks_the_preferred_one() {
             GpuBackend::Hip => 1,
             GpuBackend::Metal => 2,
             GpuBackend::Cpu => panic!("the CPU device is not a GPU: {g}"),
+            other => panic!("a backend this test does not rank: {other:?}"),
         };
         (g.integrated, runtime, g.index)
     };

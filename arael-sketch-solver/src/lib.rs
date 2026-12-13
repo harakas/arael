@@ -2446,6 +2446,7 @@ impl Sketch {
                 arael::rank::RankMethod::Components { count, largest_n } => {
                     format!("{} independent components (largest n={})", count, largest_n)
                 }
+                other => format!("{other:?}"),
             };
             (rr.nullity, method)
         };

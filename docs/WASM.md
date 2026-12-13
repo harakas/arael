@@ -177,7 +177,9 @@ return an `LmResult` for every healthy termination and throw an `Error`
 carrying the failure's message otherwise; when the solve got past its
 first assembly, the model holds the parameters it stopped at ([Solve
 failures](SOLVERS.md#solve-failures)). `LmStatus.Other` is a status
-newer than this interface; `statusName` names it. A Rust panic is fatal
+newer than this interface; `statusName` names it. The other enums the
+interface reports back (`ReducedOrdering`, `CovOrdering`, `CovMode`,
+`SolveOrdering`) have an `Other` value the same way. A Rust panic is fatal
 to the WebAssembly instance and is printed to the console first.
 
 `LmSession` keeps a backend and what it learns about the problem's

@@ -58,6 +58,7 @@ impl Default for RankOptions {
 
 /// Which path produced a [`RankResult`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RankMethod {
     /// Dense SVD of the normalized Jacobian.
     Dense,
@@ -80,6 +81,7 @@ pub enum RankMethod {
 
 /// Rank computation failure.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum RankError {
     /// The Jacobian contains a non-finite entry.
     NonFinite {

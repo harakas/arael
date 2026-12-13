@@ -99,6 +99,7 @@ class CovMode(enum.IntEnum):
     PER_QUERY = 0
     ALL_MARGINALS = 1
     TRI_DIAGONAL = 2
+    OTHER = 3  # a value newer than this interface
 
 
 class CovOrdering(enum.IntEnum):
@@ -113,6 +114,7 @@ class CovOrdering(enum.IntEnum):
     AMD = 1
     NESTED_DISSECTION = 2
     NATURAL = 3
+    OTHER = 4  # a value newer than this interface
 
 
 class LogLevel(enum.IntEnum):
@@ -136,6 +138,7 @@ class ReducedOrdering(enum.IntEnum):
     AMD = 2
     ND = 3
     NATURAL = 4
+    OTHER = 5  # a value newer than this interface
 
 
 class SchurPolicy(enum.IntEnum):
@@ -155,6 +158,7 @@ class SolveOrdering(enum.IntEnum):
     MARGINALIZE_FIRST = 2
     NATURAL = 3
     NESTED_DISSECTION = 4
+    OTHER = 5  # a value newer than this interface
 
 
 class SolveFailureKind(enum.IntEnum):
@@ -299,12 +303,14 @@ class GpuBackend(enum.IntEnum):
     CPU: the CPU device: the GPU kernels run on the host, for tests
         without a GPU.
     METAL: Metal, on Apple silicon, which has no f64.
+    OTHER: a value newer than this interface.
     """
     NONE = 0
     CUDA = 1
     HIP = 2
     CPU = 3
     METAL = 4
+    OTHER = 5
 
     @property
     def has_f64(self):
@@ -323,10 +329,12 @@ class GpuWide(enum.IntEnum):
     DF32: two f32 whose sum is the value, about 48 bits of significand,
         in f32 arithmetic only. For GPUs whose f64 arithmetic is slow.
     DEFAULT: the GPU's default: DF32 on Metal, else F64.
+    OTHER: a value newer than this interface.
     """
     F64 = 0
     DF32 = 1
     DEFAULT = 2
+    OTHER = 3
 
 
 class GpuStaging(enum.IntEnum):
@@ -539,11 +547,13 @@ class GpuSolve(enum.IntEnum):
         f32 solve, or mixed_precision.
     CONJUGATE_GRADIENTS: preconditioned conjugate gradients on the
         reduced system (SchurMethod.ITERATIVE).
+    OTHER: a value newer than this interface.
     """
     NONE = 0
     FACTOR = 1
     FACTOR_F32 = 2
     CONJUGATE_GRADIENTS = 3
+    OTHER = 4
 
 
 class GpuWork(enum.IntEnum):
@@ -555,10 +565,12 @@ class GpuWork(enum.IntEnum):
     SOLVES: the damped solves. The host assembled (GpuReport.host_assembly
         says why) and uploaded the Hessian's values for each.
     LOOP: the assembly, the damped solves and the LM loop.
+    OTHER: a value newer than this interface.
     """
     UNUSED = 0
     SOLVES = 1
     LOOP = 2
+    OTHER = 3
 
 
 class HostAssembly(enum.IntEnum):
@@ -569,11 +581,13 @@ class HostAssembly(enum.IntEnum):
     NO_DEVICE_FORM: the model has no device form (GPU assembly
         kernels); GpuReport.no_device_form says why.
     NO_F64: an f64 model on a GPU without f64 (Metal).
+    OTHER: a value newer than this interface.
     """
     NONE = 0
     ASKED = 1
     NO_DEVICE_FORM = 2
     NO_F64 = 3
+    OTHER = 4
 
 
 class GpuReportRaw(ctypes.Structure):

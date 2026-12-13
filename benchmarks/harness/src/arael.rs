@@ -146,8 +146,9 @@ fn gpu_value_of(device: Option<&arael::simple_lm::GpuDevice>) -> String {
         },
     };
     let wide = match d.wide() {
-        GpuWide::F64 => "f64",
-        GpuWide::Df32 => "df32",
+        GpuWide::F64 => "f64".to_string(),
+        GpuWide::Df32 => "df32".to_string(),
+        other => format!("{other:?}").to_lowercase(),
     };
     let staging = match d.staging() {
         GpuStaging::Pinned => "pinned",
@@ -300,6 +301,7 @@ pub fn ordering_name(ordering: arael::simple_lm::SolveOrdering) -> &'static str 
         O::NestedDissection => "nd (nested dissection)",
         O::Natural => "natural",
         O::MarginalizeFirst => "marginalize-first",
+        _ => "an ordering newer than this harness",
     }
 }
 

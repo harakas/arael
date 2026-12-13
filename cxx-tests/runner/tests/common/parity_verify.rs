@@ -69,6 +69,7 @@ pub fn ord_code(o: Option<arael::simple_lm::ReducedOrdering>) -> f64 {
         Some(ReducedOrdering::Amd) => 2.0,
         Some(ReducedOrdering::NestedDissection) => 3.0,
         Some(ReducedOrdering::Natural) => 4.0,
+        Some(_) => 5.0,
         None => -1.0,
     }
 }
@@ -198,6 +199,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
             CovOrdering::Amd => 1.0,
             CovOrdering::NestedDissection => 2.0,
             CovOrdering::Natural => 3.0,
+            _ => 4.0,
         };
         assert_eq!(g("cov_plan_ordering"), ordering, "plan ordering");
         assert_eq!(g("cov_plan_symbolics"), plan.symbolics_built as f64, "symbolics built");
@@ -275,6 +277,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
             Some(ReducedOrdering::Amd) => 2.0,
             Some(ReducedOrdering::NestedDissection) => 3.0,
             Some(ReducedOrdering::Natural) => 4.0,
+            Some(_) => 5.0,
             None => -1.0,
         };
         assert_eq!(g("plan_ordering"), ord);

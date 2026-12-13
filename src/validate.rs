@@ -36,6 +36,7 @@ impl std::fmt::Display for Diagnostic {
 /// One finding of a validation pass. Parameter indices refer to the
 /// flat serialized vector -- the same indices solve failures report.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Issue {
     /// A parameter serialized to NaN or infinity.
     NonFiniteParam {

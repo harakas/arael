@@ -400,8 +400,9 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   `CostJump` a cost that jumped after an accepted step (the cost is not
   continuous there; `lowest` and `cost` hold the two costs, see
   [Cost jumps](SOLVERS.md#cost-jumps)), and `Other` a kind newer than
-  this interface, described by the message; `LmStatus::Other` is the
-  same for a status. A caught Rust panic (a stale ref, an unguarded
+  this interface, described by the message. Every enum the interface
+  reports back (`LmStatus`, the orderings, the GPU report's) has an
+  `Other` value the same way. A caught Rust panic (a stale ref, an unguarded
   Option read, a bad options tag) throws `arael::PanicError` with the
   panic text; the model's parameters are unchanged and a session in
   use was invalidated. `validate()` returns the diagnostic text (""
