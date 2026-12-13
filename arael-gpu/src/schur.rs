@@ -271,11 +271,19 @@ pub(crate) fn kept_warps_for(items: usize, blocks: usize, kw_cap: usize, most: u
 
 impl GpuSchurParams {
     /// The [`tile_warps`](Self::tile_warps) used on the device `arch`: the
-    /// value set, else 4 on a discrete GPU, 1 on an integrated GPU and the
-    /// CPU device. [`GpuSchur::tile_warps`] gives the value a reduction
-    /// took after the fit to the device's shared memory.
+    /// value set, else 4 on a discrete GPU, 8 on an Apple GPU, 1 on another
+    /// integrated GPU and the CPU device. [`GpuSchur::tile_warps`] gives the
+    /// value a reduction took after the fit to the device's shared memory.
+    ///
+    /// On an Apple GPU one unit a block leaves a tile of thousands of pairs
+    /// (a camera's own tile in a bundle adjustment) to 32 lanes, while 8 split
+    /// it over a block.
     pub fn tile_warps_on(&self, arch: &crate::Arch) -> u32 {
-        self.tile_warps.unwrap_or(if arch.integrated { 1 } else { 4 })
+        self.tile_warps.unwrap_or(match arch.vendor {
+            crate::Vendor::Apple => 8,
+            _ if arch.integrated => 1,
+            _ => 4,
+        })
     }
 }
 
@@ -2041,6 +2049,30 @@ mod tests {
     fn err_max(a: &[f64], b: &[f64]) -> f64 {
         let m = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         a.iter().zip(b).fold(0.0f64, |e, (x, y)| e.max((x - y).abs())) / m
+    }
+
+    /// Unset, the forming of S takes 4 units a block on a discrete GPU, 8 on
+    /// an Apple GPU, 1 on another integrated GPU and on the CPU device; set,
+    /// the value set on every device.
+    #[test]
+    fn the_tile_warps_are_the_devices_unless_set() {
+        let arch = |vendor, integrated| crate::Arch {
+            name: String::new(),
+            vendor,
+            target: String::new(),
+            warp: 32,
+            shared_bytes: 32768,
+            multiprocessors: 10,
+            has_f64: true,
+            flushes_subnormals: false,
+            integrated,
+        };
+        use crate::Vendor::{Amd, Apple, Cpu, Nvidia};
+        let devices = [arch(Nvidia, false), arch(Apple, true), arch(Amd, true), arch(Cpu, true)];
+        let unset = GpuSchurParams::default();
+        assert_eq!(devices.each_ref().map(|a| unset.tile_warps_on(a)), [4, 8, 1, 1]);
+        let set = GpuSchurParams { tile_warps: Some(2), ..unset };
+        assert_eq!(devices.each_ref().map(|a| set.tile_warps_on(a)), [2; 4]);
     }
 
     /// The factor scalars `dev` computes in, each with its refinement and
