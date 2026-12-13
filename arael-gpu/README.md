@@ -115,7 +115,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 
 | Field | Meaning | Default |
 |---|---|---|
-| `tile_warps` | units per block forming S, a tile each | 4 discrete, 1 integrated |
+| `tile_warps` | units per block forming S, a tile each | 4 discrete, 8 Apple, 1 other integrated |
 | `split_pairs` | a tile of more pairs takes a whole block | 128 |
 | `tile_groups` | lane groups per unit: 1, 2, 4 or 8 | 1 or 2, by the tiles |
 | `f32_reduction` | whether the reduction computes in f32 | off |
