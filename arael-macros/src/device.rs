@@ -884,6 +884,14 @@ fn cpp_kernels(
              reduce_entity<{n}u, {rows}u, {stride}u, {off}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
              COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, slots, global_x());\n}}\n"
         ));
+        let ne = n * (n + 1) / 2 + n;
+        reduce.push_str(&format!(
+            "\n// C{cid}, side {i}, for entities of many instances: a block of 256 threads per entity\n\
+             KERNEL_THREADS(256) void __dk{cid}_rb{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots) {{\n\
+             SHARED V arael_rsh[(256u / WARP) * {ne}u];\n\
+             reduce_entity_block<{n}u, {rows}u, {stride}u, {off}u, 256u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, arael_rsh, slots, block_x(), thread_x());\n}}\n"
+        ));
     }
     for (p, &(i, j)) in pairs.iter().enumerate() {
         let (ni, nj, oi, oj) = (ns[i], ns[j], offs[i], offs[j]);

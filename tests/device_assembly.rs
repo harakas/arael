@@ -1875,6 +1875,42 @@ fn the_f32_bundle_adjustment_assembles_on_the_device_as_on_the_cpu() {
     }
 }
 
+/// Six cameras and 600 points: each camera sees about 350 observations,
+/// more than `HEAVY_SIDE` on average, so the cameras' sums take a block per
+/// camera (`reduce_entity_block`). Camera 2's intrinsics are fixed, camera 3
+/// is fixed whole: a block with nothing to sum.
+fn many_observations_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = consistent_scene_of::<T>(6, 600, 17);
+    cameras[2].intr.optimize = false;
+    cameras[3].t.optimize = false;
+    cameras[3].ea.optimize = false;
+    cameras[3].intr.optimize = false;
+    assert!(observations.len() >= arael::__gpu::HEAVY_SIDE * cameras.len(), "{} observations", observations.len());
+    (cameras, points, observations)
+}
+
+#[test]
+fn cameras_of_many_observations_assemble_on_the_device_as_on_the_cpu() {
+    use arael::__gpu::Wide;
+    let what = "cameras of many observations";
+    let (cameras, points, observations) = many_observations_scene::<f32>();
+    checks_f32(&mut SceneF { cameras, points, observations }, 1e-5, 1e-4, what);
+    if !checks_f64(what) {
+        return;
+    }
+    for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
+        let (cameras, points, observations) = many_observations_scene::<f64>();
+        let mut s = Scene { cameras, points, observations };
+        let mut x = Vec::new();
+        s.serialize(&mut x);
+        let x1 = perturbed(&x);
+        let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), wide);
+        assert!(chk.values > 0);
+        assert!((chk.device_cost - chk.host_cost).abs() <= tol * chk.host_cost, "{wide:?}: {chk:?}");
+        assert!(chk.grad_err < tol && chk.hess_err < tol, "{wide:?}: {chk:?}");
+    }
+}
+
 /// A point of f32 parameters and data in an f64 root.
 #[arael::model]
 #[arael(constraint(hb, { [(narrowpt.x - narrowpt.mx) * 2.0, narrowpt.x * narrowpt.x - narrowpt.mx] }))]
