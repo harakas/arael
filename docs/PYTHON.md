@@ -373,14 +373,18 @@ the Rust helpers, and success is not `status >= 0` (max_iters and
 the time limit end on the Ok side without being successes).
 
 A solver failure or a caught Rust panic raises
-`AraelError(status, message)`. `e.partial` is the best accepted
-`LmResult` when the solve got that far, `e.failure` the structured
-cause: a `SolveFailure` with its `SolveFailureKind`, the parameter /
-row / block indices (-1 where not applicable) and a `DiagonalFault`
-for a degenerate diagonal. `NAN_COST` is a NaN cost with no bad
-diagonal entry, `COST_JUMP` a cost that jumped after an accepted step
-(the cost is not continuous there), and `OTHER` a failure without a
-kind of its own, described by the message.
+`AraelError(status, message)`. `e.partial` is the `LmResult` of the
+state the solve stopped at when it got past its first assembly, and
+the model holds its parameters; `e.failure` is the structured cause:
+a `SolveFailure` with its `SolveFailureKind`, the parameter / row /
+block indices (-1 where not applicable) and a `DiagonalFault` for a
+degenerate diagonal. `NAN_COST` is a NaN cost with no bad diagonal
+entry (`e.failure.lowest` holds the lowest cost before it), `COST_JUMP`
+a cost that jumped after an accepted step (the cost
+is not continuous there; `e.failure.lowest` and `e.failure.cost` hold
+the two costs, see [Cost jumps](SOLVERS.md#cost-jumps)), and `OTHER` a
+kind newer than this interface, described by the message;
+`LmStatus.OTHER` is the same for a status.
 
 ```python
 try:

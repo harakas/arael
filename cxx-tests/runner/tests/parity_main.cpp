@@ -830,6 +830,10 @@ int main() {
     pi("bad_kind", rb.is_err() ? long(rb.error().failure.kind) : -99);
     pi("bad_fault", rb.is_err() ? long(rb.error().failure.fault) : -99);
     pi("bad_param", rb.is_err() ? long(rb.error().failure.param) : -99);
+    // The two CostJump costs, NaN for any other kind: the fields after
+    // `reduced` line up with the shim's.
+    pi("bad_costs_nan", rb.is_err() && std::isnan(rb.error().failure.lowest)
+                            && std::isnan(rb.error().failure.cost) ? 1 : 0);
 
     // The transform views on a pose field and the value types behind
     // them, against Rust's transform3 / scaled_transform3.

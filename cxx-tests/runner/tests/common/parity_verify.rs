@@ -55,6 +55,7 @@ pub fn code(s: &LmStatus) -> f64 {
         LmStatus::TimeLimit => 9,
         LmStatus::RetryBudgetExhausted => 10,
         LmStatus::Aborted => 11,
+        _ => 12,
     }) as f64
 }
 
@@ -862,6 +863,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert_eq!(g("bad_kind"), 9.0);
         assert_eq!(g("bad_fault"), fault);
         assert_eq!(g("bad_param"), param);
+        assert_eq!(g("bad_costs_nan"), 1.0);
     }
 
     // The C++ batch path (push_many and the column calls) builds fill()'s

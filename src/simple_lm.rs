@@ -479,7 +479,10 @@ impl<T: Float> LmConfig<T> {
 /// [`SolveFailureKind::Setup`]. Distinct from a numeric non-positive-definite
 /// step, which the loop re-damps and, if it cannot recover, ends the solve
 /// with [`LmStatus::LambdaCeiling`] / [`LmStatus::RetryBudgetExhausted`].
+/// New errors may be added in a minor release, so a `match` on it needs a
+/// `_` arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SetupError {
     /// A Hessian element fell outside the band half-bandwidth `kd` declared for
     /// the [`Band`] / `BandLapack` backend.
@@ -596,8 +599,10 @@ pub enum DiagonalFault {
     Zero,
 }
 
-/// What broke a solve (see [`SolveFailure`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What broke a solve (see [`SolveFailure`]). New kinds may be added in a
+/// minor release, so a `match` on it needs a `_` arm.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum SolveFailureKind {
     /// The linear system could not be built or factored ([`SetupError`]).
     Setup(SetupError),
@@ -614,26 +619,36 @@ pub enum SolveFailureKind {
     Device(DeviceFailure),
     /// The cost at a linearization was NaN while every Hessian diagonal
     /// entry was good: a residual or its loss evaluated to NaN.
-    NanCost,
+    NanCost {
+        /// The lowest cost of the solve before the NaN; NaN when the first
+        /// linearization's cost was NaN.
+        lowest: f64,
+    },
     /// After an accepted step, the cost at the next linearization was
     /// infinite or above the lowest cost so far by more than
     /// [`MAX_COST_RISE`] of it. The cost is not continuous there: a
     /// residual that is zero on one side of a threshold and huge on the
     /// other (an observation of a point at a camera's plane), crossed by
     /// the re-centering of the accepted step. No step from such a
-    /// linearization is accepted.
-    CostJump,
-    /// A failure without a kind of its own: what broke, in words.
+    /// linearization is accepted. See "Cost jumps" in docs/SOLVERS.md.
     ///
     /// ```
     /// use arael::simple_lm::{SolveFailure, SolveFailureKind};
     /// let failure = SolveFailure::<f64> {
-    ///     kind: SolveFailureKind::Other("the step left the manifold".to_string()),
+    ///     kind: SolveFailureKind::CostJump { lowest: 129.5, cost: f64::INFINITY },
     ///     partial: None,
     /// };
-    /// assert_eq!(failure.to_string(), "the step left the manifold (nothing ran)");
+    /// assert_eq!(failure.to_string(),
+    ///            "the cost jumped from 1.295e2 to inf after an accepted step \
+    ///             (the cost is not continuous there) (nothing ran)");
     /// ```
-    Other(String),
+    CostJump {
+        /// The lowest cost of the solve before the jump.
+        lowest: f64,
+        /// The cost it jumped to, the cost of the parameters the solve
+        /// ended at ([`LmResult::end_cost`] of the partial result).
+        cost: f64,
+    },
 }
 
 /// The rise of a linearization's cost over the lowest cost so far, as a
@@ -679,17 +694,23 @@ impl std::fmt::Display for DeviceFailure {
 
 impl std::error::Error for DeviceFailure {}
 
-/// A failed solve: what broke, and the best ACCEPTED state before the
-/// break when there is one. `partial` is `None` when the very first
-/// assembly failed (nothing ran; the caller's parameters are untouched);
-/// otherwise it carries a full [`LmResult`] with
-/// [`LmStatus::Aborted`] -- usable for diagnosis or a warm
-/// [`LmConfig::continue_from`] restart.
+/// A failed solve: what broke, and the state the solve stopped at when
+/// there is one. `partial` is `None` when the very first assembly failed
+/// (nothing ran; the caller's parameters are untouched); otherwise it
+/// carries a full [`LmResult`] with [`LmStatus::Aborted`] -- usable for
+/// diagnosis or a warm [`LmConfig::continue_from`] restart.
+///
+/// The state is the last accepted step's, re-centered, with `end_cost` the
+/// cost the solve computed there: a NaN for [`SolveFailureKind::NanCost`],
+/// the jumped cost for [`SolveFailureKind::CostJump`]. After a
+/// [`SolveFailureKind::Device`] failure it is where the GPU took the loop
+/// over. A model's `solve_*` writes it into the model.
 #[derive(Debug)]
 pub struct SolveFailure<T> {
     /// What broke.
     pub kind: SolveFailureKind,
-    /// Best accepted state before the break, if the solve got that far.
+    /// The state the solve stopped at, if the solve got past its first
+    /// assembly.
     pub partial: Option<Box<LmResult<T>>>,
 }
 
@@ -704,11 +725,14 @@ impl<T> std::fmt::Display for SolveFailure<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             SolveFailureKind::Setup(e) => write!(f, "solve setup failed: {}", e)?,
-            SolveFailureKind::NanCost => write!(f, "the cost is NaN (poisoned assembly)")?,
-            SolveFailureKind::CostJump => {
-                write!(f, "the cost jumped after an accepted step (the cost is not continuous there)")?;
+            SolveFailureKind::NanCost { lowest } if lowest.is_nan() => {
+                write!(f, "the cost is NaN (poisoned assembly)")?;
             }
-            SolveFailureKind::Other(what) => write!(f, "{what}")?,
+            SolveFailureKind::NanCost { lowest } => {
+                write!(f, "the cost went NaN after a lowest cost of {lowest:e} (poisoned assembly)")?;
+            }
+            SolveFailureKind::CostJump { lowest, cost } => write!(f,
+                "the cost jumped from {lowest:e} to {cost:e} after an accepted step (the cost is not continuous there)")?,
             SolveFailureKind::DegenerateDiagonal { param, fault } => {
                 let why = match fault {
                     DiagonalFault::Nan => "NaN (poisoned assembly)",
@@ -731,6 +755,16 @@ impl<T: std::fmt::Debug> std::error::Error for SolveFailure<T> {}
 /// What every solve entry point returns: the result of a completed solve,
 /// or [`SolveFailure`] with the partial state when one exists.
 pub type SolveResult<T> = Result<LmResult<T>, SolveFailure<T>>;
+
+/// `failure`, its partial result's parameters first written into the model
+/// by `deserialize`: a failed model solve leaves the model where the solve
+/// stopped, where what broke it can be seen.
+fn written_back<T>(failure: SolveFailure<T>, deserialize: impl FnOnce(&[T])) -> SolveFailure<T> {
+    if let Some(p) = &failure.partial {
+        deserialize(&p.x);
+    }
+    failure
+}
 
 /// Interface for optimization problems.
 ///
@@ -805,7 +839,9 @@ pub trait FitProblem<T: Float>: LmProblem<T> + Sized {
 
     /// Least-squares fit with the given config, wrapping the
     /// serialize -> dense LM -> deserialize round trip: parameters are
-    /// read from the model and the optimized values written back.
+    /// read from the model and the optimized values written back. A failed
+    /// fit writes back its partial result's parameters, as
+    /// [`LmProblem::solve_with`] does.
     fn fit_with(&mut self, config: &LmConfig<T>) -> SolveResult<T>
     where
         Dense: LmSolver<T>,
@@ -813,7 +849,8 @@ pub trait FitProblem<T: Float>: LmProblem<T> + Sized {
     {
         let mut params = Vec::new();
         self.serialize(&mut params);
-        let result = lm_solve(&params, &mut Dense, self, config)?;
+        let result = lm_solve(&params, &mut Dense, self, config)
+            .map_err(|f| written_back(f, |x| self.deserialize(x)))?;
         self.deserialize(&result.x);
         Ok(result)
     }
@@ -889,8 +926,12 @@ pub trait LmProblem<T> {
     /// repeated assemblies go through
     /// [`calc_grad_hessian_sparse_with_context`](LmProblemInternals::calc_grad_hessian_sparse_with_context).
     fn calc_grad_hessian_sparse(&mut self, params: &[T], grad: &mut [T], coo: &mut CooMatrix<T>) -> T;
-    /// Called after each accepted LM step to let the problem update internal state.
-    /// Default: no-op.
+    /// Called after each accepted LM step, to re-center it: fold the step
+    /// in `params` into state kept in the problem (a rotation's reference)
+    /// and reset those entries. The cost at the result must equal the cost
+    /// before, up to rounding: the next linearization's cost is compared
+    /// with it, and a rise of more than [`MAX_COST_RISE`] ends the solve
+    /// with [`SolveFailureKind::CostJump`]. Default: no-op.
     fn advance(&mut self, _params: &mut [T]) {}
 
     /// The gradient of `calc_cost` at `params` by central finite
@@ -1023,8 +1064,14 @@ pub trait LmProblem<T> {
 
     /// Solve with the given [`LmSolver`] backend, wrapping the
     /// serialize -> optimize -> deserialize round trip: parameters are
-    /// read from the model and the optimized values written back. The
-    /// damping schedule comes from `config.driver` (set it with
+    /// read from the model and the optimized values written back.
+    ///
+    /// A failed solve with a partial result ([`SolveFailure::partial`])
+    /// writes back the partial result's parameters: the model is left where
+    /// the solve stopped, where what broke it shows (a residual that turned
+    /// huge, a NaN). A failure without one leaves the model as it was.
+    ///
+    /// The damping schedule comes from `config.driver` (set it with
     /// [`LmConfig::with_driver`]). A covariance the config asks for
     /// ([`LmConfig::covariance`]) is assembled at the solution and
     /// carried in [`LmResult::covariance`]. For the common backends use
@@ -1038,7 +1085,8 @@ pub trait LmProblem<T> {
         let mut params = Vec::new();
         self.serialize(&mut params);
         let mut ctx = crate::threads::Context::new();
-        let mut result = lm_solve_with_context(&params, solver, self, config, &mut ctx)?;
+        let mut result = lm_solve_with_context(&params, solver, self, config, &mut ctx)
+            .map_err(|f| written_back(f, |x| self.deserialize(x)))?;
         self.deserialize(&result.x);
         finish_covariance(self, config, &mut ctx, solver.solve_analysis(), &mut result);
         Ok(result)
@@ -1322,8 +1370,10 @@ where
 {}
 
 /// Why the Levenberg-Marquardt solver stopped (see [`LmResult::status`]).
-/// Each variant is a distinct exit path in the solve loop.
+/// Each variant is a distinct exit path in the solve loop. New statuses may
+/// be added in a minor release, so a `match` on it needs a `_` arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LmStatus {
     /// Reached a minimum: `patience` consecutive small steps, the
     /// machine-precision noise floor, or a zero starting cost.
@@ -3225,12 +3275,13 @@ fn cost_jumped<T: Float>(best: T, cost: T, abs_precision: T) -> bool {
     cost.is_infinite() || cost - best > rise
 }
 
-/// Log the cost jump that ends the solve.
-fn report_cost_jump<T: Float>(iter: usize, best: T, cost: T) {
-    let (best, cost) = (best.to_f64().unwrap_or(f64::NAN), cost.to_f64().unwrap_or(f64::NAN));
-    error!("arael::lm_solve: after an accepted step the cost of the parameters jumped from {best:e} to {cost:e} at iteration {iter}: \
+/// The failure of a cost that jumped from `lowest` to `cost`, logged.
+fn cost_jump<T: Float>(iter: usize, lowest: T, cost: T) -> SolveFailureKind {
+    let (lowest, cost) = (lowest.to_f64().unwrap_or(f64::NAN), cost.to_f64().unwrap_or(f64::NAN));
+    error!("arael::lm_solve: after an accepted step the cost of the parameters jumped from {lowest:e} to {cost:e} at iteration {iter}: \
             the cost is not continuous there (a residual that turns huge across a threshold, crossed by the step's re-centering) \
-            -- terminating solve with the last accepted parameters");
+            -- terminating solve at these parameters");
+    SolveFailureKind::CostJump { lowest, cost }
 }
 
 /// The gradient test: the Jacobi-scaled gradient's largest entry `gmax` at
@@ -3509,6 +3560,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 timing.setup.get_or_insert_with(SetupTiming::default).add(&setup);
             }
         }
+        // Tested against the lowest cost before this linearization; it ends
+        // the solve with the diagonal checks below. None before the first.
+        let lowest = if first { T::nan() } else { best_cost };
+        let jumped = cost_jumped(best_cost, computed_cost, config.abs_precision);
         if first {
             // The first compute chose the route: say what the solve's GPU
             // does on it, a warning when it is given and not used.
@@ -3553,12 +3608,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // reference left at the trial's cost, when the parameters'
             // cost is above it, rejects every step up to the damping
             // ceiling. A NaN cost, and a cost that jumped above the lowest
-            // so far, end the solve below and are not taken: the cost
-            // reported with the failure stays the accepted trial's.
-            if !computed_cost.is_nan() && !cost_jumped(best_cost, computed_cost, config.abs_precision) {
-                end_cost = computed_cost;
-                best_cost = best_cost.min(end_cost);
-            }
+            // so far, end the solve below, with this cost as the cost of
+            // the parameters it ends at.
+            end_cost = computed_cost;
+            best_cost = best_cost.min(end_cost);
         }
 
         // Constant across every retry at this linearization point, so it is
@@ -3630,14 +3683,13 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // damping ceiling.
             if computed_cost.is_nan() {
                 report_nan_cost(iter);
-                failure = Some(SolveFailureKind::NanCost);
+                failure = Some(SolveFailureKind::NanCost { lowest: lowest.to_f64().unwrap_or(f64::NAN) });
                 break;
             }
             // A cost far above the lowest so far after an accepted step:
             // as a reference it would accept a step far above that cost.
-            if cost_jumped(best_cost, computed_cost, config.abs_precision) {
-                report_cost_jump(iter, best_cost, computed_cost);
-                failure = Some(SolveFailureKind::CostJump);
+            if jumped {
+                failure = Some(cost_jump(iter, lowest, computed_cost));
                 break;
             }
 
@@ -3751,11 +3803,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     // The cost of the parameters the device stands on, as
                     // the host takes it from its own linearizations.
                     let lin_cost = T::from(a.cost).unwrap();
-                    let jumped = cost_jumped(best_cost, lin_cost, config.abs_precision);
-                    if !a.cost.is_nan() && !jumped {
-                        end_cost = lin_cost;
-                        best_cost = best_cost.min(end_cost);
-                    }
+                    let lowest = best_cost;
+                    let jumped = cost_jumped(lowest, lin_cost, config.abs_precision);
+                    end_cost = lin_cost;
+                    best_cost = best_cost.min(end_cost);
                     if let Some((param, fault)) = a.fault {
                         iter -= 1;
                         let value = match fault {
@@ -3771,14 +3822,13 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     if a.cost.is_nan() {
                         iter -= 1;
                         report_nan_cost(iter);
-                        failure = Some(SolveFailureKind::NanCost);
+                        failure = Some(SolveFailureKind::NanCost { lowest: lowest.to_f64().unwrap_or(f64::NAN) });
                         done = true;
                         break;
                     }
                     if jumped {
                         iter -= 1;
-                        report_cost_jump(iter, best_cost, lin_cost);
-                        failure = Some(SolveFailureKind::CostJump);
+                        failure = Some(cost_jump(iter, lowest, lin_cost));
                         done = true;
                         break;
                     }
@@ -4381,7 +4431,8 @@ impl<T: Float, S: LmSolver<T>> LmSession<T, S> {
 
     /// Solve the model through the session: serialize -> optimize ->
     /// deserialize, like [`LmProblem::solve_with`], a covariance the config
-    /// asks for included. The first call runs the full structural analysis;
+    /// asks for included, and a failure's partial result written back the
+    /// same way. The first call runs the full structural analysis;
     /// later calls reuse it (see the type docs for when that is valid).
     pub fn solve<P>(&mut self, model: &mut P, config: &LmConfig<T>) -> SolveResult<T>
     where
@@ -4389,7 +4440,8 @@ impl<T: Float, S: LmSolver<T>> LmSession<T, S> {
     {
         let mut params = Vec::new();
         model.serialize(&mut params);
-        let mut result = self.solve_x0(&params, model, config)?;
+        let mut result = self.solve_x0(&params, model, config)
+            .map_err(|f| written_back(f, |x| model.deserialize(x)))?;
         model.deserialize(&result.x);
         finish_covariance(model, config, &mut self.ctx, self.solver.solve_analysis(), &mut result);
         Ok(result)

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include "result.hpp"
 
@@ -36,6 +37,8 @@ enum class LmStatus : int32_t {
     TimeLimit = 9,
     RetryBudgetExhausted = 10,
     Aborted = 11,
+    /// A status newer than this interface; the result's report names it.
+    Other = 12,
     SolverFailed = -1,
     Panicked = -2,
 };
@@ -72,6 +75,7 @@ inline const char* as_str(LmStatus s) {
         case LmStatus::TimeLimit: return "out of time";
         case LmStatus::RetryBudgetExhausted: return "retry budget exhausted";
         case LmStatus::Aborted: return "aborted";
+        case LmStatus::Other: return "other (a status newer than this interface)";
         case LmStatus::SolverFailed: return "solver failed";
         case LmStatus::Panicked: return "panicked";
     }
@@ -107,13 +111,15 @@ enum class SolveFailureKind : int32_t {
     /// error's message holds the operation and the runtime's message.
     Device = 10,
     /// The cost was NaN with every Gauss-Newton diagonal entry good: a
-    /// residual or its loss evaluated to NaN.
+    /// residual or its loss evaluated to NaN. SolveFailure::lowest holds
+    /// the lowest cost before it.
     NanCost = 11,
     /// After an accepted step the cost jumped (infinite, or far above
     /// the lowest so far): the cost is not continuous there.
+    /// SolveFailure::lowest and ::cost hold the two costs.
     CostJump = 12,
-    /// A failure without a kind of its own; the error's message
-    /// describes it.
+    /// A kind newer than this interface; the error's message describes
+    /// it.
     Other = 13,
 };
 
@@ -150,6 +156,12 @@ struct SolveFailure {
     int64_t block = -1;
     /// SymbolicFactorization: the reduced system, not the whole one.
     bool reduced = false;
+    /// NanCost and CostJump: the lowest cost before the NaN or the jump
+    /// (NaN where not applicable).
+    double lowest = std::numeric_limits<double>::quiet_NaN();
+    /// CostJump: the cost it jumped to, the cost of the parameters the
+    /// solve ended at (NaN where not applicable).
+    double cost = std::numeric_limits<double>::quiet_NaN();
 };
 
 /// The base preset a config starts from; it also supplies the one

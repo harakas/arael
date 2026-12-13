@@ -639,16 +639,16 @@ SolveFailure<T>>`:
 ```rust,ignore
 pub struct SolveFailure<T> {
     pub kind: SolveFailureKind,           // what broke
-    pub partial: Option<Box<LmResult<T>>>, // best accepted state, if any
+    pub partial: Option<Box<LmResult<T>>>, // the state the solve stopped at, if any
 }
 
+#[non_exhaustive]
 pub enum SolveFailureKind {
     Setup(SetupError),  // the linear system could not be built or factored
     DegenerateDiagonal { param: usize, fault: DiagonalFault },
     Device(DeviceFailure),  // a GPU operation failed
-    NanCost,            // the cost was NaN, every diagonal entry good
-    CostJump,           // after an accepted step the cost jumped
-    Other(String),      // a failure without a kind of its own, in words
+    NanCost { lowest: f64 },              // the cost was NaN, every diagonal entry good
+    CostJump { lowest: f64, cost: f64 },  // after an accepted step the cost jumped
 }
 
 pub enum DiagonalFault { Nan, Negative, Zero }
@@ -674,20 +674,16 @@ transient case.
 
 `NanCost` means the cost was NaN while every diagonal entry was good: a
 residual or its loss evaluated to NaN. No step can be compared with it,
-so the solve stops at that linearization and `partial` holds the last
-accepted state.
+so the solve stops at that linearization; `partial.end_cost` is the NaN,
+and `lowest` the lowest cost before it (NaN when the first
+linearization's cost was NaN).
 
 `CostJump` means that after an accepted step the cost at the next
 linearization was infinite, or above the lowest cost so far by more
-than `MAX_COST_RISE` (1%) of it. The cost is not continuous there: a
-residual that is zero on one side of a threshold and huge on the other,
-for example an observation of a point at a camera's plane, crossed when
-the accepted step was re-centered. The solve stops at that
-linearization and `partial` holds the last accepted trial's cost. A
-solve may still start at an infinite cost and step away from it.
-
-`Other` is a failure that has no kind of its own yet; its text says
-what broke.
+than `MAX_COST_RISE` (1%) of it: `lowest` is that lowest cost, `cost`
+the one it jumped to, also `partial.end_cost`. See [Cost
+jumps](#cost-jumps) below. A solve may still start at an infinite cost
+and step away from it.
 
 `Device` means a GPU operation failed: setting the GPU up (a kernel
 compile, an allocation) or a step of the solve (an upload, a launch, a
@@ -697,12 +693,55 @@ not read back after a failure (an accepted step may be half applied), so
 over, which agree with the model's own references. The next solve on the
 same GPU starts afresh.
 
-When the solve broke after accepted steps, `partial` carries a full
-`LmResult` with `status = LmStatus::Aborted` -- the best accepted
-parameters, usable for diagnosis or a `LmConfig::continue_from` restart.
-`into_partial()` consumes the failure and hands it over. `SolveFailure`
+When the solve got past its first assembly, `partial` carries a full
+`LmResult` with `status = LmStatus::Aborted`: the state the solve
+stopped at, the last accepted step's parameters (where the GPU took
+over, after a `Device` failure), with `end_cost` the cost the solve
+computed there. A model's `solve_*` and `LmSession::solve` write these
+parameters into the model, so the model shows what broke the solve;
+a failure without `partial` leaves the model as it was.
+`into_partial()` consumes the failure and hands the result over, for
+diagnosis or a `LmConfig::continue_from` restart. `SolveFailure`
 implements `Display` and `std::error::Error`, so `?` works in
 `main() -> Result<(), Box<dyn Error>>`.
+
+`SolveFailureKind`, `SetupError` and `LmStatus` are `#[non_exhaustive]`:
+a minor release may add to them, so a `match` on one needs a `_` arm.
+
+### Cost jumps
+
+After an accepted step the solver re-centers it: the step is folded
+into references the model keeps (a rotation's reference), and the
+parameter entries are reset. The parameters it then stands on are the
+accepted point up to rounding. A cost with a jump at a threshold can
+still change there: a residual that is zero on one side and huge on the
+other, with the accepted point within rounding of the threshold.
+
+Example: in bundle adjustment an observation of a point behind the
+camera has a zero residual, because the model cannot project it. As
+the camera moves, the point comes to its plane; the projection takes a
+depth above a tiny threshold as projectable, the re-centering rounds
+the depth across it, and the residual is the image coordinate divided
+by a depth near zero. The cost goes from about 1e2 to 1e15, or to inf
+in f32.
+
+A cost taken from such a state would accept any step below it, so the
+solve fails with `CostJump { lowest, cost }`. Nothing is lost: the
+state it stopped at, written into the model, is the last accepted step,
+and only the residual that jumped reads differently there. A rise
+under `MAX_COST_RISE` is rounding and the solve goes on.
+
+What to do:
+
+- Find the residual that jumped at the returned state, remove or fix
+  its observation, and solve again. A `#[arael(root, jacobian)]` root's
+  `calc_jacobian` lists every residual, and `calc_cost_table` the cost
+  of each labelled constraint group.
+- Keep such data out before the solve: drop observations of points
+  behind or near the camera plane.
+- In the model, avoid a residual that is zero on one side of a
+  threshold and huge on the other; at least keep the threshold well
+  above rounding, relative to the size of the quantity it tests.
 
 ## Validation -- `model.validate()`
 

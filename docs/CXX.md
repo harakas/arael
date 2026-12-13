@@ -387,17 +387,21 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   max_iters or the time limit is Ok-side but not a success.
 - Failures: a solve failure comes back as
   `Err(SolveError{status, message, partial, failure})` (Rust's
-  `SolveFailure`). `partial` holds the best accepted state when the
-  solve got past its first assembly, usable for diagnosis (its report
-  renders like any result). `failure` is the structured cause:
+  `SolveFailure`). `partial` holds the state the solve stopped at when
+  it got past its first assembly, usable for diagnosis (its report
+  renders like any result), and the model holds its parameters.
+  `failure` is the structured cause:
   `SolveFailureKind` (Rust's, with the setup error's data flattened
   in) plus the indices a caller can act on -- the offending parameter
   for `UnconstrainedParameter` / `DegenerateDiagonal` with its
   `DiagonalFault`, row/col/kd for `BandOverflow`, and so on; -1 where
-  not applicable. `NanCost` is a NaN cost with no bad diagonal entry,
+  not applicable. `NanCost` is a NaN cost with no bad diagonal entry
+  (`lowest` holds the lowest cost before it),
   `CostJump` a cost that jumped after an accepted step (the cost is not
-  continuous there), and `Other` a failure without a kind of its own,
-  described by the message. A caught Rust panic (a stale ref, an unguarded
+  continuous there; `lowest` and `cost` hold the two costs, see
+  [Cost jumps](SOLVERS.md#cost-jumps)), and `Other` a kind newer than
+  this interface, described by the message; `LmStatus::Other` is the
+  same for a status. A caught Rust panic (a stale ref, an unguarded
   Option read, a bad options tag) throws `arael::PanicError` with the
   panic text; the model's parameters are unchanged and a session in
   use was invalidated. `validate()` returns the diagnostic text (""

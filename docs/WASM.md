@@ -174,8 +174,11 @@ r.steps();        // the per-attempt timeline, empty without gatherTiming
 
 `solveDense(cfg)`, `solveSparse(cfg, opts?)` and `solveBand(kd, cfg)`
 return an `LmResult` for every healthy termination and throw an `Error`
-carrying the failure's message otherwise. A Rust panic is fatal to the
-WebAssembly instance and is printed to the console first.
+carrying the failure's message otherwise; when the solve got past its
+first assembly, the model holds the parameters it stopped at ([Solve
+failures](SOLVERS.md#solve-failures)). `LmStatus.Other` is a status
+newer than this interface; `statusName` names it. A Rust panic is fatal
+to the WebAssembly instance and is printed to the console first.
 
 `LmSession` keeps a backend and what it learns about the problem's
 structure, so every solve after the first skips the analysis:

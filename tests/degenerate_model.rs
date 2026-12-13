@@ -320,3 +320,62 @@ fn unconstrained_parameter_is_a_setup_failure_through_solve() {
         SolveFailureKind::Setup(SetupError::UnconstrainedParameter { param: 1 }));
     assert!(e.partial.is_none(), "nothing ran");
 }
+
+// A failed model solve writes the state it stopped at into the model: the
+// parameters of its last accepted step, where what broke it shows.
+
+/// `y` is held at 1 only while `x` is under 1.5; the other residual pulls
+/// `x` to 2. The first step takes `x` past 1.5, so at the next
+/// linearization `y` has no curvature and the solve fails there.
+#[arael::model]
+#[arael(root)]
+#[arael(constraint(hb, {
+    [gate.x - 2.0, branch(1.5 - gate.x, gate.y - 1.0, 0.0)]
+}))]
+struct Gate {
+    x: Param<f64>,
+    y: Param<f64>,
+    hb: SelfBlock<Gate>,
+}
+
+fn gate() -> Gate {
+    Gate { x: Param::new(0.0), y: Param::new(0.0), hb: SelfBlock::new() }
+}
+
+fn check_written_back(e: simple_lm::SolveFailure<f64>, gate: &Gate) {
+    assert_eq!(e.kind, SolveFailureKind::DegenerateDiagonal { param: 1, fault: DiagonalFault::Zero });
+    let partial = e.into_partial().expect("the accepted step");
+    assert_eq!(partial.accepted_iterations, 1);
+    assert!(partial.x[0] > 1.5 && partial.x[1] > 0.5, "stopped at {:?}", partial.x);
+    assert_eq!((gate.x.value, gate.y.value), (partial.x[0], partial.x[1]));
+}
+
+#[test]
+fn a_failed_model_solve_leaves_the_model_where_it_stopped() {
+    let _g = SINK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut dense = gate();
+    let e = dense.solve_dense(&LmConfig::default()).expect_err("a zero diagonal");
+    check_written_back(e, &dense);
+
+    let mut sparse = gate();
+    let e = sparse.solve_sparse(&LmConfig::default()).expect_err("a zero diagonal");
+    check_written_back(e, &sparse);
+
+    let mut session = simple_lm::LmSession::new(simple_lm::SparseFaer::<f64>::default());
+    let mut through_session = gate();
+    let e = session.solve(&mut through_session, &LmConfig::default()).expect_err("a zero diagonal");
+    check_written_back(e, &through_session);
+}
+
+/// A failure before any step leaves the model as it was.
+#[test]
+fn a_model_solve_that_failed_before_a_step_leaves_the_model_as_it_was() {
+    let _g = SINK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    // Past 1.5 from the start: `y` has no curvature at the first
+    // linearization.
+    let mut g = Gate { x: Param::new(1.8), y: Param::new(0.0), hb: SelfBlock::new() };
+    let e = g.solve_dense(&LmConfig::default()).expect_err("a zero diagonal");
+    assert_eq!(e.kind, SolveFailureKind::DegenerateDiagonal { param: 1, fault: DiagonalFault::Zero });
+    assert_eq!(e.partial.as_ref().map(|p| p.iterations), Some(0));
+    assert_eq!((g.x.value, g.y.value), (1.8, 0.0));
+}

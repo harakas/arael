@@ -141,6 +141,8 @@ fn status_code(s: &LmStatus) -> i32 {
         LmStatus::TimeLimit => 9,
         LmStatus::RetryBudgetExhausted => 10,
         LmStatus::Aborted => 11,
+        // A status newer than this interface; the report names it.
+        _ => 12,
     }
 }
 
@@ -160,7 +162,8 @@ pub struct CSolveFailure {
     /// 7 IterativeSchurWithoutReduction, 8 SolverUnavailable,
     /// 9 DegenerateDiagonal, 10 Device (the operation and the runtime's
     /// message in the last error's text), 11 NanCost, 12 CostJump,
-    /// 13 Other (the description in the last error's text).
+    /// 13 Other (a kind newer than this interface; the last error's text
+    /// describes it).
     pub kind: i32,
     /// DegenerateDiagonal: 0 Nan, 1 Negative, 2 Zero.
     pub fault: i32,
@@ -177,13 +180,17 @@ pub struct CSolveFailure {
     pub block: i64,
     /// SymbolicFactorization: the reduced system, not the whole one.
     pub reduced: bool,
+    /// NanCost and CostJump: the lowest cost before the NaN or the jump;
+    /// CostJump: the cost it jumped to (NaN where not applicable).
+    pub lowest: f64,
+    pub cost: f64,
 }
 
 impl Default for CSolveFailure {
     fn default() -> Self {
         CSolveFailure {
             kind: 0, fault: -1, param: -1, row: -1, col: -1,
-            kd: -1, block: -1, reduced: false,
+            kd: -1, block: -1, reduced: false, lowest: f64::NAN, cost: f64::NAN,
         }
     }
 }
@@ -220,6 +227,8 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {
             E::BadMarginalizeSet => c.kind = 6,
             E::IterativeSchurWithoutReduction => c.kind = 7,
             E::SolverUnavailable { .. } => c.kind = 8,
+            // An error newer than this interface; the text describes it.
+            _ => c.kind = 13,
         },
         K::DegenerateDiagonal { param, fault } => {
             c.kind = 9;
@@ -231,9 +240,17 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {
             };
         }
         K::Device(_) => c.kind = 10,
-        K::NanCost => c.kind = 11,
-        K::CostJump => c.kind = 12,
-        K::Other(_) => c.kind = 13,
+        K::NanCost { lowest } => {
+            c.kind = 11;
+            c.lowest = *lowest;
+        }
+        K::CostJump { lowest, cost } => {
+            c.kind = 12;
+            c.lowest = *lowest;
+            c.cost = *cost;
+        }
+        // A kind newer than this interface; the text describes it.
+        _ => c.kind = 13,
     }
     c
 }
@@ -2803,6 +2820,8 @@ fn status_code(s: &LmStatus) -> i32 {
         LmStatus::TimeLimit => 9,
         LmStatus::RetryBudgetExhausted => 10,
         LmStatus::Aborted => 11,
+        // A status newer than this interface; the report names it.
+        _ => 12,
     }
 }
 
@@ -2822,7 +2841,8 @@ pub struct CSolveFailure {
     /// 7 IterativeSchurWithoutReduction, 8 SolverUnavailable,
     /// 9 DegenerateDiagonal, 10 Device (the operation and the runtime's
     /// message in the last error's text), 11 NanCost, 12 CostJump,
-    /// 13 Other (the description in the last error's text).
+    /// 13 Other (a kind newer than this interface; the last error's text
+    /// describes it).
     pub kind: i32,
     /// DegenerateDiagonal: 0 Nan, 1 Negative, 2 Zero.
     pub fault: i32,
@@ -2839,13 +2859,17 @@ pub struct CSolveFailure {
     pub block: i64,
     /// SymbolicFactorization: the reduced system, not the whole one.
     pub reduced: bool,
+    /// NanCost and CostJump: the lowest cost before the NaN or the jump;
+    /// CostJump: the cost it jumped to (NaN where not applicable).
+    pub lowest: f64,
+    pub cost: f64,
 }
 
 impl Default for CSolveFailure {
     fn default() -> Self {
         CSolveFailure {
             kind: 0, fault: -1, param: -1, row: -1, col: -1,
-            kd: -1, block: -1, reduced: false,
+            kd: -1, block: -1, reduced: false, lowest: f64::NAN, cost: f64::NAN,
         }
     }
 }
@@ -2882,6 +2906,8 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {
             E::BadMarginalizeSet => c.kind = 6,
             E::IterativeSchurWithoutReduction => c.kind = 7,
             E::SolverUnavailable { .. } => c.kind = 8,
+            // An error newer than this interface; the text describes it.
+            _ => c.kind = 13,
         },
         K::DegenerateDiagonal { param, fault } => {
             c.kind = 9;
@@ -2893,9 +2919,17 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {
             };
         }
         K::Device(_) => c.kind = 10,
-        K::NanCost => c.kind = 11,
-        K::CostJump => c.kind = 12,
-        K::Other(_) => c.kind = 13,
+        K::NanCost { lowest } => {
+            c.kind = 11;
+            c.lowest = *lowest;
+        }
+        K::CostJump { lowest, cost } => {
+            c.kind = 12;
+            c.lowest = *lowest;
+            c.cost = *cost;
+        }
+        // A kind newer than this interface; the text describes it.
+        _ => c.kind = 13,
     }
     c
 }

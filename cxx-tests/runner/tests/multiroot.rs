@@ -25,6 +25,7 @@ fn code(s: &LmStatus) -> f64 {
         LmStatus::TimeLimit => 9,
         LmStatus::RetryBudgetExhausted => 10,
         LmStatus::Aborted => 11,
+        _ => 12,
     }) as f64
 }
 

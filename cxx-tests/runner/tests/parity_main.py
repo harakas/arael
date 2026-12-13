@@ -708,6 +708,7 @@ try:
     pi("bad_kind", -99)
     pi("bad_fault", -99)
     pi("bad_param", -99)
+    pi("bad_costs_nan", 0)
 except AraelError as e:
     pi("bad_status", e.status)
     pi("bad_has_error", 1 if len(e.message) > 0 else 0)
@@ -716,6 +717,10 @@ except AraelError as e:
     pi("bad_kind", e.failure.kind if e.failure else -99)
     pi("bad_fault", e.failure.fault if e.failure else -99)
     pi("bad_param", e.failure.param if e.failure else -99)
+    # The two COST_JUMP costs, NaN for any other kind: the fields after
+    # `reduced` line up with the shim's.
+    pi("bad_costs_nan", 1 if e.failure and math.isnan(e.failure.lowest)
+       and math.isnan(e.failure.cost) else 0)
 
 # A wrapper is keyed, not a cached pointer: growing the collection past its
 # capacity must not leave an earlier wrapper reading the old buffer. Checked

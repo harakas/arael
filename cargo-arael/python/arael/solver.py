@@ -46,6 +46,7 @@ class LmStatus(enum.IntEnum):
     TIME_LIMIT = 9
     RETRY_BUDGET_EXHAUSTED = 10
     ABORTED = 11
+    OTHER = 12  # a status newer than this interface; the report names it
     SOLVER_FAILED = -1
     PANICKED = -2
 
@@ -77,6 +78,7 @@ _STATUS_STR = {
     LmStatus.TIME_LIMIT: "out of time",
     LmStatus.RETRY_BUDGET_EXHAUSTED: "retry budget exhausted",
     LmStatus.ABORTED: "aborted",
+    LmStatus.OTHER: "other (a status newer than this interface)",
     LmStatus.SOLVER_FAILED: "solver failed",
     LmStatus.PANICKED: "panicked",
 }
@@ -179,10 +181,12 @@ class SolveFailureKind(enum.IntEnum):
         solve; the error's message holds the operation and the
         runtime's message.
     NAN_COST: the cost was NaN with every Gauss-Newton diagonal entry
-        good: a residual or its loss evaluated to NaN.
+        good: a residual or its loss evaluated to NaN. SolveFailure.lowest
+        holds the lowest cost before it.
     COST_JUMP: after an accepted step the cost jumped (infinite, or far
         above the lowest so far): the cost is not continuous there.
-    OTHER: a failure without a kind of its own; the error's message
+        SolveFailure.lowest and .cost hold the two costs.
+    OTHER: a kind newer than this interface; the error's message
         describes it.
     """
     NONE = 0
@@ -216,12 +220,12 @@ class SolveFailure(ctypes.Structure):
     """The structured failure behind AraelError.failure: the kind and
     the indices a caller can act on (-1 where not applicable). param
     is the scalar parameter index (UNCONSTRAINED_PARAMETER,
-    DEGENERATE_DIAGONAL); row/col
-    the element (BAND_OVERFLOW) or
+    DEGENERATE_DIAGONAL); row/col the element (BAND_OVERFLOW) or
     block (COUPLED_MARGINALIZATION) position; kd the declared
     half-bandwidth; block the marginalization block index; reduced
     whether the failed symbolic factorization was of the reduced
-    system."""
+    system; lowest the lowest cost before a NAN_COST or a COST_JUMP and
+    cost the cost a COST_JUMP jumped to (NaN where not applicable)."""
     _fields_ = [
         ("kind", ctypes.c_int32),
         ("fault", ctypes.c_int32),
@@ -231,6 +235,8 @@ class SolveFailure(ctypes.Structure):
         ("kd", ctypes.c_int64),
         ("block", ctypes.c_int64),
         ("reduced", ctypes.c_bool),
+        ("lowest", ctypes.c_double),
+        ("cost", ctypes.c_double),
     ]
 
 

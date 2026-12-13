@@ -192,14 +192,21 @@ impl LmProblem<f64> for BadCost {
 }
 impl LmProblemInternals<f64> for BadCost {}
 
-const NAN_COST: SolveFailureKind = SolveFailureKind::NanCost;
+/// The lowest cost of a [`SolveFailureKind::NanCost`].
+fn nan_lowest(kind: &SolveFailureKind) -> f64 {
+    match kind {
+        SolveFailureKind::NanCost { lowest } => *lowest,
+        other => panic!("not a NaN cost: {other:?}"),
+    }
+}
 
 #[test]
 fn a_nan_cost_at_the_start_fails_the_solve_before_any_attempt() {
     let mut problem = BadCost::new(1);
     let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
         .expect_err("a NaN cost");
-    assert_eq!(failure.kind, NAN_COST);
+    // No cost before it.
+    assert!(nan_lowest(&failure.kind).is_nan());
     assert!(failure.partial.is_none());
     assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (nothing ran)");
     assert_eq!((problem.linearizations, problem.cost_calls), (1, 0));
@@ -210,16 +217,19 @@ fn a_nan_cost_after_an_accepted_step_fails_the_solve_with_the_step_kept() {
     let mut problem = BadCost::new(2);
     let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
         .expect_err("a NaN cost");
-    assert_eq!(failure.kind, NAN_COST);
-    assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (after 1 accepted steps)");
+    let lowest = nan_lowest(&failure.kind);
+    assert_eq!(failure.to_string(),
+               format!("the cost went NaN after a lowest cost of {lowest:e} (poisoned assembly) (after 1 accepted steps)"));
     // No attempt from the NaN linearization.
     assert_eq!((problem.linearizations, problem.cost_calls), (2, 1));
     let partial = failure.into_partial().expect("the accepted step");
     assert_eq!(partial.status, LmStatus::Aborted);
     assert_eq!(partial.accepted_iterations, 1);
-    // The accepted trial's cost and parameters, not the NaN.
-    assert_eq!(partial.end_cost, problem.cost(partial.x[0]));
-    assert!(partial.end_cost < partial.start_cost, "{} -> {}", partial.start_cost, partial.end_cost);
+    // The accepted step's parameters, with the cost the solve computed
+    // there: the NaN. The lowest cost is the accepted trial's.
+    assert_eq!(lowest, problem.cost(partial.x[0]));
+    assert!(lowest < partial.start_cost, "{} -> {lowest}", partial.start_cost);
+    assert!(partial.end_cost.is_nan(), "end cost {}", partial.end_cost);
 }
 
 #[test]
@@ -376,14 +386,16 @@ fn a_nan_cost_read_back_from_the_device_fails_the_solve_with_the_step_kept() {
     let mut solver = FakeDeviceSolver::new(1, 0.0);
     let failure = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &LmConfig::<f64>::default())
         .expect_err("a NaN cost");
-    assert_eq!(failure.kind, NAN_COST);
+    let lowest = nan_lowest(&failure.kind);
     assert_eq!(solver.device.linearizations, 1);
     let partial = failure.into_partial().expect("the accepted step");
     assert_eq!(partial.status, LmStatus::Aborted);
     assert_eq!((partial.iterations, partial.accepted_iterations), (1, 1));
-    // The accepted trial's cost and parameters, not the NaN.
+    // The device's parameters, with the cost it read back there: the NaN.
+    // The lowest cost is the accepted trial's.
     assert_eq!(partial.x[0], solver.device.x);
-    assert_eq!(partial.end_cost, quadratic(partial.x[0]));
+    assert!(partial.end_cost.is_nan(), "end cost {}", partial.end_cost);
+    assert_eq!(lowest, quadratic(partial.x[0]));
 }
 
 #[test]
@@ -392,13 +404,14 @@ fn an_infinite_cost_read_back_from_the_device_fails_the_solve_with_the_step_kept
     solver.device.bad_cost = f64::INFINITY;
     let failure = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &LmConfig::<f64>::default())
         .expect_err("a cost jump");
-    assert_eq!(failure.kind, SolveFailureKind::CostJump);
-    let partial = failure.into_partial().expect("the accepted step");
+    let partial = failure.partial.as_deref().expect("the accepted step");
     assert_eq!(partial.status, LmStatus::Aborted);
     assert_eq!((partial.iterations, partial.accepted_iterations), (1, 1));
-    // The accepted trial's cost and parameters, not the infinite cost.
+    // The device's parameters, with the cost it read back there; the
+    // accepted trial's cost is the lowest.
     assert_eq!(partial.x[0], solver.device.x);
-    assert_eq!(partial.end_cost, quadratic(partial.x[0]));
+    assert_eq!(partial.end_cost, f64::INFINITY);
+    assert_eq!(failure.kind, SolveFailureKind::CostJump { lowest: quadratic(partial.x[0]), cost: f64::INFINITY });
 }
 
 #[test]
@@ -462,23 +475,34 @@ macro_rules! cliff {
 cliff!(f32);
 cliff!(f64);
 
+/// The lowest and the jumped cost of a [`SolveFailureKind::CostJump`].
+fn jump_costs(kind: &SolveFailureKind) -> (f64, f64) {
+    match kind {
+        SolveFailureKind::CostJump { lowest, cost } => (*lowest, *cost),
+        other => panic!("not a cost jump: {other:?}"),
+    }
+}
+
 /// A linearization's cost that jumped after an accepted step ends the
-/// solve with [`SolveFailureKind::CostJump`]: no step is taken against it,
-/// and the partial result keeps the last accepted trial's cost, under the
-/// cliff. f32: the linearization's cost is inf while the trials beyond the
-/// cliff are finite.
+/// solve with [`SolveFailureKind::CostJump`]: no step is taken against it.
+/// The partial result is the state across the cliff, with the cost the
+/// linearization computed there; the failure has the lowest cost, the last
+/// accepted trial's, under the cliff. f32: the linearization's cost is inf
+/// while the trials beyond the cliff are finite.
 #[test]
 fn f32_an_infinite_cost_after_an_accepted_step_fails_the_solve() {
     let mut problem = Cliff::<f32> { cliff: 1.5, reach: 0.05, trial_jump: 87.5, lin_jump: f32::INFINITY, crossed: false };
     let failure = simple_lm::lm_solve(&[0.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f32>::default())
         .expect_err("a cost jump");
     assert!(problem.crossed, "the solve never came within reach of the cliff");
-    assert_eq!(failure.kind, SolveFailureKind::CostJump);
+    let (lowest, cost) = jump_costs(&failure.kind);
     let partial = failure.into_partial().expect("the accepted steps");
     assert_eq!(partial.status, LmStatus::Aborted);
+    assert_eq!(partial.x[0], 1.5);
+    assert_eq!((cost, partial.end_cost), (f64::INFINITY, f32::INFINITY));
     // The last accepted trial was under the cliff, within reach of it.
-    assert!(partial.end_cost <= 1.0 + 0.55 * 0.55 && partial.end_cost < partial.start_cost,
-            "cost {} -> {}", partial.start_cost, partial.end_cost);
+    assert!(lowest <= 1.0 + 0.55 * 0.55 && lowest < partial.start_cost as f64,
+            "cost {} -> {lowest}", partial.start_cost);
 }
 
 /// The same in f64 with a finite jump, the same in the trials and in the
@@ -489,13 +513,16 @@ fn f64_a_cost_jump_after_an_accepted_step_fails_the_solve() {
     let failure = simple_lm::lm_solve(&[0.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
         .expect_err("a cost jump");
     assert!(problem.crossed, "the solve never came within reach of the cliff");
-    assert_eq!(failure.kind, SolveFailureKind::CostJump);
+    let (lowest, cost) = jump_costs(&failure.kind);
     assert_eq!(failure.to_string(), format!(
-        "the cost jumped after an accepted step (the cost is not continuous there) (after {} accepted steps)",
+        "the cost jumped from {lowest:e} to {cost:e} after an accepted step (the cost is not continuous there) \
+         (after {} accepted steps)",
         failure.partial.as_ref().unwrap().accepted_iterations));
     let partial = failure.into_partial().expect("the accepted steps");
-    assert!(partial.end_cost <= 1.0 + 0.55 * 0.55 && partial.end_cost < partial.start_cost,
-            "cost {} -> {}", partial.start_cost, partial.end_cost);
+    assert_eq!(partial.x[0], 1.5);
+    assert_eq!(cost, 1.0 + 0.25 + 1e10);
+    assert_eq!(partial.end_cost, cost);
+    assert!(lowest <= 1.0 + 0.55 * 0.55 && lowest < partial.start_cost, "cost {} -> {lowest}", partial.start_cost);
 }
 
 /// A re-centering rise under [`simple_lm::MAX_COST_RISE`] is followed: the
@@ -511,16 +538,20 @@ fn a_rise_under_the_jump_limit_is_followed() {
     assert!((r.x[0] - 1.0).abs() < 1e-6, "ended at {}", r.x[0]);
 }
 
-/// A re-centering rise over [`simple_lm::MAX_COST_RISE`] ends the solve,
-/// with the accepted trial's parameters' cost kept: twice the limit.
+/// A re-centering rise over [`simple_lm::MAX_COST_RISE`] ends the solve:
+/// twice the limit, from the minimum's cost 1000.
 #[test]
 fn a_rise_over_the_jump_limit_fails_the_solve() {
     let nudge = (2.0 * simple_lm::MAX_COST_RISE * 1000.0).sqrt();
     let mut problem = Nudged::<f64> { nudge, advanced: false, every: false };
     let failure = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &LmConfig::<f64>::default())
         .expect_err("a cost jump");
-    assert_eq!(failure.kind, SolveFailureKind::CostJump);
+    let (lowest, cost) = jump_costs(&failure.kind);
+    assert!((lowest - 1000.0).abs() < 1e-6, "lowest {lowest}");
     let partial = failure.into_partial().expect("the accepted step");
     assert_eq!(partial.accepted_iterations, 1);
-    assert!((partial.end_cost - 1000.0).abs() < 1e-6, "ended at {}", partial.end_cost);
+    // The cost at the nudged parameters, twice the limit up.
+    assert_eq!(cost, quadratic(partial.x[0]));
+    assert!((cost - lowest - 2.0 * simple_lm::MAX_COST_RISE * 1000.0).abs() < 0.01, "jumped to {cost}");
+    assert_eq!(partial.end_cost, cost);
 }

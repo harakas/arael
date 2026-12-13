@@ -373,6 +373,8 @@ fn status_code(s: &LmStatus) -> i32 {
         LmStatus::TimeLimit => 9,
         LmStatus::RetryBudgetExhausted => 10,
         LmStatus::Aborted => 11,
+        // A status newer than this interface; `statusName` names it.
+        _ => 12,
     }
 }
 
@@ -1102,6 +1104,9 @@ pub enum JsLmStatus {
     ParameterTolerance = 4, PredictedReduction = 5, LambdaCeiling = 6,
     DriverTerminated = 7, ObserverTerminated = 8, TimeLimit = 9,
     RetryBudgetExhausted = 10, Aborted = 11,
+    /// A status newer than this interface; the result's `statusName`
+    /// names it.
+    Other = 12,
 }
 
 /// How the reduced system was ordered (the plan's `ordering`).
@@ -1272,7 +1277,8 @@ impl DecaySparseOptions {
 /// CostThreshold, 2 MaxIterations, 3 GradientTolerance, 4
 /// ParameterTolerance, 5 PredictedReduction, 6 LambdaCeiling, 7
 /// DriverTerminated, 8 ObserverTerminated, 9 TimeLimit, 10
-/// RetryBudgetExhausted, 11 Aborted); `statusName` spells it.
+/// RetryBudgetExhausted, 11 Aborted, 12 Other: a status newer than this
+/// interface); `statusName` spells it.
 #[wasm_bindgen]
 pub struct DecayLmResult {
     r: arael::simple_lm::LmResult<f32>,
@@ -2036,6 +2042,9 @@ pub enum JsLmStatus {
     ParameterTolerance = 4, PredictedReduction = 5, LambdaCeiling = 6,
     DriverTerminated = 7, ObserverTerminated = 8, TimeLimit = 9,
     RetryBudgetExhausted = 10, Aborted = 11,
+    /// A status newer than this interface; the result's `statusName`
+    /// names it.
+    Other = 12,
 }
 
 /// How the reduced system was ordered (the plan's `ordering`).
@@ -2206,7 +2215,8 @@ impl LineSparseOptions {
 /// CostThreshold, 2 MaxIterations, 3 GradientTolerance, 4
 /// ParameterTolerance, 5 PredictedReduction, 6 LambdaCeiling, 7
 /// DriverTerminated, 8 ObserverTerminated, 9 TimeLimit, 10
-/// RetryBudgetExhausted, 11 Aborted); `statusName` spells it.
+/// RetryBudgetExhausted, 11 Aborted, 12 Other: a status newer than this
+/// interface); `statusName` spells it.
 #[wasm_bindgen]
 pub struct LineLmResult {
     r: arael::simple_lm::LmResult<f64>,
