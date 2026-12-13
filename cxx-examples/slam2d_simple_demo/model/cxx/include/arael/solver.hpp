@@ -106,6 +106,15 @@ enum class SolveFailureKind : int32_t {
     /// A GPU operation failed, in the setup or a step of the solve; the
     /// error's message holds the operation and the runtime's message.
     Device = 10,
+    /// The cost was NaN with every Gauss-Newton diagonal entry good: a
+    /// residual or its loss evaluated to NaN.
+    NanCost = 11,
+    /// After an accepted step the cost jumped (infinite, or far above
+    /// the lowest so far): the cost is not continuous there.
+    CostJump = 12,
+    /// A failure without a kind of its own; the error's message
+    /// describes it.
+    Other = 13,
 };
 
 /// How a Gauss-Newton diagonal entry was bad (DegenerateDiagonal).
@@ -128,8 +137,7 @@ struct SolveFailure {
     /// DegenerateDiagonal only.
     DiagonalFault fault = DiagonalFault::None;
     /// Scalar parameter index (UnconstrainedParameter,
-    /// DegenerateDiagonal). -1 with DegenerateDiagonal and fault Nan: the
-    /// cost is NaN and no diagonal entry is at fault.
+    /// DegenerateDiagonal).
     int64_t param = -1;
     /// Element row (BandOverflow) or block row (CoupledMarginalization).
     int64_t row = -1;

@@ -646,6 +646,9 @@ pub enum SolveFailureKind {
     Setup(SetupError),  // the linear system could not be built or factored
     DegenerateDiagonal { param: usize, fault: DiagonalFault },
     Device(DeviceFailure),  // a GPU operation failed
+    NanCost,            // the cost was NaN, every diagonal entry good
+    CostJump,           // after an accepted step the cost jumped
+    Other(String),      // a failure without a kind of its own, in words
 }
 
 pub enum DiagonalFault { Nan, Negative, Zero }
@@ -667,10 +670,24 @@ went bad at the current iterate: `Nan` and `Negative` mean the assembly
 is poisoned (the diagonal is a sum of squares, so neither can happen in
 healthy arithmetic); `Zero` means no constraint curvature reaches the
 parameter -- see `LmConfig::min_diagonal` for damping through the
-transient case. With `param` equal to `SolveFailureKind::NO_PARAM` and
-`fault` `Nan`, the cost is NaN while every diagonal entry is good; no
-step can be compared with it, so the solve stops at that linearization
-and `partial` holds the last accepted state.
+transient case.
+
+`NanCost` means the cost was NaN while every diagonal entry was good: a
+residual or its loss evaluated to NaN. No step can be compared with it,
+so the solve stops at that linearization and `partial` holds the last
+accepted state.
+
+`CostJump` means that after an accepted step the cost at the next
+linearization was infinite, or above the lowest cost so far by more
+than `MAX_COST_RISE` (1%) of it. The cost is not continuous there: a
+residual that is zero on one side of a threshold and huge on the other,
+for example an observation of a point at a camera's plane, crossed when
+the accepted step was re-centered. The solve stops at that
+linearization and `partial` holds the last accepted trial's cost. A
+solve may still start at an infinite cost and step away from it.
+
+`Other` is a failure that has no kind of its own yet; its text says
+what broke.
 
 `Device` means a GPU operation failed: setting the GPU up (a kernel
 compile, an allocation) or a step of the solve (an upload, a launch, a

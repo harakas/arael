@@ -603,13 +603,8 @@ pub enum SolveFailureKind {
     Setup(SetupError),
     /// A parameter's Gauss-Newton Hessian diagonal went bad -- the system
     /// is degenerate at the current iterate.
-    ///
-    /// Also a cost that is NaN while every diagonal entry is good: `param`
-    /// is then [`NO_PARAM`](Self::NO_PARAM) and `fault` is
-    /// [`DiagonalFault::Nan`].
     DegenerateDiagonal {
-        /// Scalar index of the offending parameter, or
-        /// [`NO_PARAM`](Self::NO_PARAM).
+        /// Scalar index of the offending parameter.
         param: usize,
         /// How its diagonal was bad.
         fault: DiagonalFault,
@@ -617,26 +612,35 @@ pub enum SolveFailureKind {
     /// A GPU operation failed: its setup (a compile, an allocation) or a
     /// step of the solve on it.
     Device(DeviceFailure),
-}
-
-impl SolveFailureKind {
-    /// The `param` of a [`DegenerateDiagonal`](Self::DegenerateDiagonal)
-    /// that names no parameter: the cost is NaN and no diagonal entry is
-    /// at fault.
+    /// The cost at a linearization was NaN while every Hessian diagonal
+    /// entry was good: a residual or its loss evaluated to NaN.
+    NanCost,
+    /// After an accepted step, the cost at the next linearization was
+    /// infinite or above the lowest cost so far by more than
+    /// [`MAX_COST_RISE`] of it. The cost is not continuous there: a
+    /// residual that is zero on one side of a threshold and huge on the
+    /// other (an observation of a point at a camera's plane), crossed by
+    /// the re-centering of the accepted step. No step from such a
+    /// linearization is accepted.
+    CostJump,
+    /// A failure without a kind of its own: what broke, in words.
     ///
     /// ```
-    /// use arael::simple_lm::{DiagonalFault, SolveFailure, SolveFailureKind};
+    /// use arael::simple_lm::{SolveFailure, SolveFailureKind};
     /// let failure = SolveFailure::<f64> {
-    ///     kind: SolveFailureKind::DegenerateDiagonal {
-    ///         param: SolveFailureKind::NO_PARAM,
-    ///         fault: DiagonalFault::Nan,
-    ///     },
+    ///     kind: SolveFailureKind::Other("the step left the manifold".to_string()),
     ///     partial: None,
     /// };
-    /// assert_eq!(failure.to_string(), "the cost is NaN (poisoned assembly) (nothing ran)");
+    /// assert_eq!(failure.to_string(), "the step left the manifold (nothing ran)");
     /// ```
-    pub const NO_PARAM: usize = usize::MAX;
+    Other(String),
 }
+
+/// The rise of a linearization's cost over the lowest cost so far, as a
+/// fraction of that cost, above which the solve ends with
+/// [`SolveFailureKind::CostJump`]. The re-centering of an accepted step
+/// moves the cost by rounding only: parts per million in f32.
+pub const MAX_COST_RISE: f64 = 1e-2;
 
 impl From<SetupError> for SolveFailureKind {
     fn from(e: SetupError) -> Self {
@@ -700,9 +704,11 @@ impl<T> std::fmt::Display for SolveFailure<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             SolveFailureKind::Setup(e) => write!(f, "solve setup failed: {}", e)?,
-            SolveFailureKind::DegenerateDiagonal { param: SolveFailureKind::NO_PARAM, fault: DiagonalFault::Nan } => {
-                write!(f, "the cost is NaN (poisoned assembly)")?;
+            SolveFailureKind::NanCost => write!(f, "the cost is NaN (poisoned assembly)")?,
+            SolveFailureKind::CostJump => {
+                write!(f, "the cost jumped after an accepted step (the cost is not continuous there)")?;
             }
+            SolveFailureKind::Other(what) => write!(f, "{what}")?,
             SolveFailureKind::DegenerateDiagonal { param, fault } => {
                 let why = match fault {
                     DiagonalFault::Nan => "NaN (poisoned assembly)",
@@ -3207,6 +3213,26 @@ fn report_nan_cost(iter: usize) {
             the assembly is poisoned (a residual or its loss went NaN) -- terminating solve");
 }
 
+/// Whether a linearization's `cost` jumped above `best`, the lowest cost
+/// so far: it is infinite, or above `best` by more than [`MAX_COST_RISE`]
+/// of it plus `abs_precision`. Never while `best` is not finite: a solve
+/// may start at an infinite cost and step away from it.
+fn cost_jumped<T: Float>(best: T, cost: T, abs_precision: T) -> bool {
+    if !best.is_finite() || cost.is_nan() {
+        return false;
+    }
+    let rise = T::from(MAX_COST_RISE).unwrap() * best.abs() + abs_precision;
+    cost.is_infinite() || cost - best > rise
+}
+
+/// Log the cost jump that ends the solve.
+fn report_cost_jump<T: Float>(iter: usize, best: T, cost: T) {
+    let (best, cost) = (best.to_f64().unwrap_or(f64::NAN), cost.to_f64().unwrap_or(f64::NAN));
+    error!("arael::lm_solve: after an accepted step the cost of the parameters jumped from {best:e} to {cost:e} at iteration {iter}: \
+            the cost is not continuous there (a residual that turns huge across a threshold, crossed by the step's re-centering) \
+            -- terminating solve with the last accepted parameters");
+}
+
 /// The gradient test: the Jacobi-scaled gradient's largest entry `gmax` at
 /// or below `gtol`.
 fn gradient_flat<T: Float>(gmax: T, gtol: T, verbose: bool) -> bool {
@@ -3526,10 +3552,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // an f32 bundle adjustment's cost by parts per million. A
             // reference left at the trial's cost, when the parameters'
             // cost is above it, rejects every step up to the damping
-            // ceiling. A NaN cost ends the solve below and is not taken:
-            // the cost reported with the failure stays the accepted
-            // trial's.
-            if !computed_cost.is_nan() {
+            // ceiling. A NaN cost, and a cost that jumped above the lowest
+            // so far, end the solve below and are not taken: the cost
+            // reported with the failure stays the accepted trial's.
+            if !computed_cost.is_nan() && !cost_jumped(best_cost, computed_cost, config.abs_precision) {
                 end_cost = computed_cost;
                 best_cost = best_cost.min(end_cost);
             }
@@ -3604,10 +3630,14 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // damping ceiling.
             if computed_cost.is_nan() {
                 report_nan_cost(iter);
-                failure = Some(SolveFailureKind::DegenerateDiagonal {
-                    param: SolveFailureKind::NO_PARAM,
-                    fault: DiagonalFault::Nan,
-                });
+                failure = Some(SolveFailureKind::NanCost);
+                break;
+            }
+            // A cost far above the lowest so far after an accepted step:
+            // as a reference it would accept a step far above that cost.
+            if cost_jumped(best_cost, computed_cost, config.abs_precision) {
+                report_cost_jump(iter, best_cost, computed_cost);
+                failure = Some(SolveFailureKind::CostJump);
                 break;
             }
 
@@ -3720,8 +3750,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     grad_max = a.grad_max;
                     // The cost of the parameters the device stands on, as
                     // the host takes it from its own linearizations.
-                    if !a.cost.is_nan() {
-                        end_cost = T::from(a.cost).unwrap();
+                    let lin_cost = T::from(a.cost).unwrap();
+                    let jumped = cost_jumped(best_cost, lin_cost, config.abs_precision);
+                    if !a.cost.is_nan() && !jumped {
+                        end_cost = lin_cost;
                         best_cost = best_cost.min(end_cost);
                     }
                     if let Some((param, fault)) = a.fault {
@@ -3739,10 +3771,14 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     if a.cost.is_nan() {
                         iter -= 1;
                         report_nan_cost(iter);
-                        failure = Some(SolveFailureKind::DegenerateDiagonal {
-                            param: SolveFailureKind::NO_PARAM,
-                            fault: DiagonalFault::Nan,
-                        });
+                        failure = Some(SolveFailureKind::NanCost);
+                        done = true;
+                        break;
+                    }
+                    if jumped {
+                        iter -= 1;
+                        report_cost_jump(iter, best_cost, lin_cost);
+                        failure = Some(SolveFailureKind::CostJump);
                         done = true;
                         break;
                     }

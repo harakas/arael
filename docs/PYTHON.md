@@ -377,8 +377,10 @@ A solver failure or a caught Rust panic raises
 `LmResult` when the solve got that far, `e.failure` the structured
 cause: a `SolveFailure` with its `SolveFailureKind`, the parameter /
 row / block indices (-1 where not applicable) and a `DiagonalFault`
-for a degenerate diagonal. `DEGENERATE_DIAGONAL` with `param` -1 and
-fault `NAN` is a NaN cost with no bad diagonal entry.
+for a degenerate diagonal. `NAN_COST` is a NaN cost with no bad
+diagonal entry, `COST_JUMP` a cost that jumped after an accepted step
+(the cost is not continuous there), and `OTHER` a failure without a
+kind of its own, described by the message.
 
 ```python
 try:

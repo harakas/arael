@@ -178,6 +178,12 @@ class SolveFailureKind(enum.IntEnum):
     DEVICE: a GPU operation failed, in the setup or a step of the
         solve; the error's message holds the operation and the
         runtime's message.
+    NAN_COST: the cost was NaN with every Gauss-Newton diagonal entry
+        good: a residual or its loss evaluated to NaN.
+    COST_JUMP: after an accepted step the cost jumped (infinite, or far
+        above the lowest so far): the cost is not continuous there.
+    OTHER: a failure without a kind of its own; the error's message
+        describes it.
     """
     NONE = 0
     BAND_OVERFLOW = 1
@@ -190,6 +196,9 @@ class SolveFailureKind(enum.IntEnum):
     SOLVER_UNAVAILABLE = 8
     DEGENERATE_DIAGONAL = 9
     DEVICE = 10
+    NAN_COST = 11
+    COST_JUMP = 12
+    OTHER = 13
 
 
 class DiagonalFault(enum.IntEnum):
@@ -207,8 +216,7 @@ class SolveFailure(ctypes.Structure):
     """The structured failure behind AraelError.failure: the kind and
     the indices a caller can act on (-1 where not applicable). param
     is the scalar parameter index (UNCONSTRAINED_PARAMETER,
-    DEGENERATE_DIAGONAL; -1 with DEGENERATE_DIAGONAL and fault NAN
-    when the cost is NaN and no diagonal entry is at fault); row/col
+    DEGENERATE_DIAGONAL); row/col
     the element (BAND_OVERFLOW) or
     block (COUPLED_MARGINALIZATION) position; kd the declared
     half-bandwidth; block the marginalization block index; reduced
