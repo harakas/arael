@@ -1021,10 +1021,42 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
     }
 }
 
-// One cross array's sums, one thread per (cross slot, listed entry) over
-// `slots` slots: the entries live[0..nlive], i | j << 16, those whose
-// parameters are live in some entity of each side (src/device.rs,
-// cross_entries); a slot whose own parameter is fixed skips its entry.
+// Entry (i, j)'s products in the record row rr, added to acc: dA_i dB_j; of
+// an instance reversed (its A the slot's B) dA_j dB_i; of an aliased slot
+// both.
+template <u32 OFFA, u32 OFFB>
+DEVICE V cross_fma(V acc, GLOBAL const F* RESTRICT rr, u32 i, u32 j, bool alias, bool reversed) {
+    if (alias) {
+        acc = v_fma(acc, rr[OFFA + i], rr[OFFB + j]);
+        return v_fma(acc, rr[OFFA + j], rr[OFFB + i]);
+    }
+    const u32 ia = reversed ? OFFA + j : OFFA + i;
+    const u32 jb = reversed ? OFFB + i : OFFB + j;
+    return v_fma(acc, rr[ia], rr[jb]);
+}
+
+// Puts the sum of the entry of global parameters (gi, gj) into its cross
+// slot's tile (base, sw and flip: the slot's words of tile_x): an aliased
+// slot's into the entity's own tile, its upper triangle, added to; the
+// others as tile_put puts them.
+DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 start_a, u32 start_b, bool alias, u32 gi,
+                      u32 gj, V sum) {
+    const u32 stride = sw & ~TILE_STORE;
+    if (alias) {
+        const u32 lo = (gi < gj ? gi : gj) - start_a, hi = (gi < gj ? gj : gi) - start_a;
+        h[base + hi * stride + lo] += sum;
+    } else {
+        const u32 ra = gi - start_a;
+        const u32 cb = gj - start_b;
+        tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, sum, (sw & TILE_STORE) != 0);
+    }
+}
+
+// One cross array's sums, a thread per (cross slot, chunk of ENTRY_CHUNK
+// listed entries) over `slots` slots, the slot's words loaded once for the
+// chunk: the entries live[0..nlive], i | j << 16, those whose parameters
+// are live in some entity of each side (src/device.rs, cross_entries); a
+// slot whose own parameter is fixed skips its entry.
 // Entry (i, j): 2 dA_i dB_j summed over the rows of the slot's instances
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
 // first, per slot), into the cross tile `tile_x` of the slot, between the
@@ -1045,53 +1077,46 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
                          GLOBAL const u32* RESTRICT idx_b, GLOBAL const u32* RESTRICT tile_b,
                          GLOBAL const u32* RESTRICT tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
                          u32 slots, u32 nlive, u32 t) {
-    if (t >= slots * nlive) return;
-    u32 x = t / nlive;
-    u32 entry = live[t - x * nlive];
-    u32 i = entry & 0xffffu;
-    u32 j = entry >> 16;
-    u32 q0 = off[x], q1 = off[x + 1];
+    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    if (t >= slots * chunks) return;
+    const u32 x = t / chunks;
+    const u32 first = (t - x * chunks) * ENTRY_CHUNK;
+    const u32 q0 = off[x], q1 = off[x + 1];
     if (q0 == q1) return;
-    u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
-    u32 gi = idx_a[sa * NA + i];
-    u32 gj = idx_b[sb * NB + j];
-    if (gi == FIXED || gj == FIXED) return;
-    u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
+    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
     const bool alias = NA == NB && start_a == start_b;
-    if (alias && i > j) return;
-    V acc = 0.0f;
-    u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
-    u32 stride = sw & ~TILE_STORE;
-    if (alias) {
-        for (u32 q = q0; q < q1; q++) {
-            GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+    // the chunk's entries; past the list, entry (0, 0) summed and not stored
+    u32 ei[ENTRY_CHUNK];
+    u32 ej[ENTRY_CHUNK];
+    V acc[ENTRY_CHUNK];
 #pragma unroll
-            for (u32 row = 0; row < R; row++) {
-                GLOBAL const F* rr = r + row * STRIDE;
-                acc = v_fma(acc, rr[OFFA + i], rr[OFFB + j]);
-                acc = v_fma(acc, rr[OFFA + j], rr[OFFB + i]);
-            }
-        }
-        acc += acc;
-        u32 lo = (gi < gj ? gi : gj) - start_a, hi = (gi < gj ? gj : gi) - start_a;
-        h[base + hi * stride + lo] += acc;
-        return;
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const u32 entry = first + m < nlive ? live[first + m] : 0u;
+        ei[m] = entry & 0xffffu;
+        ej[m] = entry >> 16;
+        acc[m] = 0.0f;
     }
     for (u32 q = q0; q < q1; q++) {
         GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
-        bool reversed = NA == NB && slot_a[inst[q]] != sa;
-        u32 ia = reversed ? OFFA + j : OFFA + i;
-        u32 jb = reversed ? OFFB + i : OFFB + j;
+        const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
             GLOBAL const F* rr = r + row * STRIDE;
-            acc = v_fma(acc, rr[ia], rr[jb]);
+#pragma unroll
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma<OFFA, OFFB>(acc[m], rr, ei[m], ej[m], alias, reversed);
         }
     }
-    acc += acc;
-    u32 ra = gi - start_a;
-    u32 cb = gj - start_b;
-    tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, acc, (sw & TILE_STORE) != 0);
+    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        if (first + m >= nlive) continue;
+        const u32 gi = idx_a[sa * NA + ei[m]];
+        const u32 gj = idx_b[sb * NB + ej[m]];
+        if (gi == FIXED || gj == FIXED) continue;
+        if (alias && ei[m] > ej[m]) continue;
+        cross_put(h, base, sw, flip, start_a, start_b, alias, gi, gj, acc[m] + acc[m]);
+    }
 }
 
 // reduce_cross's sums for cross slots of many instances (a pose and its
@@ -1139,37 +1164,19 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
         for (u32 row = 0; row < R; row++) {
             GLOBAL const F* rr = r + row * STRIDE;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) {
-                if (alias) {
-                    acc[m] = v_fma(acc[m], rr[OFFA + ei[m]], rr[OFFB + ej[m]]);
-                    acc[m] = v_fma(acc[m], rr[OFFA + ej[m]], rr[OFFB + ei[m]]);
-                } else {
-                    const u32 ia = reversed ? OFFA + ej[m] : OFFA + ei[m];
-                    const u32 jb = reversed ? OFFB + ei[m] : OFFB + ej[m];
-                    acc[m] = v_fma(acc[m], rr[ia], rr[jb]);
-                }
-            }
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma<OFFA, OFFB>(acc[m], rr, ei[m], ej[m], alias, reversed);
         }
     }
     const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
-    const u32 stride = sw & ~TILE_STORE;
 #pragma unroll
     for (u32 m = 0; m < ENTRY_CHUNK; m++) {
-        V sum = warp_sum(acc[m]);
+        const V sum = warp_sum(acc[m]);
         if (lane != m || first + m >= nlive) continue;
         const u32 gi = idx_a[sa * NA + ei[m]];
         const u32 gj = idx_b[sb * NB + ej[m]];
         if (gi == FIXED || gj == FIXED) continue;
         if (alias && ei[m] > ej[m]) continue;
-        sum += sum;
-        if (alias) {
-            const u32 lo = (gi < gj ? gi : gj) - start_a, hi = (gi < gj ? gj : gi) - start_a;
-            h[base + hi * stride + lo] += sum;
-        } else {
-            const u32 ra = gi - start_a;
-            const u32 cb = gj - start_b;
-            tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, sum, (sw & TILE_STORE) != 0);
-        }
+        cross_put(h, base, sw, flip, start_a, start_b, alias, gi, gj, sum + sum);
     }
 }
 
