@@ -1150,20 +1150,6 @@ impl<D: Device> GpuSchur<D> {
         let kt_at = kobs_at + 4 * KO_REC * no;
         let cur_at = kt_at + 4 * KT_REC * nkt;
         let expanded = dev.alloc((PX_REC * p.np + KO_REC * no + KT_REC * nkt + nt).max(1) * 4)?;
-        let hd = Arg::Bytes(bytemuck::cast_slice(&header));
-        if p.np > 0 {
-            dev.launch(&k.zero_u32, Launch::linear(nt as u32, PLANE), &[Arg::Block(&expanded, cur_at), Arg::U32(nt as u32)])?;
-            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&expanded, cur_at), Arg::Block(&expanded, 0), Arg::U32(p.np as u32), Arg::U32(p.ne)];
-            dev.launch(&k.pairs, Launch::linear(p.np as u32, THREADS), &args)?;
-        }
-        if no > 0 {
-            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&expanded, kobs_at), Arg::U32(no as u32)];
-            dev.launch(&k.kobs, Launch::linear(no as u32, THREADS), &args)?;
-        }
-        if nkt > 0 {
-            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&ints, kt_list), Arg::Block(&expanded, kt_at), Arg::U32(nkt as u32)];
-            dev.launch(&k.kt, Launch::linear(nkt as u32, THREADS), &args)?;
-        }
         dev.describe(&expanded, "schur.expanded", &|| {
             vec![
                 Section::u32s("pairs", 0, PX_REC * p.np).record(PX_REC).doc(
@@ -1191,6 +1177,20 @@ impl<D: Device> GpuSchur<D> {
             ]);
             v
         });
+        let hd = Arg::Bytes(bytemuck::cast_slice(&header));
+        if p.np > 0 {
+            dev.launch(&k.zero_u32, Launch::linear(nt as u32, PLANE), &[Arg::Block(&expanded, cur_at), Arg::U32(nt as u32)])?;
+            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&expanded, cur_at), Arg::Block(&expanded, 0), Arg::U32(p.np as u32), Arg::U32(p.ne)];
+            dev.launch(&k.pairs, Launch::linear(p.np as u32, THREADS), &args)?;
+        }
+        if no > 0 {
+            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&expanded, kobs_at), Arg::U32(no as u32)];
+            dev.launch(&k.kobs, Launch::linear(no as u32, THREADS), &args)?;
+        }
+        if nkt > 0 {
+            let args = [Arg::Block(&ints, 0), hd, Arg::Block(&ints, kt_list), Arg::Block(&expanded, kt_at), Arg::U32(nkt as u32)];
+            dev.launch(&k.kt, Launch::linear(nkt as u32, THREADS), &args)?;
+        }
         dev.describe(&work, "schur.work", &|| {
             let reduced = if params.f32_reduction { "f32" } else { values.wide().name() };
             let r = |name: &str, at: usize, count: usize| Section::new(name, at, count * elem, elem, reduced).role("R");

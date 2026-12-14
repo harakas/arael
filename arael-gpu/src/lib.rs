@@ -954,7 +954,9 @@ pub trait Device: Send + Sync {
     /// Names `block` and its sections for the tools that inspect a device's
     /// work: [`trace::Traced`] records them, the CPU
     /// device's probe counts accesses by them. A device that inspects
-    /// nothing ignores the call and does not run `sections`.
+    /// nothing ignores the call and does not run `sections`. Describe a
+    /// block before the first launch that touches it: the probe counts a
+    /// launch's accesses by the sections described at the launch.
     ///
     /// ```ignore
     /// dev.describe(&block, "lm", &|| vec![Section::u32s("pos", 0, n), Section::values("x", at_x, n, values)]);
