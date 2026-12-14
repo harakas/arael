@@ -3593,6 +3593,48 @@ pub struct NodeP<T: Float> {
     pub hb: SelfBlock<NodeP<T>, T>,
 }
 
+/// A link like [`ShLink`] whose rows mix its ends' coordinates (b's x with
+/// a's y, b's y with a's x): its cross tile has entries off the diagonal,
+/// so a pair of the opposite order sums its products transposed.
+#[arael::model]
+#[arael(constraint(parent.hb, guard = self.on, {
+    [(b.x - a.y - mxlink.dx) * mxlink.w, (b.y - 2.0 * a.x - mxlink.dy) * mxlink.w]
+}))]
+#[derive(Clone)]
+pub struct MxLink<T: Float> {
+    #[arael(ref = root.nodes)]
+    pub a: Ref<NodeP<T>>,
+    #[arael(ref = root.nodes)]
+    pub b: Ref<NodeP<T>>,
+    pub dx: T,
+    pub dy: T,
+    pub w: T,
+    pub on: bool,
+}
+
+#[arael::model]
+#[derive(Clone)]
+pub struct MxPair<T: Float> {
+    pub links: std::vec::Vec<MxLink<T>>,
+    pub hb: CrossBlock<NodeP<T>, NodeP<T>, T>,
+}
+
+#[arael::model]
+#[arael(root)]
+#[derive(Clone)]
+pub struct MxNet {
+    pub nodes: refs::Vec<NodeP<f64>>,
+    pub pairs: std::vec::Vec<MxPair<f64>>,
+}
+
+#[arael::model]
+#[arael(root, f32)]
+#[derive(Clone)]
+pub struct MxNetF {
+    pub nodes: refs::Vec<NodeP<f32>>,
+    pub pairs: std::vec::Vec<MxPair<f32>>,
+}
+
 /// A link with refs of its own, written into its parent's cross block: one
 /// tile for every link the parent holds.
 #[arael::model]
@@ -3726,6 +3768,11 @@ type NetPairs = Vec<((usize, usize), f64, Vec<(f64, f64, f64, bool)>)>;
 /// guarded off), two pairs joining the same nodes in opposite orders, one
 /// pair joining a node to itself, one pair with no links.
 fn net_data(seed: u64) -> (Vec<(f64, f64)>, NetPairs) {
+    net_data_of(seed, 1)
+}
+
+/// [`net_data`] with `per` times the links under each pair.
+fn net_data_of(seed: u64, per: usize) -> (Vec<(f64, f64)>, NetPairs) {
     let mut rng = Lcg(seed);
     let truth: Vec<(f64, f64)> = (0..12).map(|i| ((i % 4) as f64, (i / 4) as f64)).collect();
     let nodes = truth.iter().map(|&(x, y)| (x + 0.1 * rng.uniform(), y + 0.1 * rng.uniform())).collect();
@@ -3736,7 +3783,7 @@ fn net_data(seed: u64) -> (Vec<(f64, f64)>, NetPairs) {
         .iter()
         .enumerate()
         .map(|(k, &(i, j))| {
-            let count = if k + 1 == ends.len() { 0 } else { 1 + k % 4 };
+            let count = if k + 1 == ends.len() { 0 } else { per * (1 + k % 4) };
             let links = (0..count)
                 .map(|m| {
                     n += 1;
@@ -3760,8 +3807,12 @@ fn net_nodes<T: Float>(nodes: &[(f64, f64)]) -> refs::Vec<NodeP<T>> {
 }
 
 fn shared_parts<T: Float>(seed: u64) -> (refs::Vec<NodeP<T>>, std::vec::Vec<ShPair<T>>) {
+    shared_parts_of(seed, 1)
+}
+
+fn shared_parts_of<T: Float>(seed: u64, per: usize) -> (refs::Vec<NodeP<T>>, std::vec::Vec<ShPair<T>>) {
     let f = |v: f64| T::from(v).unwrap();
-    let (nodes, pairs) = net_data(seed);
+    let (nodes, pairs) = net_data_of(seed, per);
     let nodes = net_nodes::<T>(&nodes);
     let pairs = pairs
         .into_iter()
@@ -3784,8 +3835,28 @@ fn shared_net_f32(seed: u64) -> ShNetF {
 }
 
 fn parent_ref_parts<T: Float>(seed: u64) -> (refs::Vec<NodeP<T>>, std::vec::Vec<PrPair<T>>) {
+    parent_ref_parts_of(seed, 1)
+}
+
+/// [`net_data_of`]'s nodes and pairs, the links mixing their ends'
+/// coordinates ([`MxLink`]).
+fn mixed_parts_of<T: Float>(seed: u64, per: usize) -> (refs::Vec<NodeP<T>>, std::vec::Vec<MxPair<T>>) {
     let f = |v: f64| T::from(v).unwrap();
-    let (nodes, pairs) = net_data(seed);
+    let (nodes, pairs) = net_data_of(seed, per);
+    let nodes = net_nodes::<T>(&nodes);
+    let pairs = pairs
+        .into_iter()
+        .map(|((i, j), _, links)| MxPair {
+            links: links.into_iter().map(|(dx, dy, w, on)| MxLink { a: nodes.ref_at(i), b: nodes.ref_at(j), dx: f(dx), dy: f(dy), w: f(w), on }).collect(),
+            hb: CrossBlock::new(),
+        })
+        .collect();
+    (nodes, pairs)
+}
+
+fn parent_ref_parts_of<T: Float>(seed: u64, per: usize) -> (refs::Vec<NodeP<T>>, std::vec::Vec<PrPair<T>>) {
+    let f = |v: f64| T::from(v).unwrap();
+    let (nodes, pairs) = net_data_of(seed, per);
     let nodes = net_nodes::<T>(&nodes);
     let pairs = pairs
         .into_iter()
@@ -3888,6 +3959,80 @@ fn parent_owned_cross_blocks_assemble_and_solve_on_the_device_as_on_the_cpu() {
 fn f32_parent_owned_cross_blocks_assemble_and_solve_on_the_device_as_on_the_cpu() {
     f32_twin_assembles_and_solves(|| shared_net(9), || shared_net_f32(9), whole_options, "f32 own refs");
     f32_twin_assembles_and_solves(|| parent_ref_net(9), || parent_ref_net_f32(9), whole_options, "f32 parent refs");
+}
+
+/// The links under a parent multiplied by 100: more than `HEAVY_SIDE`
+/// instances a cross slot, so the parents' tiles take a warp per tile and
+/// chunk of entries (`reduce_cross_warp`), over pairs in opposite orders and
+/// a node joined to itself as well.
+const MANY_LINKS: usize = 100;
+
+#[test]
+fn parent_owned_cross_blocks_of_many_links_assemble_and_solve_on_the_device_as_on_the_cpu() {
+    let (_, pairs) = net_data_of(9, MANY_LINKS);
+    let links: usize = pairs.iter().map(|p| p.2.len()).sum();
+    assert!(links >= arael::__gpu::HEAVY_SIDE * pairs.len(), "{links} links over {} pairs", pairs.len());
+    let shared = || {
+        let (nodes, pairs) = shared_parts_of(9, MANY_LINKS);
+        ShNet { nodes, pairs }
+    };
+    let parent_refs = || {
+        let (nodes, pairs) = parent_ref_parts_of(9, MANY_LINKS);
+        PrNet { nodes, pairs }
+    };
+    assembles_and_solves_as_on_the_cpu(shared, "own refs, many links");
+    assembles_and_solves_as_on_the_cpu(parent_refs, "parent refs, many links");
+}
+
+/// Links whose rows mix their ends' coordinates ([`MxLink`]): cross tiles
+/// with entries off their diagonals, so the parents of opposite orders
+/// (and the node joined to itself) assemble their products transposed.
+/// With one to four links a parent the tiles take a thread per entry, with
+/// [`MANY_LINKS`] times as many a warp per tile and chunk of entries.
+#[test]
+fn transposed_cross_products_assemble_on_the_device_as_on_the_cpu() {
+    use arael::__gpu::Wide;
+    for per in [1, MANY_LINKS] {
+        let what = format!("mixed links, {per} times");
+        let (nodes, pairs) = mixed_parts_of::<f32>(9, per);
+        checks_f32(&mut MxNetF { nodes, pairs }, 1e-5, 1e-4, &what);
+        if !checks_f64(&what) {
+            continue;
+        }
+        for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
+            let (nodes, pairs) = mixed_parts_of::<f64>(9, per);
+            let mut s = MxNet { nodes, pairs };
+            let mut x = Vec::new();
+            s.serialize(&mut x);
+            let x1 = perturbed(&x);
+            let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), wide);
+            assert!(chk.values > 0);
+            assert!((chk.device_cost - chk.host_cost).abs() <= tol * chk.host_cost, "{what} {wide:?}: {chk:?}");
+            assert!(chk.grad_err < tol && chk.hess_err < tol, "{what} {wide:?}: {chk:?}");
+        }
+    }
+}
+
+#[test]
+fn f32_parent_owned_cross_blocks_of_many_links_assemble_and_solve_on_the_device_as_on_the_cpu() {
+    let shared = || {
+        let (nodes, pairs) = shared_parts_of(9, MANY_LINKS);
+        ShNet { nodes, pairs }
+    };
+    let shared_f32 = || {
+        let (nodes, pairs) = shared_parts_of(9, MANY_LINKS);
+        ShNetF { nodes, pairs }
+    };
+    let parent_refs = || {
+        let (nodes, pairs) = parent_ref_parts_of(9, MANY_LINKS);
+        PrNet { nodes, pairs }
+    };
+    let parent_refs_f32 = || {
+        let (nodes, pairs) = parent_ref_parts_of(9, MANY_LINKS);
+        PrNetF { nodes, pairs }
+    };
+    f32_twin_assembles_and_solves(shared, shared_f32, whole_options, "f32 own refs, many links");
+    f32_twin_assembles_and_solves(parent_refs, parent_refs_f32, whole_options, "f32 parent refs, many links");
 }
 
 /// The same links with cross blocks of their own, in collections below the

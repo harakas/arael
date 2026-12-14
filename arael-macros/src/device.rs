@@ -908,6 +908,13 @@ fn cpp_kernels(
              COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
              COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, slots, nlive, global_x());\n}}\n"
         ));
+        reduce.push_str(&format!(
+            "\n// C{cid}, cross tile {p}, for cross slots of many instances: a warp per tile and chunk of live entries\n\
+             KERNEL_THREADS(256) void __dk{cid}_xw{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 slots, u32 nlive) {{\n\
+             reduce_cross_warp<{ni}u, {nj}u, {rows}u, {stride}u, {oi}u, {oj}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
+             COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
+             COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, slots, nlive, global_x());\n}}\n"
+        ));
     }
     // the cost: the rows alone, or rho of their squared norm
     let mut cbody = stmts(cost.0)?;

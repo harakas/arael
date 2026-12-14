@@ -1094,6 +1094,85 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
     tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, acc, (sw & TILE_STORE) != 0);
 }
 
+// reduce_cross's sums for cross slots of many instances (a pose and its
+// camera, one pair per image, seen thousands of times), a warp per (cross
+// slot, chunk of ENTRY_CHUNK listed entries), as reduce_entity_warp does for
+// entities: the warp's lanes take the slot's instances in turn, each summing
+// the chunk's entries, the reversed instances and an aliased slot as
+// reduce_cross takes them; warp_sum adds up the lanes, and lane m stores
+// the chunk's entry m as reduce_cross does. t is the thread's global index;
+// a warp is uniform in its slot and chunk.
+template <u32 NA, u32 NB, u32 R, u32 STRIDE, u32 OFFA, u32 OFFB>
+DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
+                              GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
+                              GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT idx_a,
+                              GLOBAL const u32* RESTRICT tile_a, GLOBAL const u32* RESTRICT idx_b,
+                              GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT tile_x,
+                              GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 slots, u32 nlive, u32 t) {
+    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    const u32 w = t / WARP;
+    const u32 lane = t % WARP;
+    // uniform over the warp: every lane returns, or none
+    if (w >= slots * chunks) return;
+    const u32 x = w / chunks;
+    const u32 first = (w - x * chunks) * ENTRY_CHUNK;
+    const u32 q0 = off[x], q1 = off[x + 1];
+    if (q0 == q1) return;
+    const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
+    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const bool alias = NA == NB && start_a == start_b;
+    // the chunk's entries; past the list, entry (0, 0) summed and not stored
+    u32 ei[ENTRY_CHUNK];
+    u32 ej[ENTRY_CHUNK];
+    V acc[ENTRY_CHUNK];
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const u32 entry = first + m < nlive ? live[first + m] : 0u;
+        ei[m] = entry & 0xffffu;
+        ej[m] = entry >> 16;
+        acc[m] = 0.0f;
+    }
+    for (u32 q = q0 + lane; q < q1; q += WARP) {
+        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
+#pragma unroll
+        for (u32 row = 0; row < R; row++) {
+            GLOBAL const F* rr = r + row * STRIDE;
+#pragma unroll
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+                if (alias) {
+                    acc[m] = v_fma(acc[m], rr[OFFA + ei[m]], rr[OFFB + ej[m]]);
+                    acc[m] = v_fma(acc[m], rr[OFFA + ej[m]], rr[OFFB + ei[m]]);
+                } else {
+                    const u32 ia = reversed ? OFFA + ej[m] : OFFA + ei[m];
+                    const u32 jb = reversed ? OFFB + ei[m] : OFFB + ej[m];
+                    acc[m] = v_fma(acc[m], rr[ia], rr[jb]);
+                }
+            }
+        }
+    }
+    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
+    const u32 stride = sw & ~TILE_STORE;
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        V sum = warp_sum(acc[m]);
+        if (lane != m || first + m >= nlive) continue;
+        const u32 gi = idx_a[sa * NA + ei[m]];
+        const u32 gj = idx_b[sb * NB + ej[m]];
+        if (gi == FIXED || gj == FIXED) continue;
+        if (alias && ei[m] > ej[m]) continue;
+        sum += sum;
+        if (alias) {
+            const u32 lo = (gi < gj ? gi : gj) - start_a, hi = (gi < gj ? gj : gi) - start_a;
+            h[base + hi * stride + lo] += sum;
+        } else {
+            const u32 ra = gi - start_a;
+            const u32 cb = gj - start_b;
+            tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, sum, (sw & TILE_STORE) != 0);
+        }
+    }
+}
+
 // The layout table: the byte offset of each of a model's ARAEL_COLS columns
 // in its block, a launch's parameter (TABLE_PARAM(ArgLayout) L) in every
 // generated constraint kernel.
