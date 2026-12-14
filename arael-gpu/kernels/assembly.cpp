@@ -861,17 +861,19 @@ DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, GLOBAL const 
 // its table (src/device.rs, side_entries), and a slot whose own parameter
 // is fixed skips its entry. Entry (i, j) of the tile sums 2 d_i d_j, entry
 // i of the gradient 2 r d_i, over the rows of the slot's instances
-// inst[off[s]..off[s + 1]], its derivatives at OFF in each row of STRIDE
-// values of a record of R rows. idx and tile are the entity array's global
+// inst[off[s]..off[s + 1]], its derivatives at roff in each row of rstride
+// values of a record of R rows (the record's geometry, src/device.rs
+// record_geometry: a side holds its derivatives up to its last parameter
+// live in some entity). idx and tile are the entity array's global
 // indices and tiles; t is the thread's global index. A slot without
 // instances here writes nothing (its tile may be another side's to store).
 // For entities of few instances; reduce_entity_block and
 // reduce_entity_warp for many.
-template <u32 N, u32 R, u32 STRIDE, u32 OFF>
+template <u32 N, u32 R>
 DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
                           GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile,
-                          GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots,
-                          u32 nlive, u32 t) {
+                          GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride,
+                          u32 roff, u32 slots, u32 nlive, u32 t) {
     if (t >= slots * nlive) return;
     u32 s = t / nlive;
     const EntityEntry x = entity_entry<N>(live[t - s * nlive]);
@@ -883,11 +885,12 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
     if (!x.grad && gj == FIXED) return;
     V acc = 0.0f;
     for (u32 q = q0; q < q1; q++) {
-        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        GLOBAL const F* r = rec + inst[q] * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * STRIDE;
-            acc = v_fma(acc, rr[OFF + x.i], x.grad ? rr[0] : rr[OFF + x.j]);
+            GLOBAL const F* rr = r + row * rstride;
+            GLOBAL const F* dd = rr + roff;
+            acc = v_fma(acc, dd[x.i], x.grad ? rr[0] : dd[x.j]);
         }
     }
     acc += acc;
@@ -900,13 +903,17 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
 // instances q0 + tid, q0 + tid + BT, ...; the warps' sums (warp_sum) meet
 // in `sh` (BT / WARP times N (N + 1) / 2 + N values), and thread e of the
 // block stores entry e as reduce_entity does. The serial chain of a slot is
-// its instances over BT, not all its instances. tid: the thread's index in
-// its block.
-template <u32 N, u32 R, u32 STRIDE, u32 OFF, u32 BT>
+// its instances over BT, not all its instances. A side's record may hold
+// fewer than N derivatives (up to its last parameter live in some entity):
+// the loads of all N read on into the next values of the record, or into
+// the slack past the record column's end (src/device.rs, REC's tail), for
+// parameters fixed in every entity, whose entries are never stored. tid:
+// the thread's index in its block.
+template <u32 N, u32 R, u32 BT>
 DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
                                 GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
                                 GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
-                                SHARED_PTR V* sh, u32 slots, u32 s, u32 tid) {
+                                SHARED_PTR V* sh, u32 rstride, u32 roff, u32 slots, u32 s, u32 tid) {
     const u32 nt = N * (N + 1) / 2;
     const u32 ne = nt + N;
     // uniform over the block: every thread returns, or none
@@ -922,13 +929,14 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
 #pragma unroll
     for (u32 e = 0; e < ne; e++) acc[e] = 0.0f;
     for (u32 q = q0 + tid; q < q1; q += BT) {
-        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        GLOBAL const F* r = rec + inst[q] * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * STRIDE;
+            GLOBAL const F* rr = r + row * rstride;
+            GLOBAL const F* dd = rr + roff;
             F d[N];
 #pragma unroll
-            for (u32 k = 0; k < N; k++) d[k] = rr[OFF + k];
+            for (u32 k = 0; k < N; k++) d[k] = dd[k];
             const F res = rr[0];
 #pragma unroll
             for (u32 i = 0; i < N; i++) {
@@ -972,11 +980,11 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
 // chunk's entry m as reduce_entity does. A thread holds ENTRY_CHUNK
 // accumulators, where reduce_entity_block holds every entry of the entity.
 // t is the thread's global index; a warp is uniform in its slot and chunk.
-template <u32 N, u32 R, u32 STRIDE, u32 OFF>
+template <u32 N, u32 R>
 DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
                                GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
                                GLOBAL const u32* RESTRICT tile, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
-                               GLOBAL V* RESTRICT g, u32 slots, u32 nlive, u32 t) {
+                               GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = t / WARP;
     const u32 lane = t % WARP;
@@ -1000,12 +1008,13 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
         acc[m] = 0.0f;
     }
     for (u32 q = q0 + lane; q < q1; q += WARP) {
-        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        GLOBAL const F* r = rec + inst[q] * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * STRIDE;
+            GLOBAL const F* rr = r + row * rstride;
+            GLOBAL const F* dd = rr + roff;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], rr[OFF + ei[m]], eg[m] ? rr[0] : rr[OFF + ej[m]]);
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], dd[ei[m]], eg[m] ? rr[0] : dd[ej[m]]);
         }
     }
 #pragma unroll
@@ -1021,18 +1030,18 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
     }
 }
 
-// Entry (i, j)'s products in the record row rr, added to acc: dA_i dB_j; of
-// an instance reversed (its A the slot's B) dA_j dB_i; of an aliased slot
-// both.
-template <u32 OFFA, u32 OFFB>
-DEVICE V cross_fma(V acc, GLOBAL const F* RESTRICT rr, u32 i, u32 j, bool alias, bool reversed) {
+// Entry (i, j)'s products in a record row, A's derivatives at da and B's at
+// db, added to acc: dA_i dB_j; of an instance reversed (its A the slot's B)
+// dA_j dB_i; of an aliased slot both.
+DEVICE V cross_fma(V acc, GLOBAL const F* RESTRICT da, GLOBAL const F* RESTRICT db, u32 i, u32 j, bool alias,
+                   bool reversed) {
     if (alias) {
-        acc = v_fma(acc, rr[OFFA + i], rr[OFFB + j]);
-        return v_fma(acc, rr[OFFA + j], rr[OFFB + i]);
+        acc = v_fma(acc, da[i], db[j]);
+        return v_fma(acc, da[j], db[i]);
     }
-    const u32 ia = reversed ? OFFA + j : OFFA + i;
-    const u32 jb = reversed ? OFFB + i : OFFB + j;
-    return v_fma(acc, rr[ia], rr[jb]);
+    const u32 ia = reversed ? j : i;
+    const u32 jb = reversed ? i : j;
+    return v_fma(acc, da[ia], db[jb]);
 }
 
 // Puts the sum of the entry of global parameters (gi, gj) into its cross
@@ -1061,22 +1070,22 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
 // first, per slot), into the cross tile `tile_x` of the slot, between the
 // live parameters of the entities (global indices idx_a, idx_b; first live
-// ones in tile_a, tile_b). A's derivatives sit at OFFA in each row, B's at
-// OFFB. An instance of the pair the other way round (its A the first's B:
-// two entities of one array, NA = NB) adds dA_j dB_i. A slot whose two
-// sides are one entity (aliased refs) sums into that entity's own tile,
-// the upper triangle: (i, j) and (j, i) land in one cell, which the thread
-// of i <= j sums, dA_i dB_j + dA_j dB_i (2 dA_i dB_i on the diagonal); that
-// tile has the entity's sides as writers too, so it is added to. A cross
-// tile with this kernel its only writer (TILE_STORE) is stored. t is the
-// thread's global index.
-template <u32 NA, u32 NB, u32 R, u32 STRIDE, u32 OFFA, u32 OFFB>
+// ones in tile_a, tile_b). A's derivatives sit at roffa in each row of
+// rstride values, B's at roffb. An instance of the pair the other way round
+// (its A the first's B: two entities of one array, NA = NB) adds dA_j dB_i.
+// A slot whose two sides are one entity (aliased refs) sums into that
+// entity's own tile, the upper triangle: (i, j) and (j, i) land in one
+// cell, which the thread of i <= j sums, dA_i dB_j + dA_j dB_i (2 dA_i dB_i
+// on the diagonal); that tile has the entity's sides as writers too, so it
+// is added to. A cross tile with this kernel its only writer (TILE_STORE)
+// is stored. t is the thread's global index.
+template <u32 NA, u32 NB, u32 R>
 DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
                          GLOBAL const u32* RESTRICT slot_a, GLOBAL const u32* RESTRICT slot_b,
                          GLOBAL const u32* RESTRICT idx_a, GLOBAL const u32* RESTRICT tile_a,
                          GLOBAL const u32* RESTRICT idx_b, GLOBAL const u32* RESTRICT tile_b,
                          GLOBAL const u32* RESTRICT tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
-                         u32 slots, u32 nlive, u32 t) {
+                         u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     if (t >= slots * chunks) return;
     const u32 x = t / chunks;
@@ -1098,13 +1107,15 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
         acc[m] = 0.0f;
     }
     for (u32 q = q0; q < q1; q++) {
-        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        GLOBAL const F* r = rec + inst[q] * (R * rstride);
         const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * STRIDE;
+            GLOBAL const F* rr = r + row * rstride;
+            GLOBAL const F* da = rr + roffa;
+            GLOBAL const F* db = rr + roffb;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma<OFFA, OFFB>(acc[m], rr, ei[m], ej[m], alias, reversed);
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
         }
     }
     const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
@@ -1127,13 +1138,14 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
 // reduce_cross takes them; warp_sum adds up the lanes, and lane m stores
 // the chunk's entry m as reduce_cross does. t is the thread's global index;
 // a warp is uniform in its slot and chunk.
-template <u32 NA, u32 NB, u32 R, u32 STRIDE, u32 OFFA, u32 OFFB>
+template <u32 NA, u32 NB, u32 R>
 DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
                               GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
                               GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT idx_a,
                               GLOBAL const u32* RESTRICT tile_a, GLOBAL const u32* RESTRICT idx_b,
                               GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT tile_x,
-                              GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 slots, u32 nlive, u32 t) {
+                              GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb,
+                              u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = t / WARP;
     const u32 lane = t % WARP;
@@ -1158,13 +1170,15 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
         acc[m] = 0.0f;
     }
     for (u32 q = q0 + lane; q < q1; q += WARP) {
-        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+        GLOBAL const F* r = rec + inst[q] * (R * rstride);
         const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * STRIDE;
+            GLOBAL const F* rr = r + row * rstride;
+            GLOBAL const F* da = rr + roffa;
+            GLOBAL const F* db = rr + roffb;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma<OFFA, OFFB>(acc[m], rr, ei[m], ej[m], alias, reversed);
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
         }
     }
     const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];

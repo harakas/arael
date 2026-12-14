@@ -1927,6 +1927,28 @@ fn cameras_of_many_observations_and_fixed_intrinsics_assemble_on_the_device_as_o
     );
 }
 
+/// [`many_observations_scene`] with every camera fixed whole: the records'
+/// camera side holds no partials, so the points' partials sit right after
+/// the residual.
+fn many_observations_fixed_cameras_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = many_observations_scene::<T>();
+    for c in cameras.iter_mut() {
+        c.t.optimize = false;
+        c.ea.optimize = false;
+        c.intr.optimize = false;
+    }
+    (cameras, points, observations)
+}
+
+#[test]
+fn points_of_fixed_cameras_assemble_on_the_device_as_on_the_cpu() {
+    cameras_of_many_observations_assemble(
+        many_observations_fixed_cameras_scene::<f32>,
+        many_observations_fixed_cameras_scene::<f64>,
+        "points of fixed cameras",
+    );
+}
+
 #[test]
 fn cameras_of_many_observations_and_live_rotations_only_assemble_on_the_device_as_on_the_cpu() {
     cameras_of_many_observations_assemble(

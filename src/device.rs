@@ -205,11 +205,6 @@ impl DeviceConstraint {
     pub fn words(&self) -> usize {
         self.sides.len() + self.pairs.len()
     }
-
-    /// The parameters of its sides, in order.
-    fn params(&self, shape: &DeviceShape) -> usize {
-        self.sides.iter().map(|&e| shape.entities[e]).sum()
-    }
 }
 
 /// What a root's structure walk reads from the model, once per structure:
@@ -569,11 +564,30 @@ fn parts(n: usize) -> usize {
     n.div_ceil(THREADS as usize).max(1)
 }
 
-/// The values of one instance's record: per row the residual and the
-/// sides' derivatives.
-fn record_width(shape: &DeviceShape, c: usize) -> usize {
-    let k = &shape.constraints[c];
-    k.rows * (1 + k.params(shape))
+/// Per constraint, its record's geometry as the kernels read it (column
+/// `C<c>_RGEO`): the values of a row (the residual, then each side's
+/// partials), then per side the offset of its partials in a row and their
+/// count. A side holds its entity's partials up to its last parameter live
+/// in some entity of the table ([`live_params`]), as the CPU route
+/// assembles an entity up to its last live parameter: a 16-slot camera
+/// whose slots 0 and 2 are live holds 3, a side whose parameters are all
+/// fixed holds none.
+fn record_geometry(shape: &DeviceShape, live: &[Vec<bool>]) -> Vec<Vec<u32>> {
+    shape
+        .constraints
+        .iter()
+        .map(|k| {
+            let mut geo = vec![0u32];
+            let mut at = 1u32;
+            for &e in &k.sides {
+                let width = live[e].iter().rposition(|&l| l).map_or(0, |p| p + 1) as u32;
+                geo.extend([at, width]);
+                at += width;
+            }
+            geo[0] = at;
+            geo
+        })
+        .collect()
 }
 
 /// Per entity table, per parameter of its entities: whether it is live (not
@@ -702,7 +716,15 @@ fn word_names(k: &DeviceConstraint) -> impl Iterator<Item = String> {
 const TILE_WORDS: usize = 3;
 
 
-fn columns(shape: &DeviceShape, slots: &[usize], cross_slots: &[usize], counts: &[usize], ts: usize, route: Values) -> (Vec<Column>, usize, usize) {
+fn columns(
+    shape: &DeviceShape,
+    slots: &[usize],
+    cross_slots: &[usize],
+    counts: &[usize],
+    geometry: &[Vec<u32>],
+    ts: usize,
+    route: Values,
+) -> (Vec<Column>, usize, usize) {
     let col = |name: String, elem: usize, len: usize| Column { name, elem, len };
     let mut v = Vec::new();
     for (e, &n) in shape.entities.iter().enumerate() {
@@ -734,6 +756,7 @@ fn columns(shape: &DeviceShape, slots: &[usize], cross_slots: &[usize], counts: 
             // at most every entry of the pair's tile ([`cross_entries`])
             v.push(col(format!("C{c}_XLIVE{p}"), 4, shape.entities[k.sides[i]] * shape.entities[k.sides[j]]));
         }
+        v.push(col(format!("C{c}_RGEO"), 4, geometry[c].len()));
     }
     let structure = v.len();
     for (e, &n) in shape.entities.iter().enumerate() {
@@ -761,7 +784,12 @@ fn columns(shape: &DeviceShape, slots: &[usize], cross_slots: &[usize], counts: 
         v.push(col(format!("R{r}_DER"), ts, rf.kind.derivatives() * s));
     }
     for (c, &n) in counts.iter().enumerate() {
-        v.push(col(format!("C{c}_REC"), ts, n * record_width(shape, c)));
+        // the records, then a tail as wide as the widest entity: the block
+        // kernel loads all of an entity's partials, past a side the record
+        // trims (reduce_entity_block)
+        let k = &shape.constraints[c];
+        let tail = k.sides.iter().map(|&e| shape.entities[e]).max().unwrap_or(0);
+        v.push(col(format!("C{c}_REC"), ts, n * k.rows * geometry[c][0] as usize + tail));
         // the cost's partials in the root's CACC: W or narrower
         v.push(col(format!("C{c}_PART"), 8, parts(n)));
     }
@@ -1457,7 +1485,7 @@ fn write_structure(
     slots: &[usize],
     t: &Tiles,
     groups: &[Groups],
-    (elive, xlive): (&[Vec<Vec<u32>>], &[Vec<Vec<u32>>]),
+    (elive, xlive, geometry): (&[Vec<Vec<u32>>], &[Vec<Vec<u32>>], &[Vec<u32>]),
     (threads, min): (usize, usize),
 ) -> Vec<Vec<u32>> {
     use arael_gpu::bytemuck::cast_slice;
@@ -1517,6 +1545,7 @@ fn write_structure(
             let entries = &xlive[c][p];
             jobs.push((offset[&format!("C{c}_XLIVE{p}")], entries.len() * 4, Fill::Copy(cast_slice(entries))));
         }
+        jobs.push((offset[&format!("C{c}_RGEO")], geometry[c].len() * 4, Fill::Copy(cast_slice(&geometry[c]))));
     }
     // each job its own slice of the image, cut in offset order
     jobs.retain(|j| j.1 > 0);
@@ -1582,7 +1611,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let groups = groups(&shape, &st, &slots, &cross_slots, &owners, (threads, PAR_MIN));
         let zero_h = stores(&shape, &groups, &mut t, pattern.nblocks());
         let route = Values::of(ts, wide);
-        let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, ts, route));
+        let live = live_params(&shape, &st);
+        let geometry = record_geometry(&shape, &live);
+        let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
         let scalar = if ts == 8 { "double" } else { "float" };
         let defines = format!("{}#define SCALAR {scalar}\n{}", route.defines(), layout.defines());
         let source = format!("{WIDE}\n{}\n{}", arael_gpu::ASSEMBLY, root.device_cpp());
@@ -1637,11 +1668,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
-        let live = live_params(&shape, &st);
         let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
         let counts_of = |lists: &[Vec<Vec<u32>>]| lists.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
         let (side_live, cross_live) = (counts_of(&elive), counts_of(&xlive));
-        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive), (threads, PAR_MIN));
+        let ref_index =
+            write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (threads, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
@@ -1755,7 +1786,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'C', "XLIVE") => ("u32", "", "per pair: its cross tiles' entries some slot writes, i | j << 16 (parameters live in some entity of each side)"),
                 (b'C', "ELIVE") => ("u32", "", "per side: its entities' tile and gradient entries some slot writes (parameters live in some entity)"),
                 (b'C', "D") => (f, "F", "per instance: one datum of the constraint"),
-                (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and their partials"),
+                (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and each side's partials up to its last parameter live in some entity (RGEO); then a tail of the widest entity's partials"),
+                (b'C', "RGEO") => ("u32", "", "the record's geometry: the values of a row, then per side the offset of its partials in a row and their count"),
                 (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64), an 8-byte slot each"),
                 (b'R', "ROOT") => (f, "F", "the root's record of data the constraints read (F values)"),
                 _ if c.elem == 4 && group == "structure" => ("u32", "", "structure words"),
@@ -2484,17 +2516,21 @@ mod tests {
         // the structure columns, a job per column and in ranges of 7 instances
         let mut t = tiles(&shape, &st, &[s0, s1], &[nrows], &r, (1, usize::MAX));
         stores(&shape, &want, &mut t, pattern.nblocks());
-        let layout = Layout::new(columns(&shape, &[s0, s1], &[nrows], &[nrows, 40], 8, Values::of(8, Wide::F64)));
-        let offset = layout.index();
         // no parameter is fixed in every entity: all 3 x 2 entries are live,
-        // and every entry of each side's tiles and gradients
-        let xlive = cross_entries(&shape, &live_params(&shape, &st));
+        // and every entry of each side's tiles and gradients; the records
+        // hold every partial
+        let live = live_params(&shape, &st);
+        let geometry = record_geometry(&shape, &live);
+        assert_eq!(geometry, vec![vec![6, 1, 3, 4, 2], vec![3, 1, 2]]);
+        let layout = Layout::new(columns(&shape, &[s0, s1], &[nrows], &[nrows, 40], &geometry, 8, Values::of(8, Wide::F64)));
+        let offset = layout.index();
+        let xlive = cross_entries(&shape, &live);
         assert_eq!(xlive, vec![vec![vec![0, 1 << 16, 1, 1 | 1 << 16, 2, 2 | 1 << 16]], vec![]]);
-        let elive = side_entries(&shape, &live_params(&shape, &st));
+        let elive = side_entries(&shape, &live);
         assert_eq!(elive, vec![vec![(0..9).collect::<Vec<u32>>(), (0..5).collect()], vec![(0..5).collect()]]);
         let write = |par| {
             let mut image = vec![0u8; layout.structure_bytes];
-            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, (&elive, &xlive), par);
+            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, (&elive, &xlive, &geometry), par);
             (image, refs)
         };
         let image_one = write((1, usize::MAX));
@@ -2503,6 +2539,39 @@ mod tests {
         assert!(slots0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(cols[0].iter().copied()));
         let live0 = &image_one.0[offset["C0_XLIVE0"]..offset["C0_XLIVE0"] + 4 * 6];
         assert!(live0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(xlive[0][0].iter().copied()));
+        let geo0 = &image_one.0[offset["C0_RGEO"]..offset["C0_RGEO"] + 4 * 5];
+        assert!(geo0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(geometry[0].iter().copied()));
+        // the records, then a tail as wide as the widest entity
+        assert_eq!(layout.columns.iter().find(|c| c.name == "C0_REC").map(|c| c.len), Some(nrows * 6 + 3));
+    }
+
+    /// A record holds each side's partials up to its last parameter live in
+    /// some entity: parameters fixed everywhere past it are left out, one
+    /// before it kept, a side fixed throughout holds none.
+    #[test]
+    fn a_records_sides_end_at_their_last_live_parameter() {
+        let shape = DeviceShape {
+            entities: vec![4, 3, 2],
+            references: Vec::new(),
+            crosses: 0,
+            constraints: vec![
+                DeviceConstraint { data: 0, rows: 2, sides: vec![0, 1, 2], pairs: Vec::new() },
+                DeviceConstraint { data: 0, rows: 1, sides: vec![2, 0], pairs: Vec::new() },
+            ],
+            entity_data: vec![0, 0, 0],
+            root_data: 0,
+        };
+        // table 0: parameters 0 and 2 live somewhere, 1 and 3 fixed
+        // everywhere; table 1: fixed throughout; table 2: all live
+        let st = DeviceStructure {
+            idx: vec![vec![0, FIXED, FIXED, FIXED, FIXED, FIXED, 1, FIXED], vec![FIXED; 6], vec![2, 3, 4, 5]],
+            rows: vec![Vec::new(), Vec::new()],
+            keep: vec![Vec::new(), Vec::new()],
+        };
+        let geometry = record_geometry(&shape, &live_params(&shape, &st));
+        // a row: the residual, table 0's first 3 partials, none of table 1,
+        // table 2's 2
+        assert_eq!(geometry, vec![vec![6, 1, 3, 4, 0, 4, 2], vec![6, 1, 2, 3, 3]]);
     }
 
     /// A side of many instances takes the warps when its live entries, in
