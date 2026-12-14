@@ -956,8 +956,11 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
     }
 }
 
-// One cross array's sums, one thread per (cross slot, i, j) over `slots`
-// slots: 2 dA_i dB_j summed over the rows of the slot's instances
+// One cross array's sums, one thread per (cross slot, listed entry) over
+// `slots` slots: the entries live[0..nlive], i | j << 16, those whose
+// parameters are live in some entity of each side (src/device.rs,
+// cross_entries); a slot whose own parameter is fixed skips its entry.
+// Entry (i, j): 2 dA_i dB_j summed over the rows of the slot's instances
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
 // first, per slot), into the cross tile `tile_x` of the slot, between the
 // live parameters of the entities (global indices idx_a, idx_b; first live
@@ -975,12 +978,13 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
                          GLOBAL const u32* RESTRICT slot_a, GLOBAL const u32* RESTRICT slot_b,
                          GLOBAL const u32* RESTRICT idx_a, GLOBAL const u32* RESTRICT tile_a,
                          GLOBAL const u32* RESTRICT idx_b, GLOBAL const u32* RESTRICT tile_b,
-                         GLOBAL const u32* RESTRICT tile_x, GLOBAL V* RESTRICT h, u32 slots, u32 t) {
-    if (t >= slots * NA * NB) return;
-    u32 x = t / (NA * NB);
-    u32 e = t - x * (NA * NB);
-    u32 i = e / NB;
-    u32 j = e - i * NB;
+                         GLOBAL const u32* RESTRICT tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
+                         u32 slots, u32 nlive, u32 t) {
+    if (t >= slots * nlive) return;
+    u32 x = t / nlive;
+    u32 entry = live[t - x * nlive];
+    u32 i = entry & 0xffffu;
+    u32 j = entry >> 16;
     u32 q0 = off[x], q1 = off[x + 1];
     if (q0 == q1) return;
     u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
