@@ -4013,16 +4013,47 @@ fn parent_owned_cross_blocks_of_many_links_assemble_and_solve_on_the_device_as_o
 /// [`MANY_LINKS`] times as many a warp per tile and chunk of entries.
 #[test]
 fn transposed_cross_products_assemble_on_the_device_as_on_the_cpu() {
+    transposed_cross_products_assemble(false, "mixed links");
+}
+
+/// [`transposed_cross_products_assemble_on_the_device_as_on_the_cpu`] with
+/// some coordinates fixed ([`fix_some_coordinates`]). Both coordinates stay
+/// live in other nodes, so the pairs' lists keep their entries and a slot of
+/// a node with a fixed coordinate skips them on its own, in the cross
+/// threads and the cross warps alike.
+#[test]
+fn transposed_cross_products_of_partly_fixed_nodes_assemble_on_the_device_as_on_the_cpu() {
+    transposed_cross_products_assemble(true, "mixed links, partly fixed nodes");
+}
+
+/// Holds x in every even node and y in node 1.
+fn fix_some_coordinates<T: Float>(nodes: &mut refs::Vec<NodeP<T>>) {
+    for (i, n) in nodes.iter_mut().enumerate() {
+        n.x.optimize = i % 2 == 1;
+        n.y.optimize = i != 1;
+    }
+}
+
+/// The device assembly of [`mixed_parts_of`]'s nets, with one to four links
+/// a parent and [`MANY_LINKS`] times as many, against the CPU's; with
+/// `fixed` some coordinates held ([`fix_some_coordinates`]).
+fn transposed_cross_products_assemble(fixed: bool, what: &str) {
     use arael::__gpu::Wide;
     for per in [1, MANY_LINKS] {
-        let what = format!("mixed links, {per} times");
-        let (nodes, pairs) = mixed_parts_of::<f32>(9, per);
+        let what = format!("{what}, {per} times");
+        let (mut nodes, pairs) = mixed_parts_of::<f32>(9, per);
+        if fixed {
+            fix_some_coordinates(&mut nodes);
+        }
         checks_f32(&mut MxNetF { nodes, pairs }, 1e-5, 1e-4, &what);
         if !checks_f64(&what) {
             continue;
         }
         for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
-            let (nodes, pairs) = mixed_parts_of::<f64>(9, per);
+            let (mut nodes, pairs) = mixed_parts_of::<f64>(9, per);
+            if fixed {
+                fix_some_coordinates(&mut nodes);
+            }
             let mut s = MxNet { nodes, pairs };
             let mut x = Vec::new();
             s.serialize(&mut x);
