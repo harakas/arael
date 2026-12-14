@@ -151,6 +151,12 @@ pub const FIXED: u32 = u32::MAX;
 /// writer ([`ASSEMBLY`]'s `TILE_STORE`).
 pub const TILE_STORE: u32 = 1 << 31;
 
+/// The entries of an entity's tile and gradient that a warp of the
+/// assembly's wide-entity sums adds up at once ([`ASSEMBLY`]'s
+/// `ENTRY_CHUNK`, `reduce_entity_warp`): a side of `n` live entries takes
+/// `n.div_ceil(ENTRY_CHUNK)` warps an entity.
+pub const ENTRY_CHUNK: u32 = 8;
+
 /// The scalar of a [`GpuFactor`]: f32 or f64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPrecision {
@@ -1108,7 +1114,7 @@ mod tests {
     /// host's constants.
     #[test]
     fn the_assembly_defines_the_hosts_index_words() {
-        for (name, v) in [("FIXED", FIXED), ("TILE_STORE", TILE_STORE)] {
+        for (name, v) in [("FIXED", FIXED), ("TILE_STORE", TILE_STORE), ("ENTRY_CHUNK", ENTRY_CHUNK)] {
             assert!(ASSEMBLY.contains(&format!("#define {name} {v:#010x}u\n")), "{name} {v:#010x}");
         }
     }

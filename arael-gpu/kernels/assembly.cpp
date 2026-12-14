@@ -34,6 +34,9 @@ typedef SCALAR F;
 // instead of adding them (its tile's only writer).
 #define TILE_STORE 0x80000000u
 
+// The entries a warp of reduce_entity_warp sums at once.
+#define ENTRY_CHUNK 0x00000008u
+
 // The helpers of arael's external functions (arael-sym's EXTERN_CPP), as
 // arael::utils computes them, for float, double and df32.
 
@@ -851,23 +854,27 @@ DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, GLOBAL const 
     }
 }
 
-// One entity side's sums, one thread per (entity slot, entry) over `slots`
-// slots: an entity of N parameters has N (N + 1) / 2 entries of its tile's
-// upper triangle, then N of the gradient. Entry (i, j) of the tile sums
-// 2 d_i d_j, entry i of the gradient 2 r d_i, over the rows of the slot's
-// instances inst[off[s]..off[s + 1]], its derivatives at OFF in each
-// row of STRIDE values of a record of R rows. idx and tile are the entity
-// array's global indices and tiles; t is the thread's global index. A slot
-// without instances here writes nothing (its tile may be another side's to
-// store). For entities of few instances; reduce_entity_block for many.
+// One entity side's sums, one thread per (entity slot, listed entry) over
+// `slots` slots: an entity of N parameters has N (N + 1) / 2 entries of its
+// tile's upper triangle, then N of the gradient (entity_entry); the side
+// lists in live[0..nlive] those whose parameters are live in some entity of
+// its table (src/device.rs, side_entries), and a slot whose own parameter
+// is fixed skips its entry. Entry (i, j) of the tile sums 2 d_i d_j, entry
+// i of the gradient 2 r d_i, over the rows of the slot's instances
+// inst[off[s]..off[s + 1]], its derivatives at OFF in each row of STRIDE
+// values of a record of R rows. idx and tile are the entity array's global
+// indices and tiles; t is the thread's global index. A slot without
+// instances here writes nothing (its tile may be another side's to store).
+// For entities of few instances; reduce_entity_block and
+// reduce_entity_warp for many.
 template <u32 N, u32 R, u32 STRIDE, u32 OFF>
 DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
-                          GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h,
-                          GLOBAL V* RESTRICT g, u32 slots, u32 t) {
-    const u32 ne = N * (N + 1) / 2 + N;
-    if (t >= slots * ne) return;
-    u32 s = t / ne;
-    const EntityEntry x = entity_entry<N>(t - s * ne);
+                          GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile,
+                          GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots,
+                          u32 nlive, u32 t) {
+    if (t >= slots * nlive) return;
+    u32 s = t / nlive;
+    const EntityEntry x = entity_entry<N>(live[t - s * nlive]);
     u32 q0 = off[s], q1 = off[s + 1];
     if (q0 == q1) return;
     u32 gi = idx[s * N + x.i];
@@ -953,6 +960,64 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
         const u32 gj = x.grad ? 0u : idx[s * N + x.j];
         if (!x.grad && gj == FIXED) continue;
         entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum);
+    }
+}
+
+// reduce_entity's sums for wide entities of many instances (a camera of 16
+// parameter slots seen thousands of times, of which its model refines a
+// few), a warp per (slot, chunk of ENTRY_CHUNK listed entries): the side's
+// live entries live[0..nlive], as reduce_entity takes them, a chunk of them
+// a warp. The warp's lanes take the slot's instances in turn, each summing
+// the chunk's entries; warp_sum adds up the lanes, and lane m stores the
+// chunk's entry m as reduce_entity does. A thread holds ENTRY_CHUNK
+// accumulators, where reduce_entity_block holds every entry of the entity.
+// t is the thread's global index; a warp is uniform in its slot and chunk.
+template <u32 N, u32 R, u32 STRIDE, u32 OFF>
+DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
+                               GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
+                               GLOBAL const u32* RESTRICT tile, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
+                               GLOBAL V* RESTRICT g, u32 slots, u32 nlive, u32 t) {
+    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    const u32 w = t / WARP;
+    const u32 lane = t % WARP;
+    // uniform over the warp: every lane returns, or none
+    if (w >= slots * chunks) return;
+    const u32 s = w / chunks;
+    const u32 first = (w - s * chunks) * ENTRY_CHUNK;
+    const u32 q0 = off[s], q1 = off[s + 1];
+    if (q0 == q1) return;
+    // the chunk's entries; past the list, entry (0, 0) summed and not stored
+    u32 ei[ENTRY_CHUNK];
+    u32 ej[ENTRY_CHUNK];
+    bool eg[ENTRY_CHUNK];
+    V acc[ENTRY_CHUNK];
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const EntityEntry x = entity_entry<N>(first + m < nlive ? live[first + m] : 0u);
+        ei[m] = x.i;
+        ej[m] = x.j;
+        eg[m] = x.grad;
+        acc[m] = 0.0f;
+    }
+    for (u32 q = q0 + lane; q < q1; q += WARP) {
+        GLOBAL const F* r = rec + inst[q] * (R * STRIDE);
+#pragma unroll
+        for (u32 row = 0; row < R; row++) {
+            GLOBAL const F* rr = r + row * STRIDE;
+#pragma unroll
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], rr[OFF + ei[m]], eg[m] ? rr[0] : rr[OFF + ej[m]]);
+        }
+    }
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        V sum = warp_sum(acc[m]);
+        if (lane != m || first + m >= nlive) continue;
+        sum += sum;
+        const u32 gi = idx[s * N + ei[m]];
+        if (gi == FIXED) continue;
+        const u32 gj = eg[m] ? 0u : idx[s * N + ej[m]];
+        if (!eg[m] && gj == FIXED) continue;
+        entity_put(h, g, tile + s * 3, eg[m], gi, gj, sum);
     }
 }
 
