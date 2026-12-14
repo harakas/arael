@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arael_gpu::{Arg, Device, FIXED, GpuError, Launch, Scope, Section, TILE_STORE, Values, WIDE, Wide};
+use arael_gpu::{Arg, Device, ENTRY_CHUNK, FIXED, GpuError, Launch, Scope, Section, TILE_STORE, Values, WIDE, Wide};
 
 /// A root's device layout, as its generated code describes it.
 #[derive(Clone, Debug)]
@@ -533,6 +533,9 @@ pub struct DeviceCheck {
 /// Threads per block of every assembly kernel (`kernels/assembly.cpp`).
 const THREADS: u32 = 256;
 
+/// Lanes of a kernel's warp (`arael_gpu.h`'s `WARP`, on every device).
+const WARP: usize = 32;
+
 /// The environment variable naming the directory a device assembly writes
 /// the translation unit it compiles to, as `<root>.<target>.<wide>.cu`
 /// (`SPath.sm_89.f64.cu`): the architecture's and the layout's defines,
@@ -573,35 +576,86 @@ fn record_width(shape: &DeviceShape, c: usize) -> usize {
     k.rows * (1 + k.params(shape))
 }
 
-/// Per constraint, per pair of its sides: the entries of the pair's cross
-/// tiles that some slot writes, `i | j << 16` for each parameter `i` of
-/// side A's entity and `j` of side B's that is live (not [`FIXED`]) in some
-/// entity of its table, `i` major. The cross kernels take a thread per
-/// slot and listed entry, so a parameter fixed in every entity (a camera
-/// model's unused slots) takes no thread; a slot whose own parameter is
-/// fixed still skips its entry.
-///
-/// ```text
-/// entities A of 2 parameters, the second fixed everywhere; B of 3, all live
-/// -> [0 | 0 << 16, 0 | 1 << 16, 0 | 2 << 16]
-/// ```
-fn cross_entries(shape: &DeviceShape, st: &DeviceStructure) -> Vec<Vec<Vec<u32>>> {
-    let live: Vec<Vec<bool>> = shape
+/// Per entity table, per parameter of its entities: whether it is live (not
+/// [`FIXED`]) in some entity of the table. A table whose parameters are all
+/// live by one of its entities (points, poses) is read no further.
+fn live_params(shape: &DeviceShape, st: &DeviceStructure) -> Vec<Vec<bool>> {
+    shape
         .entities
         .iter()
         .zip(&st.idx)
         .map(|(&n, idx)| {
             let mut live = vec![false; n];
             if n > 0 {
-                for (k, &g) in idx.iter().enumerate() {
-                    if g != FIXED {
-                        live[k % n] = true;
+                for entity in idx.chunks_exact(n) {
+                    for (l, &g) in live.iter_mut().zip(entity) {
+                        *l |= g != FIXED;
+                    }
+                    if live.iter().all(|&l| l) {
+                        break;
                     }
                 }
             }
             live
         })
-        .collect();
+        .collect()
+}
+
+/// Per constraint, per side: the entries of its entities' tiles and
+/// gradients that some slot writes, as the kernels number them (the tile's
+/// upper triangle row by row, then the gradient): tile entry (i, j) when
+/// parameters i and j are live in some entity of the side's table
+/// (`live`, [`live_params`]), gradient entry i when i is. The entity
+/// kernels take their threads (or warps) over these entries only.
+///
+/// ```text
+/// entities of 3 parameters, the second fixed everywhere
+/// -> tile (0,0) 0, (0,2) 2, (2,2) 5; gradient 0 6, 2 8: [0, 2, 5, 6, 8]
+/// ```
+fn side_entries(shape: &DeviceShape, live: &[Vec<bool>]) -> Vec<Vec<Vec<u32>>> {
+    shape
+        .constraints
+        .iter()
+        .map(|k| {
+            k.sides
+                .iter()
+                .map(|&e| {
+                    let (n, live) = (shape.entities[e], &live[e]);
+                    let mut entries = Vec::new();
+                    let mut at = 0u32;
+                    for i in 0..n {
+                        for j in i..n {
+                            if live[i] && live[j] {
+                                entries.push(at);
+                            }
+                            at += 1;
+                        }
+                    }
+                    for (i, &l) in live.iter().enumerate() {
+                        if l {
+                            entries.push(at + i as u32);
+                        }
+                    }
+                    entries
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Per constraint, per pair of its sides: the entries of the pair's cross
+/// tiles that some slot writes, `i | j << 16` for each parameter `i` of
+/// side A's entity and `j` of side B's that is live (not [`FIXED`]) in some
+/// entity of its table (`live`, [`live_params`]), `i` major. The cross
+/// kernels take a thread per slot and listed entry, so a parameter fixed
+/// in every entity (a camera model's unused slots) takes no thread; a slot
+/// whose own parameter is fixed still skips its entry.
+///
+/// ```text
+/// entities A of 2 parameters, the second fixed everywhere; B of 3, all live
+/// -> [0 | 0 << 16, 0 | 1 << 16, 0 | 2 << 16]
+/// ```
+fn cross_entries(shape: &DeviceShape, live: &[Vec<bool>]) -> Vec<Vec<Vec<u32>>> {
     shape
         .constraints
         .iter()
@@ -670,6 +724,9 @@ fn columns(shape: &DeviceShape, slots: &[usize], cross_slots: &[usize], counts: 
         for (i, &e) in k.sides.iter().enumerate() {
             v.push(col(format!("C{c}_OFF{i}"), 4, slots[e] + 1));
             v.push(col(format!("C{c}_INST{i}"), 4, n));
+            // at most every entry of the entity's tile and gradient ([`side_entries`])
+            let ne = shape.entities[e];
+            v.push(col(format!("C{c}_ELIVE{i}"), 4, ne * (ne + 1) / 2 + ne));
         }
         for (p, &(i, j, x)) in k.pairs.iter().enumerate() {
             v.push(col(format!("C{c}_XOFF{p}"), 4, cross_slots[x] + 1));
@@ -763,22 +820,42 @@ impl Layout {
 
 /// A constraint's kernels: the instance kernel (records and cost parts),
 /// the sum of its cost parts, the cost alone, and the sums of its records
-/// per side (a thread per entry, and a block per entity for entities of
-/// many instances: [`HEAVY_SIDE`]) and per pair's cross tiles.
+/// per side (a thread per live entry; for entities of many instances,
+/// [`HEAVY_SIDE`], a block per entity, or a warp per entity and chunk of
+/// live entries where [`warp_chunks_pay`]) and per pair's cross tiles.
 struct ConstraintKernels<K> {
     gh: K,
     csum: K,
     cost: K,
     sides: Vec<K>,
     side_blocks: Vec<K>,
+    side_warps: Vec<K>,
     pairs: Vec<K>,
+}
+
+/// Whether a side of many instances, its entity of `entries` tile and
+/// gradient entries, `live` of them listed, takes a warp per entity and
+/// chunk of listed entries (`reduce_entity_warp`) rather than a block per
+/// entity (`reduce_entity_block`): when the listed entries, rounded up to
+/// whole chunks of `ENTRY_CHUNK`, are at most half of `entries`.
+///
+/// The block's threads sum every entry, live or not, in one pass over the
+/// records; the warps make a pass per chunk, at about twice the block's
+/// cost per entry. A 16-parameter camera with 2 parameters live (5 of 152
+/// entries) takes the warps, a 9-parameter camera with all of them live
+/// (54 of 54) the block.
+fn warp_chunks_pay(entries: usize, live: usize) -> bool {
+    let chunk = ENTRY_CHUNK as usize;
+    2 * live.div_ceil(chunk) * chunk <= entries
 }
 
 /// The instances per entity slot, on average over a constraint side, from
 /// which the side's sums take a block of [`THREADS`] threads per entity
-/// (`reduce_entity_block`) instead of a thread per entry: a thread per entry
-/// loops over all of its entity's instances alone, a chain of thousands of
-/// dependent loads for the poses of a bundle adjustment.
+/// (`reduce_entity_block`), or a warp per entity and chunk of live entries
+/// (`reduce_entity_warp`) where [`warp_chunks_pay`], instead of
+/// a thread per entry: a thread per entry loops over all of its entity's
+/// instances alone, a chain of thousands of dependent loads for the poses
+/// of a bundle adjustment.
 pub const HEAVY_SIDE: usize = 64;
 
 /// The kernels of one [`ReferenceKind`]: the values, the values with
@@ -873,6 +950,10 @@ pub struct DeviceAssembly<T, D: Device> {
     slots: Vec<usize>,
     cross_slots: Vec<usize>,
     counts: Vec<usize>,
+    /// Per constraint, per side: its live entries ([`side_entries`]), the
+    /// threads (or, in chunks of [`ENTRY_CHUNK`], warps) an entity of its
+    /// sums takes.
+    side_live: Vec<Vec<usize>>,
     /// Per constraint, per pair: its live entries ([`cross_entries`]), the
     /// threads a slot of its cross kernel takes.
     cross_live: Vec<Vec<usize>>,
@@ -1355,11 +1436,12 @@ fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize)
 
 /// The block's structure columns into `image` (the structure range): the
 /// entity tables' indices and tiles, the referenced fields' step offsets,
-/// the cross tiles, the instances' slots and their [`Groups`], the pairs'
-/// live entries (`xlive`, [`cross_entries`]), each column (or range of at
-/// least `min` instances of an instance column) a job on up to `threads`
-/// threads of the worker pool. Returns per referenced field, per slot, the
-/// step's first live global index (the key of its reference).
+/// the cross tiles, the instances' slots and their [`Groups`], the sides'
+/// and the pairs' live entries (`elive`, [`side_entries`]; `xlive`,
+/// [`cross_entries`]), each column (or range of at least `min` instances of
+/// an instance column) a job on up to `threads` threads of the worker pool.
+/// Returns per referenced field, per slot, the step's first live global
+/// index (the key of its reference).
 #[allow(clippy::too_many_arguments)]
 fn write_structure(
     image: &mut [u8],
@@ -1369,7 +1451,7 @@ fn write_structure(
     slots: &[usize],
     t: &Tiles,
     groups: &[Groups],
-    xlive: &[Vec<Vec<u32>>],
+    (elive, xlive): (&[Vec<Vec<u32>>], &[Vec<Vec<u32>>]),
     (threads, min): (usize, usize),
 ) -> Vec<Vec<u32>> {
     use arael_gpu::bytemuck::cast_slice;
@@ -1420,6 +1502,8 @@ fn write_structure(
         for (i, (ptr, list)) in g.sides.iter().enumerate() {
             jobs.push((offset[&format!("C{c}_OFF{i}")], ptr.len() * 4, Fill::Copy(cast_slice(ptr))));
             jobs.push((offset[&format!("C{c}_INST{i}")], list.len() * 4, Fill::Copy(cast_slice(list))));
+            let entries = &elive[c][i];
+            jobs.push((offset[&format!("C{c}_ELIVE{i}")], entries.len() * 4, Fill::Copy(cast_slice(entries))));
         }
         for (p, (ptr, list)) in g.pairs.iter().enumerate() {
             jobs.push((offset[&format!("C{c}_XOFF{p}")], ptr.len() * 4, Fill::Copy(cast_slice(ptr))));
@@ -1512,6 +1596,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             entries.extend(["gh", "csum", "cost"].map(|e| format!("__dk{c}_{e}")));
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_r{i}")));
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rb{i}")));
+            entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rw{i}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_x{p}")));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
@@ -1535,6 +1620,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     cost: k(),
                     sides: c.sides.iter().map(|_| k()).collect(),
                     side_blocks: c.sides.iter().map(|_| k()).collect(),
+                    side_warps: c.sides.iter().map(|_| k()).collect(),
                     pairs: c.pairs.iter().map(|_| k()).collect(),
                 })
                 .collect(),
@@ -1543,9 +1629,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
-        let xlive = cross_entries(&shape, &st);
-        let cross_live = xlive.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
-        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, &xlive, (threads, PAR_MIN));
+        let live = live_params(&shape, &st);
+        let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
+        let counts_of = |lists: &[Vec<Vec<u32>>]| lists.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
+        let (side_live, cross_live) = (counts_of(&elive), counts_of(&xlive));
+        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive), (threads, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
@@ -1557,6 +1645,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             slots,
             cross_slots,
             counts,
+            side_live,
             cross_live,
             nh: pattern.val_count(),
             zero_h,
@@ -1656,6 +1745,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'C', "XOFF") => ("u32", "", "per cross tile slot: where its instances start in XINST"),
                 (b'C', "XINST") => ("u32", "", "the instances grouped by this pair's cross tile"),
                 (b'C', "XLIVE") => ("u32", "", "per pair: its cross tiles' entries some slot writes, i | j << 16 (parameters live in some entity of each side)"),
+                (b'C', "ELIVE") => ("u32", "", "per side: its entities' tile and gradient entries some slot writes (parameters live in some entity)"),
                 (b'C', "D") => (f, "F", "per instance: one datum of the constraint"),
                 (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and their partials"),
                 (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64), an 8-byte slot each"),
@@ -1783,16 +1873,22 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let (k, shape) = (&self.kernels.constraints[c], &self.shape.constraints[c]);
             self.run(&k.gh, n, &[b, l, Arg::U32(n as u32)])?;
             self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
-            // per side its entities' tiles and gradients, a thread per entry
-            // or, for entities of many instances, a block per entity; per
-            // pair its cross tiles, a thread per live entry
-            for ((&e, kr), kb) in shape.sides.iter().zip(&k.sides).zip(&k.side_blocks) {
-                let (ne, se) = (self.shape.entities[e], self.slots[e]);
-                let args = [b, l, h, g, Arg::U32(se as u32)];
-                if se > 0 && n >= HEAVY_SIDE * se {
-                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args)?;
+            // per side its entities' tiles and gradients: a thread per live
+            // entry, or for entities of many instances a block per entity,
+            // or for few live entries a warp per entity and chunk of them;
+            // per pair its cross tiles, a thread per live entry
+            let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
+            for ((&e, ((kr, kb), kw)), &live) in shape.sides.iter().zip(side_kernels).zip(&self.side_live[c]) {
+                let (np, se) = (self.shape.entities[e], self.slots[e]);
+                let entries = np * (np + 1) / 2 + np;
+                let args = [b, l, h, g, Arg::U32(se as u32), Arg::U32(live as u32)];
+                if se == 0 || n < HEAVY_SIDE * se {
+                    self.run(kr, se * live, &args)?;
+                } else if warp_chunks_pay(entries, live) {
+                    let warps = se * live.div_ceil(ENTRY_CHUNK as usize);
+                    self.run(kw, warps * WARP, &args)?;
                 } else {
-                    self.run(kr, se * (ne * (ne + 1) / 2 + ne), &args)?;
+                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..5])?;
                 }
             }
             for ((&(_, _, x), kx), &live) in shape.pairs.iter().zip(&k.pairs).zip(&self.cross_live[c]) {
@@ -2374,12 +2470,15 @@ mod tests {
         stores(&shape, &want, &mut t, pattern.nblocks());
         let layout = Layout::new(columns(&shape, &[s0, s1], &[nrows], &[nrows, 40], 8, Values::of(8, Wide::F64)));
         let offset = layout.index();
-        // no parameter is fixed in every entity: all 3 x 2 entries are live
-        let xlive = cross_entries(&shape, &st);
+        // no parameter is fixed in every entity: all 3 x 2 entries are live,
+        // and every entry of each side's tiles and gradients
+        let xlive = cross_entries(&shape, &live_params(&shape, &st));
         assert_eq!(xlive, vec![vec![vec![0, 1 << 16, 1, 1 | 1 << 16, 2, 2 | 1 << 16]], vec![]]);
+        let elive = side_entries(&shape, &live_params(&shape, &st));
+        assert_eq!(elive, vec![vec![(0..9).collect::<Vec<u32>>(), (0..5).collect()], vec![(0..5).collect()]]);
         let write = |par| {
             let mut image = vec![0u8; layout.structure_bytes];
-            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, &xlive, par);
+            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, (&elive, &xlive), par);
             (image, refs)
         };
         let image_one = write((1, usize::MAX));
@@ -2388,6 +2487,25 @@ mod tests {
         assert!(slots0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(cols[0].iter().copied()));
         let live0 = &image_one.0[offset["C0_XLIVE0"]..offset["C0_XLIVE0"] + 4 * 6];
         assert!(live0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(xlive[0][0].iter().copied()));
+    }
+
+    /// A side of many instances takes the warps when its live entries, in
+    /// whole chunks, fill at most half of its entity's entries.
+    #[test]
+    fn entities_of_few_live_entries_take_the_warps() {
+        // a 16-parameter camera, 152 entries: 2, 4, 8 and 16 parameters live
+        assert!(warp_chunks_pay(152, 5));
+        assert!(warp_chunks_pay(152, 14));
+        assert!(warp_chunks_pay(152, 44));
+        assert!(!warp_chunks_pay(152, 152));
+        // a pose (27 entries) and a 9-parameter camera (54), all live
+        assert!(!warp_chunks_pay(27, 27));
+        assert!(!warp_chunks_pay(54, 54));
+        // the 9-parameter camera with 3 (2 chunks) or 6 (4 chunks) live
+        assert!(warp_chunks_pay(54, 9));
+        assert!(!warp_chunks_pay(54, 27));
+        // nothing live: no warps to launch
+        assert!(warp_chunks_pay(27, 0));
     }
 
     /// A pair's live entries leave out the parameters fixed in every entity
@@ -2410,7 +2528,11 @@ mod tests {
             keep: vec![Vec::new()],
         };
         let entry = |i: u32, j: u32| i | j << 16;
-        assert_eq!(cross_entries(&shape, &st), vec![vec![vec![entry(0, 0), entry(0, 1), entry(2, 0), entry(2, 1)]]]);
+        assert_eq!(cross_entries(&shape, &live_params(&shape, &st)), vec![vec![vec![entry(0, 0), entry(0, 1), entry(2, 0), entry(2, 1)]]]);
+        // side A, 3 parameters: tile entries (0,0) 0, (0,1) 1, (0,2) 2, (1,1) 3,
+        // (1,2) 4, (2,2) 5, gradient 6, 7, 8; parameter 1 takes 1, 3, 4, 7.
+        // Side B: all of (0,0) 0, (0,1) 1, (1,1) 2, gradient 3, 4.
+        assert_eq!(side_entries(&shape, &live_params(&shape, &st)), vec![vec![vec![0, 2, 5, 6, 8], vec![0, 1, 2, 3, 4]]]);
     }
 
     /// Which kernels store their tiles, and whether H is zeroed first. A

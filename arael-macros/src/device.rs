@@ -878,11 +878,17 @@ fn cpp_kernels(
     );
     for (i, (&n, &off)) in ns.iter().zip(&offs).enumerate() {
         reduce.push_str(&format!(
-            "\n// C{cid}, side {i}: each entity's tile and gradient, summed over its instances' records\n\
+            "\n// C{cid}, side {i}: each entity's tile and gradient, summed over its instances' records, a thread per live entry\n\
              // ({n} parameters, the partials from value {off} of a row on)\n\
-             KERNEL_THREADS(256) void __dk{cid}_r{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots) {{\n\
+             KERNEL_THREADS(256) void __dk{cid}_r{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots, u32 nlive) {{\n\
              reduce_entity<{n}u, {rows}u, {stride}u, {off}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, slots, global_x());\n}}\n"
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, slots, nlive, global_x());\n}}\n"
+        ));
+        reduce.push_str(&format!(
+            "\n// C{cid}, side {i}, for wide entities of many instances: a warp per entity and chunk of live entries\n\
+             KERNEL_THREADS(256) void __dk{cid}_rw{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots, u32 nlive) {{\n\
+             reduce_entity_warp<{n}u, {rows}u, {stride}u, {off}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, slots, nlive, global_x());\n}}\n"
         ));
         let ne = n * (n + 1) / 2 + n;
         reduce.push_str(&format!(

@@ -1889,17 +1889,64 @@ fn many_observations_scene<T: Float>() -> Parts<T> {
     (cameras, points, observations)
 }
 
+/// [`many_observations_scene`] with every camera's intrinsics fixed: 27 of
+/// the camera's 54 entries live, more than half in whole chunks, so the
+/// cameras' sums take a block per camera, skipping the fixed entries.
+fn many_observations_fixed_intrinsics_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = many_observations_scene::<T>();
+    for c in cameras.iter_mut() {
+        c.intr.optimize = false;
+    }
+    (cameras, points, observations)
+}
+
+/// [`many_observations_scene`] with only the cameras' rotations live: 9 of
+/// the camera's 54 entries, from its middle, so the cameras' sums take a
+/// warp per camera and chunk of entries (`reduce_entity_warp`), the second
+/// chunk holding one entry.
+fn many_observations_rotations_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = many_observations_scene::<T>();
+    for c in cameras.iter_mut() {
+        c.t.optimize = false;
+        c.intr.optimize = false;
+    }
+    (cameras, points, observations)
+}
+
 #[test]
 fn cameras_of_many_observations_assemble_on_the_device_as_on_the_cpu() {
+    cameras_of_many_observations_assemble(many_observations_scene::<f32>, many_observations_scene::<f64>, "cameras of many observations");
+}
+
+#[test]
+fn cameras_of_many_observations_and_fixed_intrinsics_assemble_on_the_device_as_on_the_cpu() {
+    cameras_of_many_observations_assemble(
+        many_observations_fixed_intrinsics_scene::<f32>,
+        many_observations_fixed_intrinsics_scene::<f64>,
+        "cameras of many observations and fixed intrinsics",
+    );
+}
+
+#[test]
+fn cameras_of_many_observations_and_live_rotations_only_assemble_on_the_device_as_on_the_cpu() {
+    cameras_of_many_observations_assemble(
+        many_observations_rotations_scene::<f32>,
+        many_observations_rotations_scene::<f64>,
+        "cameras of many observations and live rotations only",
+    );
+}
+
+/// The device assembly of a scene of `make32` (and its f64 twin `make64`)
+/// against the CPU's: in f32, and in f64 on a device with f64.
+fn cameras_of_many_observations_assemble(make32: impl Fn() -> Parts<f32>, make64: impl Fn() -> Parts<f64>, what: &str) {
     use arael::__gpu::Wide;
-    let what = "cameras of many observations";
-    let (cameras, points, observations) = many_observations_scene::<f32>();
+    let (cameras, points, observations) = make32();
     checks_f32(&mut SceneF { cameras, points, observations }, 1e-5, 1e-4, what);
     if !checks_f64(what) {
         return;
     }
     for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
-        let (cameras, points, observations) = many_observations_scene::<f64>();
+        let (cameras, points, observations) = make64();
         let mut s = Scene { cameras, points, observations };
         let mut x = Vec::new();
         s.serialize(&mut x);
