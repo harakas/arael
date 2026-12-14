@@ -896,11 +896,11 @@ fn cpp_kernels(
     for (p, &(i, j)) in pairs.iter().enumerate() {
         let (ni, nj, oi, oj) = (ns[i], ns[j], offs[i], offs[j]);
         reduce.push_str(&format!(
-            "\n// C{cid}, cross tile {p} (sides {i} and {j}): each tile summed over its instances' products\n\
-             KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 slots) {{\n\
+            "\n// C{cid}, cross tile {p} (sides {i} and {j}): each tile summed over its instances' products, a thread per live entry\n\
+             KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 slots, u32 nlive) {{\n\
              reduce_cross<{ni}u, {nj}u, {rows}u, {stride}u, {oi}u, {oj}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
              COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
-             COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), h, slots, global_x());\n}}\n"
+             COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, slots, nlive, global_x());\n}}\n"
         ));
     }
     // the cost: the rows alone, or rho of their squared norm

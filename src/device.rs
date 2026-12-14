@@ -573,6 +573,56 @@ fn record_width(shape: &DeviceShape, c: usize) -> usize {
     k.rows * (1 + k.params(shape))
 }
 
+/// Per constraint, per pair of its sides: the entries of the pair's cross
+/// tiles that some slot writes, `i | j << 16` for each parameter `i` of
+/// side A's entity and `j` of side B's that is live (not [`FIXED`]) in some
+/// entity of its table, `i` major. The cross kernels take a thread per
+/// slot and listed entry, so a parameter fixed in every entity (a camera
+/// model's unused slots) takes no thread; a slot whose own parameter is
+/// fixed still skips its entry.
+///
+/// ```text
+/// entities A of 2 parameters, the second fixed everywhere; B of 3, all live
+/// -> [0 | 0 << 16, 0 | 1 << 16, 0 | 2 << 16]
+/// ```
+fn cross_entries(shape: &DeviceShape, st: &DeviceStructure) -> Vec<Vec<Vec<u32>>> {
+    let live: Vec<Vec<bool>> = shape
+        .entities
+        .iter()
+        .zip(&st.idx)
+        .map(|(&n, idx)| {
+            let mut live = vec![false; n];
+            if n > 0 {
+                for (k, &g) in idx.iter().enumerate() {
+                    if g != FIXED {
+                        live[k % n] = true;
+                    }
+                }
+            }
+            live
+        })
+        .collect();
+    shape
+        .constraints
+        .iter()
+        .map(|k| {
+            k.pairs
+                .iter()
+                .map(|&(i, j, _)| {
+                    let (a, b) = (k.sides[i], k.sides[j]);
+                    let mut entries = Vec::new();
+                    for (ia, _) in live[a].iter().enumerate().filter(|(_, l)| **l) {
+                        for (jb, _) in live[b].iter().enumerate().filter(|(_, l)| **l) {
+                            entries.push(ia as u32 | (jb as u32) << 16);
+                        }
+                    }
+                    entries
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The image's columns of an instance's words: `S<i>` per side, the first
 /// words of its row. Its cross slots, a word per pair after them, stay on
 /// the host: no kernel reads them, the instances are grouped by them
@@ -621,9 +671,11 @@ fn columns(shape: &DeviceShape, slots: &[usize], cross_slots: &[usize], counts: 
             v.push(col(format!("C{c}_OFF{i}"), 4, slots[e] + 1));
             v.push(col(format!("C{c}_INST{i}"), 4, n));
         }
-        for (p, &(_, _, x)) in k.pairs.iter().enumerate() {
+        for (p, &(i, j, x)) in k.pairs.iter().enumerate() {
             v.push(col(format!("C{c}_XOFF{p}"), 4, cross_slots[x] + 1));
             v.push(col(format!("C{c}_XINST{p}"), 4, n));
+            // at most every entry of the pair's tile ([`cross_entries`])
+            v.push(col(format!("C{c}_XLIVE{p}"), 4, shape.entities[k.sides[i]] * shape.entities[k.sides[j]]));
         }
     }
     let structure = v.len();
@@ -821,6 +873,9 @@ pub struct DeviceAssembly<T, D: Device> {
     slots: Vec<usize>,
     cross_slots: Vec<usize>,
     counts: Vec<usize>,
+    /// Per constraint, per pair: its live entries ([`cross_entries`]), the
+    /// threads a slot of its cross kernel takes.
+    cross_live: Vec<Vec<usize>>,
     /// H's values in the pattern laid out against.
     nh: usize,
     /// Whether an assembly zeroes H first: not when every block of H is
@@ -1300,11 +1355,11 @@ fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize)
 
 /// The block's structure columns into `image` (the structure range): the
 /// entity tables' indices and tiles, the referenced fields' step offsets,
-/// the cross tiles, the instances' slots and their [`Groups`], each column
-/// (or range of at least `min` instances of an instance column) a job on
-/// up to `threads` threads of the worker pool. Returns per referenced
-/// field, per slot, the step's first live global index (the key of its
-/// reference).
+/// the cross tiles, the instances' slots and their [`Groups`], the pairs'
+/// live entries (`xlive`, [`cross_entries`]), each column (or range of at
+/// least `min` instances of an instance column) a job on up to `threads`
+/// threads of the worker pool. Returns per referenced field, per slot, the
+/// step's first live global index (the key of its reference).
 #[allow(clippy::too_many_arguments)]
 fn write_structure(
     image: &mut [u8],
@@ -1314,6 +1369,7 @@ fn write_structure(
     slots: &[usize],
     t: &Tiles,
     groups: &[Groups],
+    xlive: &[Vec<Vec<u32>>],
     (threads, min): (usize, usize),
 ) -> Vec<Vec<u32>> {
     use arael_gpu::bytemuck::cast_slice;
@@ -1368,6 +1424,8 @@ fn write_structure(
         for (p, (ptr, list)) in g.pairs.iter().enumerate() {
             jobs.push((offset[&format!("C{c}_XOFF{p}")], ptr.len() * 4, Fill::Copy(cast_slice(ptr))));
             jobs.push((offset[&format!("C{c}_XINST{p}")], list.len() * 4, Fill::Copy(cast_slice(list))));
+            let entries = &xlive[c][p];
+            jobs.push((offset[&format!("C{c}_XLIVE{p}")], entries.len() * 4, Fill::Copy(cast_slice(entries))));
         }
     }
     // each job its own slice of the image, cut in offset order
@@ -1485,7 +1543,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
-        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (threads, PAR_MIN));
+        let xlive = cross_entries(&shape, &st);
+        let cross_live = xlive.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
+        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, &xlive, (threads, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
@@ -1497,6 +1557,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             slots,
             cross_slots,
             counts,
+            cross_live,
             nh: pattern.val_count(),
             zero_h,
             ref_index,
@@ -1594,6 +1655,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'C', "INST") => ("u32", "", "the instances grouped by this side's entity"),
                 (b'C', "XOFF") => ("u32", "", "per cross tile slot: where its instances start in XINST"),
                 (b'C', "XINST") => ("u32", "", "the instances grouped by this pair's cross tile"),
+                (b'C', "XLIVE") => ("u32", "", "per pair: its cross tiles' entries some slot writes, i | j << 16 (parameters live in some entity of each side)"),
                 (b'C', "D") => (f, "F", "per instance: one datum of the constraint"),
                 (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and their partials"),
                 (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64), an 8-byte slot each"),
@@ -1723,7 +1785,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
             // per side its entities' tiles and gradients, a thread per entry
             // or, for entities of many instances, a block per entity; per
-            // pair its cross tiles, a thread per entry
+            // pair its cross tiles, a thread per live entry
             for ((&e, kr), kb) in shape.sides.iter().zip(&k.sides).zip(&k.side_blocks) {
                 let (ne, se) = (self.shape.entities[e], self.slots[e]);
                 let args = [b, l, h, g, Arg::U32(se as u32)];
@@ -1733,9 +1795,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     self.run(kr, se * (ne * (ne + 1) / 2 + ne), &args)?;
                 }
             }
-            for (&(i, j, x), kx) in shape.pairs.iter().zip(&k.pairs) {
-                let (ni, nj, sx) = (self.shape.entities[shape.sides[i]], self.shape.entities[shape.sides[j]], self.cross_slots[x]);
-                self.run(kx, sx * ni * nj, &[b, l, h, Arg::U32(sx as u32)])?;
+            for ((&(_, _, x), kx), &live) in shape.pairs.iter().zip(&k.pairs).zip(&self.cross_live[c]) {
+                let sx = self.cross_slots[x];
+                self.run(kx, sx * live, &[b, l, h, Arg::U32(sx as u32), Arg::U32(live as u32)])?;
             }
         }
         Ok(())
@@ -2312,15 +2374,43 @@ mod tests {
         stores(&shape, &want, &mut t, pattern.nblocks());
         let layout = Layout::new(columns(&shape, &[s0, s1], &[nrows], &[nrows, 40], 8, Values::of(8, Wide::F64)));
         let offset = layout.index();
+        // no parameter is fixed in every entity: all 3 x 2 entries are live
+        let xlive = cross_entries(&shape, &st);
+        assert_eq!(xlive, vec![vec![vec![0, 1 << 16, 1, 1 | 1 << 16, 2, 2 | 1 << 16]], vec![]]);
         let write = |par| {
             let mut image = vec![0u8; layout.structure_bytes];
-            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, par);
+            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, &xlive, par);
             (image, refs)
         };
         let image_one = write((1, usize::MAX));
         assert_eq!(write((4, 7)), image_one);
         let slots0 = &image_one.0[offset["C0_S0"]..offset["C0_S0"] + 4 * nrows];
         assert!(slots0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(cols[0].iter().copied()));
+        let live0 = &image_one.0[offset["C0_XLIVE0"]..offset["C0_XLIVE0"] + 4 * 6];
+        assert!(live0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(xlive[0][0].iter().copied()));
+    }
+
+    /// A pair's live entries leave out the parameters fixed in every entity
+    /// of a side, and keep a parameter fixed in some entities only.
+    #[test]
+    fn a_pairs_live_entries_leave_out_parameters_fixed_everywhere() {
+        let shape = DeviceShape {
+            entities: vec![3, 2],
+            references: Vec::new(),
+            crosses: 1,
+            constraints: vec![DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] }],
+            entity_data: vec![0, 0],
+            root_data: 0,
+        };
+        // side A: parameter 1 fixed in both entities; side B: parameter 0
+        // fixed in one of its two entities
+        let st = DeviceStructure {
+            idx: vec![vec![0, FIXED, 1, 2, FIXED, 3], vec![FIXED, 4, 5, 6]],
+            rows: vec![Vec::new()],
+            keep: vec![Vec::new()],
+        };
+        let entry = |i: u32, j: u32| i | j << 16;
+        assert_eq!(cross_entries(&shape, &st), vec![vec![vec![entry(0, 0), entry(0, 1), entry(2, 0), entry(2, 1)]]]);
     }
 
     /// Which kernels store their tiles, and whether H is zeroed first. A

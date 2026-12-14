@@ -1911,6 +1911,41 @@ fn cameras_of_many_observations_assemble_on_the_device_as_on_the_cpu() {
     }
 }
 
+/// Six cameras and 60 points, every camera's intrinsics fixed and camera
+/// 1's translation fixed: the point-camera cross kernels take threads for
+/// the 3 x 6 entries live in some camera, not all 3 x 9, and camera 1's
+/// fixed translation is still skipped by its own slot.
+fn fixed_everywhere_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = consistent_scene_of::<T>(6, 60, 23);
+    for c in cameras.iter_mut() {
+        c.intr.optimize = false;
+    }
+    cameras[1].t.optimize = false;
+    (cameras, points, observations)
+}
+
+#[test]
+fn cross_blocks_of_parameters_fixed_in_every_camera_assemble_on_the_device_as_on_the_cpu() {
+    use arael::__gpu::Wide;
+    let what = "cameras of fixed intrinsics";
+    let (cameras, points, observations) = fixed_everywhere_scene::<f32>();
+    checks_f32(&mut SceneF { cameras, points, observations }, 1e-5, 1e-4, what);
+    if !checks_f64(what) {
+        return;
+    }
+    for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
+        let (cameras, points, observations) = fixed_everywhere_scene::<f64>();
+        let mut s = Scene { cameras, points, observations };
+        let mut x = Vec::new();
+        s.serialize(&mut x);
+        let x1 = perturbed(&x);
+        let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), wide);
+        assert!(chk.values > 0);
+        assert!((chk.device_cost - chk.host_cost).abs() <= tol * chk.host_cost, "{wide:?}: {chk:?}");
+        assert!(chk.grad_err < tol && chk.hess_err < tol, "{wide:?}: {chk:?}");
+    }
+}
+
 /// A point of f32 parameters and data in an f64 root.
 #[arael::model]
 #[arael(constraint(hb, { [(narrowpt.x - narrowpt.mx) * 2.0, narrowpt.x * narrowpt.x - narrowpt.mx] }))]
