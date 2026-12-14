@@ -822,7 +822,9 @@ impl Layout {
 /// the sum of its cost parts, the cost alone, and the sums of its records
 /// per side (a thread per live entry; for entities of many instances,
 /// [`HEAVY_SIDE`], a block per entity, or a warp per entity and chunk of
-/// live entries where [`warp_chunks_pay`]) and per pair's cross tiles.
+/// live entries where [`warp_chunks_pay`]) and per pair's cross tiles (a
+/// thread per live entry; for cross slots of many instances a warp per slot
+/// and chunk of live entries).
 struct ConstraintKernels<K> {
     gh: K,
     csum: K,
@@ -831,6 +833,7 @@ struct ConstraintKernels<K> {
     side_blocks: Vec<K>,
     side_warps: Vec<K>,
     pairs: Vec<K>,
+    pair_warps: Vec<K>,
 }
 
 /// Whether a side of many instances, its entity of `entries` tile and
@@ -855,7 +858,10 @@ fn warp_chunks_pay(entries: usize, live: usize) -> bool {
 /// (`reduce_entity_warp`) where [`warp_chunks_pay`], instead of
 /// a thread per entry: a thread per entry loops over all of its entity's
 /// instances alone, a chain of thousands of dependent loads for the poses
-/// of a bundle adjustment.
+/// of a bundle adjustment. Likewise per cross slot, on average over a
+/// constraint pair, from which its cross tiles take a warp per slot and
+/// chunk of live entries (`reduce_cross_warp`): the pose-camera tile of a
+/// bundle adjustment's image, written by each of its observations.
 pub const HEAVY_SIDE: usize = 64;
 
 /// The kernels of one [`ReferenceKind`]: the values, the values with
@@ -1598,6 +1604,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rb{i}")));
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rw{i}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_x{p}")));
+            entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_xw{p}")));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut compiled = dev.compile_many(&source, &defines, &entries)?.into_iter();
@@ -1622,6 +1629,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     side_blocks: c.sides.iter().map(|_| k()).collect(),
                     side_warps: c.sides.iter().map(|_| k()).collect(),
                     pairs: c.pairs.iter().map(|_| k()).collect(),
+                    pair_warps: c.pairs.iter().map(|_| k()).collect(),
                 })
                 .collect(),
         };
@@ -1876,7 +1884,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             // per side its entities' tiles and gradients: a thread per live
             // entry, or for entities of many instances a block per entity,
             // or for few live entries a warp per entity and chunk of them;
-            // per pair its cross tiles, a thread per live entry
+            // per pair its cross tiles: a thread per live entry, or for cross
+            // slots of many instances a warp per slot and chunk of them
             let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
             for ((&e, ((kr, kb), kw)), &live) in shape.sides.iter().zip(side_kernels).zip(&self.side_live[c]) {
                 let (np, se) = (self.shape.entities[e], self.slots[e]);
@@ -1891,9 +1900,14 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..5])?;
                 }
             }
-            for ((&(_, _, x), kx), &live) in shape.pairs.iter().zip(&k.pairs).zip(&self.cross_live[c]) {
+            for ((&(_, _, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
                 let sx = self.cross_slots[x];
-                self.run(kx, sx * live, &[b, l, h, Arg::U32(sx as u32), Arg::U32(live as u32)])?;
+                let args = [b, l, h, Arg::U32(sx as u32), Arg::U32(live as u32)];
+                if sx > 0 && n >= HEAVY_SIDE * sx {
+                    self.run(kxw, sx * live.div_ceil(ENTRY_CHUNK as usize) * WARP, &args)?;
+                } else {
+                    self.run(kx, sx * live, &args)?;
+                }
             }
         }
         Ok(())
