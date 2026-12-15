@@ -1521,12 +1521,57 @@ fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize)
     covered != nblocks
 }
 
+/// Packing threads including the caller. Small uploads cost less to
+/// pack locally than to dispatch through the worker pool.
+fn packing_threads(threads: usize, bytes: usize) -> usize {
+    const BYTES_PER_THREAD: usize = 512 * 1024;
+    threads.min(bytes / BYTES_PER_THREAD).max(1)
+}
+
+/// Distributes disjoint column writes over at most `threads` workers.
+/// The pool starts one worker per item besides the caller. Give each
+/// worker a list, balancing large writes first.
+fn pack_columns<T: Send>(mut tasks: Vec<T>, threads: usize, weight: impl Fn(&T) -> usize, write: impl Fn(usize, &mut T) + Sync) {
+    if threads <= 1 || tasks.len() <= 1 {
+        tasks.iter_mut().for_each(|t| write(0, t));
+    } else if tasks.len() <= threads {
+        arael_faer::pool::run_over(&mut tasks, write);
+    } else {
+        let mut batches: Vec<_> = (0..threads).map(|_| (0usize, Vec::new())).collect();
+        tasks.sort_unstable_by_key(|t| core::cmp::Reverse(weight(t)));
+        for task in tasks {
+            let (load, batch) = batches.iter_mut().min_by_key(|(load, _)| *load).unwrap();
+            *load += weight(&task);
+            batch.push(task);
+        }
+        arael_faer::pool::run_over(&mut batches, |i, (_, batch)| {
+            for task in batch {
+                write(i, task);
+            }
+        });
+    }
+}
+
+/// Writes the side slots of one range of constraint records. Finish
+/// all the columns for 16 KiB of input at a time so each column can
+/// read the same records from cache.
+fn pack_slots(rows: &[u32], width: usize, columns: &mut [&mut [[u8; 4]]]) {
+    let step = (4096 / width).max(1);
+    for (i, block) in rows.chunks(step * width).enumerate() {
+        for (q, col) in columns.iter_mut().enumerate() {
+            for (dst, rec) in col[i * step..].iter_mut().zip(block.chunks_exact(width)) {
+                *dst = rec[q].to_le_bytes();
+            }
+        }
+    }
+}
+
 /// The block's structure columns into `image` (the structure range): the
 /// entity tables' indices and tiles, the referenced fields' step offsets,
 /// the cross tiles, the instances' slots and their [`Groups`], the sides'
 /// and the pairs' live entries (`elive`, [`side_entries`]; `xlive`,
-/// [`cross_entries`]), each column (or range of at least `min` instances of
-/// an instance column) a job on up to `threads` threads of the worker pool.
+/// [`cross_entries`]). Copies and ranges of records are distributed over
+/// up to `threads` threads of the worker pool.
 /// Returns per referenced field, per slot, the step's first live global
 /// index (the key of its reference).
 #[allow(clippy::too_many_arguments)]
@@ -1557,12 +1602,16 @@ fn write_structure(
         );
         ats.push(at);
     }
-    // every column a job writing its own bytes of the image: a copy, or a
-    // range of one word of a constraint's instances
+    // Each range of records has one writer for all its slot columns.
     enum Fill<'a> {
         Copy(&'a [u8]),
-        Word { rows: &'a [u32], w: usize, q: usize, from: usize },
+        Slots(usize),
     }
+    enum Work<'a> {
+        Copy(&'a mut [u8], &'a [u8]),
+        Slots { rows: &'a [u32], width: usize, columns: Vec<&'a mut [[u8; 4]]> },
+    }
+    let mut tasks = Vec::new();
     let mut jobs: Vec<(usize, usize, Fill<'_>)> = Vec::new();
     for (e, (idx, tile)) in st.idx.iter().zip(&t.entity).enumerate() {
         jobs.push((offset[&format!("E{e}_IDX")], idx.len() * 4, Fill::Copy(cast_slice(idx))));
@@ -1579,11 +1628,16 @@ fn write_structure(
         let n = rows.len() / w;
         let parts = threads.min(n / min.max(1)).max(1);
         let step = n.div_ceil(parts).max(1);
-        for (q, name) in word_names(k).enumerate() {
+        let first = tasks.len();
+        for from in (0..n).step_by(step) {
+            let end = (from + step).min(n);
+            tasks.push(Work::Slots { rows: &rows[from * w..end * w], width: w, columns: Vec::with_capacity(k.sides.len()) });
+        }
+        for name in word_names(k) {
             let o = offset[&format!("C{c}_{name}")];
-            for from in (0..n).step_by(step) {
+            for (p, from) in (0..n).step_by(step).enumerate() {
                 let len = step.min(n - from);
-                jobs.push((o + 4 * from, 4 * len, Fill::Word { rows, w, q, from }));
+                jobs.push((o + 4 * from, 4 * len, Fill::Slots(first + p)));
             }
         }
         for (i, (ptr, list)) in g.sides.iter().enumerate() {
@@ -1603,28 +1657,35 @@ fn write_structure(
     // each job its own slice of the image, cut in offset order
     jobs.retain(|j| j.1 > 0);
     jobs.sort_by_key(|j| j.0);
-    let mut tasks: Vec<(&mut [u8], Fill<'_>)> = Vec::with_capacity(jobs.len());
+    tasks.reserve(jobs.len());
     let (mut rest, mut at) = (&mut image[..], 0usize);
     for (o, len, fill) in jobs {
         let (_, tail) = core::mem::take(&mut rest).split_at_mut(o - at);
         let (dst, tail) = tail.split_at_mut(len);
-        tasks.push((dst, fill));
+        match fill {
+            Fill::Copy(src) => {
+                // A single tile column can be larger than one worker's
+                // share of the upload. Divide it into independent copies.
+                const CHUNK: usize = 1024 * 1024;
+                tasks.extend(dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)).map(|(d, s)| Work::Copy(d, s)));
+            }
+            Fill::Slots(id) => {
+                let Work::Slots { columns, .. } = &mut tasks[id] else { unreachable!() };
+                // The layout places the slot columns in side order.
+                columns.push(dst.as_chunks_mut::<4>().0);
+            }
+        }
         rest = tail;
         at = o + len;
     }
-    let write = |_: usize, (dst, fill): &mut (&mut [u8], Fill<'_>)| match fill {
-        Fill::Copy(bytes) => dst.copy_from_slice(bytes),
-        Fill::Word { rows, w, q, from } => {
-            for (b, rec) in dst.as_chunks_mut::<4>().0.iter_mut().zip(rows[*from * *w..].chunks_exact(*w)) {
-                *b = rec[*q].to_le_bytes();
-            }
-        }
+    let weight = |t: &Work<'_>| match t {
+        Work::Copy(_, bytes) => bytes.len(),
+        Work::Slots { rows, .. } => std::mem::size_of_val(*rows),
     };
-    if threads <= 1 || tasks.len() <= 1 {
-        tasks.iter_mut().for_each(|t| write(0, t));
-    } else {
-        arael_faer::pool::run_over(&mut tasks, write);
-    }
+    pack_columns(tasks, threads, weight, |_, task| match task {
+        Work::Copy(dst, src) => dst.copy_from_slice(src),
+        Work::Slots { rows, width, columns } => pack_slots(rows, *width, columns),
+    });
     ref_index
 }
 
@@ -1748,8 +1809,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
         let cross_live = xlive.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
-        let ref_index =
-            write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (threads, PAR_MIN));
+        let pack = packing_threads(threads, layout.structure_bytes);
+        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (pack, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
@@ -2528,6 +2589,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packing_slot_columns_covers_partial_ranges_and_skips_cross_slots() {
+        for width in [1, 3, 6, 10] {
+            let sides = match width {
+                1 => 1,
+                3 => 2,
+                6 => 3,
+                _ => 4,
+            };
+            for n in [0, 1, 4096 / width, 4096 / width + 1, 8_201] {
+                let rows: Vec<_> = (0..(n * width) as u32).collect();
+                let mut data = vec![vec![[0xff; 4]; n]; sides];
+                pack_slots(&rows, width, &mut data.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
+                for (q, col) in data.iter().enumerate() {
+                    for (i, &v) in col.iter().enumerate() {
+                        assert_eq!(u32::from_le_bytes(v) as usize, i * width + q);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packing_copies_the_tail_of_a_large_column_and_preserves_padding() {
+        // The indices end one word past 1 MiB and the tiles three words
+        // past 3 MiB. Both have padding before the next aligned offset.
+        let n = 256 * 1024 + 1;
+        let shape = DeviceShape { entities: vec![1], references: Vec::new(), crosses: 0, constraints: Vec::new(), entity_data: vec![0], root_data: 0 };
+        let mut st = DeviceStructure::new(&shape);
+        st.idx[0] = (0..n as u32).collect();
+        let t = Tiles { entity: vec![(0..n as u32).flat_map(|i| [i, 1, i]).collect()], cross: Vec::new(), cross_block: Vec::new(), whole: vec![true] };
+        let layout = Layout::new(columns(&shape, &[n], &[], &[], &[], 8, Values::of(8, Wide::F64)));
+        let offset = layout.index();
+        let mut image = vec![0xa5; layout.structure_bytes];
+        write_structure(&mut image, &offset, &shape, &st, &[n], &t, &[], (&[], &[], &[]), (4, PAR_MIN));
+        for (name, words, end) in [("E0_IDX", &st.idx[0], offset["E0_TILE"]), ("E0_TILE", &t.entity[0], image.len())] {
+            let bytes = arael_gpu::bytemuck::cast_slice::<u32, u8>(words);
+            let (copied, padding) = image[offset[name]..end].split_at(bytes.len());
+            assert!(copied == bytes, "contents of {name}");
+            assert!(padding.iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn packing_respects_the_thread_limit_and_keeps_small_uploads_local() {
+        assert_eq!(packing_threads(8, 58_000), 1);
+        assert_eq!(packing_threads(8, 1_048_575), 1);
+        assert_eq!(packing_threads(8, 1_048_576), 2);
+        assert_eq!(packing_threads(8, 135_000_000), 8);
+        assert_eq!(packing_threads(1, 135_000_000), 1);
+        for (columns, threads) in [(0, 4), (1, 4), (2, 4), (62, 1), (83, 8)] {
+            let mut owners = vec![None; columns];
+            let jobs: Vec<_> = owners.iter_mut().enumerate().collect();
+            pack_columns(
+                jobs,
+                threads,
+                |(j, _)| j + 1,
+                |i, (_, owner)| {
+                    assert!(owner.replace(i).is_none());
+                },
+            );
+            let mut used = vec![false; threads];
+            for id in owners {
+                used[id.unwrap()] = true;
+            }
+            assert_eq!(used.iter().filter(|&&b| b).count(), columns.min(threads));
+        }
+    }
+
     /// The tiles looked up, the instances grouped, H's cells listed and the
     /// structure written on several threads equal the ones on one: two
     /// entity tables (three and two parameters a slot, some fixed
@@ -2683,8 +2813,11 @@ mod tests {
         };
         let image_one = write((1, usize::MAX));
         assert_eq!(write((4, 7)), image_one);
-        let slots0 = &image_one.0[offset["C0_S0"]..offset["C0_S0"] + 4 * nrows];
-        assert!(slots0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(cols[0].iter().copied()));
+        for (i, col) in cols[..2].iter().enumerate() {
+            let start = offset[&format!("C0_S{i}")];
+            let slots = &image_one.0[start..start + 4 * nrows];
+            assert!(slots.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(col.iter().copied()));
+        }
         let live0 = &image_one.0[offset["C0_XLIVE0"]..offset["C0_XLIVE0"] + 4 * 6];
         assert!(live0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(xlive[0][0].iter().copied()));
         let geo0 = &image_one.0[offset["C0_RGEO"]..offset["C0_RGEO"] + 4 * 5];
