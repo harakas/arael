@@ -21,6 +21,8 @@
  * When modifying arael-sym with new features and docs -- also update docs/SYM.md
  * arael-sym's built-in function names are listed in three places: `FUNCTIONS` in arael-sym/src/lib.rs, the `parse` doc in arael-sym/src/parse.rs, and docs/SYM.md ("Built-in functions recognised"). When adding or renaming a built-in, update all three.
  * When adding/changing features that might have performance impacts, run before and after benchmarks to compare, reject regressions in performance, and flag improvements.
+ * Keep CUDA, HIP, Metal and the CPU test device in sync when changing GPU code. Share implementations and tests where practical. Explain any backend-specific differences and report which backends were tested.
+ * Track GPU memory usage alongside performance. Compare peak live allocations and pool reservations before and after changes. Flag large increases and opportunities to reduce memory use at little or no cost to solve time.
  * When benchmark numbers change, regenerate the charts (`benchmarks/make_slam_loc_chart.py`, `benchmarks/pgo/make_chart.py`) and update links in README/docs.
  * Charts live in `benchmarks/charts/v<version>/` -- the path carries the version. Do not delete legacy versions as they are referenced by published crates.
  * Use Edit/Write tools to change files so I can see the diff of what you are doing. Unless procedural, try to avoid using python for doing edits.
