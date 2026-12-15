@@ -850,7 +850,8 @@ impl Layout {
 /// the sum of its cost parts, the cost alone, and the sums of its records
 /// per side (a thread per live entry; for entities of many instances,
 /// [`HEAVY_SIDE`], a block per entity, or a warp per entity and chunk of
-/// live entries where [`warp_chunks_pay`]) and per pair's cross tiles (a
+/// live entries where [`warp_chunks_pay`], split over more warps on CUDA
+/// for a few long lists) and per pair's cross tiles (a
 /// thread per slot and chunk of live entries; for cross slots of many
 /// instances a warp per slot and chunk).
 struct ConstraintKernels<K> {
@@ -891,17 +892,54 @@ pub fn cross_chunk_on(arch: &arael_gpu::Arch) -> usize {
     }
 }
 
-/// The instances per entity slot, on average over a constraint side, from
-/// which the side's sums take a block of [`THREADS`] threads per entity
-/// (`reduce_entity_block`), or a warp per entity and chunk of live entries
-/// (`reduce_entity_warp`) where [`warp_chunks_pay`], instead of
-/// a thread per entry: a thread per entry loops over all of its entity's
-/// instances alone, a chain of thousands of dependent loads for the poses
-/// of a bundle adjustment. Likewise per cross slot, on average over a
-/// constraint pair, from which its cross tiles take a warp per slot and
-/// chunk of live entries (`reduce_cross_warp`): the pose-camera tile of a
-/// bundle adjustment's image, written by each of its observations.
+/// The minimum average number of instances per slot for parallel sums
+/// within a slot. A constraint side uses a block per entity or, where
+/// [`warp_chunks_pay`], a warp per entity and chunk of live entries.
+/// CUDA can split long lists across several warps per chunk.
+/// A pair of sides uses the same threshold for its cross tiles, with
+/// one warp per cross slot and chunk of live entries.
 pub const HEAVY_SIDE: usize = 64;
+
+/// How a constraint side reduces its records. A split side writes one
+/// partial per stripe and live entry before reducing those partials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideSum {
+    Threads,
+    Blocks,
+    Warps,
+    Split { parts: usize },
+}
+
+/// Split only a long list on a side whose ordinary warp launch has at
+/// most eight blocks. Aim for 256 instances per stripe. Limiting the
+/// total to 16,384 warps bounds scratch at 1 MiB (eight doubles per
+/// warp), and both launches and their scratch indices fit in u32.
+fn side_sum(cuda: bool, instances: usize, slots: usize, entries: usize, live: usize) -> SideSum {
+    if slots == 0 || live == 0 || instances / slots < HEAVY_SIDE {
+        return SideSum::Threads;
+    }
+    if !warp_chunks_pay(entries, live) {
+        return SideSum::Blocks;
+    }
+    if cuda && instances / slots >= 4096 {
+        let chunks = live.div_ceil(ENTRY_CHUNK as usize);
+        if let Some(warps) = slots.checked_mul(chunks)
+            && warps <= 8 * THREADS as usize / WARP
+        {
+            let parts = instances.div_ceil(slots).div_ceil(256).min(16384 / warps);
+            return SideSum::Split { parts };
+        }
+    }
+    SideSum::Warps
+}
+
+/// All split sides use the same kernels and scratch space in launch
+/// order. The scratch follows the last column of the assembly block.
+struct SplitKernels<K> {
+    parts: K,
+    finish: K,
+    bytes: usize,
+}
 
 /// The kernels of one [`ReferenceKind`]: the values, the values with
 /// their derivatives, and, of a kind that re-centres, the references moved
@@ -923,6 +961,7 @@ struct Kernels<K> {
     zero_values: K,
     zero_steps: K,
     constraints: Vec<ConstraintKernels<K>>,
+    split: Option<SplitKernels<K>>,
 }
 
 impl<K> Kernels<K> {
@@ -995,10 +1034,8 @@ pub struct DeviceAssembly<T, D: Device> {
     slots: Vec<usize>,
     cross_slots: Vec<usize>,
     counts: Vec<usize>,
-    /// Per constraint, per side: its live entries ([`side_entries`]), the
-    /// threads (or, in chunks of [`ENTRY_CHUNK`], warps) an entity of its
-    /// sums takes.
-    side_live: Vec<Vec<usize>>,
+    /// Per constraint and side, the live entry count and reduction.
+    side_sums: Vec<Vec<(usize, SideSum)>>,
     /// Per constraint, per pair: its live entries ([`cross_entries`]), the
     /// threads (in chunks of `cross_chunk`) a slot of its cross kernel takes.
     cross_live: Vec<Vec<usize>>,
@@ -1635,6 +1672,23 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let live = live_params(&shape, &st);
         let geometry = record_geometry(&shape, &live);
         let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
+        let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
+        let cuda = dev.arch().vendor == arael_gpu::Vendor::Nvidia;
+        let mut scratch = 0;
+        let mut side_sums = Vec::with_capacity(shape.constraints.len());
+        for (c, k) in shape.constraints.iter().enumerate() {
+            let mut sides = Vec::with_capacity(k.sides.len());
+            for (i, &e) in k.sides.iter().enumerate() {
+                let (np, se, live) = (shape.entities[e], slots[e], elive[c][i].len());
+                let sum = side_sum(cuda, counts[c], se, np * (np + 1) / 2 + np, live);
+                if let SideSum::Split { parts } = sum {
+                    scratch = scratch.max(se * live * parts * route.bytes());
+                }
+                sides.push((live, sum));
+            }
+            side_sums.push(sides);
+        }
+        let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
         let scalar = if ts == 8 { "double" } else { "float" };
         let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
         let source = format!("{WIDE}\n{}\n{}", arael_gpu::ASSEMBLY, root.device_cpp());
@@ -1657,6 +1711,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_rw{i}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_x{p}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_xw{p}")));
+        }
+        if scratch != 0 {
+            entries.extend(["k_entity_parts", "k_entity_finish"].map(String::from));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut compiled = dev.compile_many(&source, &defines, &entries)?.into_iter();
@@ -1684,14 +1741,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     pair_warps: c.pairs.iter().map(|_| k()).collect(),
                 })
                 .collect(),
+            split: (scratch != 0).then(|| SplitKernels { parts: k(), finish: k(), bytes: scratch }),
         };
-        let mut block = dev.alloc(layout.bytes)?;
+        let mut block = dev.alloc(bytes)?;
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
-        let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
-        let counts_of = |lists: &[Vec<Vec<u32>>]| lists.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
-        let (side_live, cross_live) = (counts_of(&elive), counts_of(&xlive));
+        let cross_live = xlive.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
         let ref_index =
             write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (threads, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
@@ -1705,7 +1761,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             slots,
             cross_slots,
             counts,
-            side_live,
+            side_sums,
             cross_live,
             cross_chunk,
             geometry,
@@ -1822,6 +1878,14 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let record = if kind == "TILE" { TILE_WORDS } else { 1 };
             v.push(Section::new(c.name.clone(), at, c.elem * c.len, elem, ty).role(role).group(group).doc(doc).record(record));
         }
+        if let Some(split) = &self.kernels.split {
+            v.push(
+                Section::new("entity_partials", l.bytes, split.bytes, self.route.bytes(), self.route.ty())
+                    .role("V")
+                    .group("computed")
+                    .doc("stripe sums per live entity entry, reused across sides"),
+            );
+        }
         v
     }
 
@@ -1936,9 +2000,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let (k, shape) = (&self.kernels.constraints[c], &self.shape.constraints[c]);
             self.run(&k.gh, n, &[b, l, Arg::U32(n as u32)])?;
             self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
-            // per side its entities' tiles and gradients: a thread per live
-            // entry, or for entities of many instances a block per entity,
-            // or for few live entries a warp per entity and chunk of them;
+            // per side its entities' tiles and gradients (side_sum);
             // per pair its cross tiles: a thread per slot and chunk of live
             // entries, or for cross slots of many instances a warp per slot
             // and chunk
@@ -1947,17 +2009,30 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let geo = &self.geometry[c];
             let (stride, offset) = (Arg::U32(geo[0]), |i: usize| Arg::U32(geo[1 + 2 * i]));
             let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
-            for (i, ((&e, ((kr, kb), kw)), &live)) in shape.sides.iter().zip(side_kernels).zip(&self.side_live[c]).enumerate() {
+            for (i, ((&e, ((kr, kb), kw)), &(live, sum))) in shape.sides.iter().zip(side_kernels).zip(&self.side_sums[c]).enumerate() {
                 let (np, se) = (self.shape.entities[e], self.slots[e]);
-                let entries = np * (np + 1) / 2 + np;
-                let args = [b, l, h, g, stride, offset(i), Arg::U32(se as u32), Arg::U32(live as u32)];
-                if se == 0 || n < HEAVY_SIDE * se {
-                    self.run(kr, se * live, &args)?;
-                } else if warp_chunks_pay(entries, live) {
-                    let warps = se * live.div_ceil(ENTRY_CHUNK as usize);
-                    self.run(kw, warps * WARP, &args)?;
-                } else {
-                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..7])?;
+                let (slots, nlive) = (Arg::U32(se as u32), Arg::U32(live as u32));
+                let args = [b, l, h, g, stride, offset(i), slots, nlive];
+                let warps = || se * live.div_ceil(ENTRY_CHUNK as usize);
+                match sum {
+                    SideSum::Threads => self.run(kr, se * live, &args)?,
+                    SideSum::Blocks => self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..7])?,
+                    SideSum::Warps => self.run(kw, warps() * WARP, &args)?,
+                    SideSum::Split { parts } => {
+                        let split = self.kernels.split.as_ref().expect("split side kernels");
+                        let scratch = Arg::Block(&self.block, self.layout.bytes);
+                        let (width, rows, stripes) = (Arg::U32(np as u32), Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
+                        let rec = self.col(&format!("C{c}_REC"));
+                        let off = self.col(&format!("C{c}_OFF{i}"));
+                        let inst = self.col(&format!("C{c}_INST{i}"));
+                        let entries = self.col(&format!("C{c}_ELIVE{i}"));
+                        let idx = self.col(&format!("E{e}_IDX"));
+                        let tile = self.col(&format!("E{e}_TILE"));
+                        let first = [rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
+                        let last = [scratch, off, idx, tile, entries, h, g, width, slots, nlive, stripes];
+                        self.run(&split.parts, warps() * parts * WARP, &first)?;
+                        self.run(&split.finish, se * live * WARP, &last)?;
+                    }
                 }
             }
             for ((&(i, j, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
@@ -2664,6 +2739,30 @@ mod tests {
         assert!(!warp_chunks_pay(54, 27));
         // nothing live: no warps to launch
         assert!(warp_chunks_pay(27, 0));
+    }
+
+    #[test]
+    fn split_only_long_warp_lists_with_few_blocks() {
+        use SideSum::*;
+        assert_eq!(side_sum(true, 0, 0, 152, 5), Threads);
+        assert_eq!(side_sum(true, 4096, 1, 152, 0), Threads);
+        assert_eq!(side_sum(true, 63, 1, 152, 5), Threads);
+        assert_eq!(side_sum(true, 64, 1, 152, 5), Warps);
+        assert_eq!(side_sum(false, 600_000, 2, 152, 5), Warps);
+        assert_eq!(side_sum(true, 4096, 1, 54, 54), Blocks);
+        assert_eq!(side_sum(true, 8191, 2, 152, 5), Warps);
+        assert_eq!(side_sum(true, 8192, 2, 152, 5), Split { parts: 16 });
+        assert_eq!(side_sum(true, 8193, 2, 152, 5), Split { parts: 17 });
+        // The ninth entry starts another chunk, doubling the warp count.
+        for live in [7, 8] {
+            assert_eq!(side_sum(true, 4096 * 64, 64, 54, live), Split { parts: 16 });
+            assert_eq!(side_sum(true, 4096 * 65, 65, 54, live), Warps);
+        }
+        assert_eq!(side_sum(true, 4096 * 32, 32, 54, 9), Split { parts: 16 });
+        assert_eq!(side_sum(true, 4096 * 33, 33, 54, 9), Warps);
+        assert_eq!(side_sum(true, 798_249, 2, 152, 5), Split { parts: 1560 });
+        assert_eq!(side_sum(true, u32::MAX as usize, 1, 54, 8), Split { parts: 16384 });
+        assert_eq!(side_sum(true, u32::MAX as usize, 64, 54, 8), Split { parts: 256 });
     }
 
     /// A pair's live entries leave out the parameters fixed in every entity
