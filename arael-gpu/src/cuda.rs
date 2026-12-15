@@ -27,6 +27,7 @@ pub struct CudaDevice {
     /// The side stream's forks open.
     forks: crate::Forks,
     arch: Arch,
+    l2_cache_bytes: usize,
     /// Compiled modules by their full source.
     modules: Mutex<HashMap<String, Arc<CudaModule>>>,
     /// A graph capture is open on the stream.
@@ -304,6 +305,7 @@ impl CudaDevice {
             flushes_subnormals: false,
             integrated: attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)? != 0,
         };
+        let l2_cache_bytes = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize;
         Ok(CudaDevice {
             ctx,
             stream,
@@ -312,6 +314,7 @@ impl CudaDevice {
             join_event,
             forks: crate::Forks::default(),
             arch,
+            l2_cache_bytes,
             modules: Mutex::new(HashMap::new()),
             capturing: AtomicBool::new(false),
             timing: AtomicBool::new(false),
@@ -570,6 +573,10 @@ impl Device for CudaDevice {
 
     fn arch(&self) -> &Arch {
         &self.arch
+    }
+
+    fn l2_cache_bytes(&self) -> usize {
+        self.l2_cache_bytes
     }
 
     fn allocations(&self) -> usize {

@@ -39,6 +39,11 @@
 //! [`Values`]: f32 for an f32 model, else the [`Wide`] scalar, in which the
 //! cost and the reduction are summed.
 //!
+//! [`GpuSchurParams::tile_groups`] controls how a warp shares a tile.
+//! The default estimates the number of products. For direct f64 solves
+//! on discrete CUDA devices, arael can request one group based on the
+//! coupling widths, their layout and [`Device::l2_cache_bytes`].
+//!
 //! ```ignore
 //! use std::sync::Arc;
 //! use arael_gpu::{cuda::CudaDevice, GpuFactor, GpuPrecision, GpuSchur, Wide};
@@ -825,6 +830,11 @@ pub trait Device: Send + Sync {
 
     /// What this device's kernels are specialised on.
     fn arch(&self) -> &Arch;
+
+    /// The device's L2 cache capacity in bytes, or zero when unknown.
+    fn l2_cache_bytes(&self) -> usize {
+        0
+    }
 
     /// `bytes` of device memory, zeroed. A block that is dropped goes back
     /// to the device and is handed out again: an allocation takes the
