@@ -1061,11 +1061,12 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
     }
 }
 
-// One cross array's sums, a thread per (cross slot, chunk of ENTRY_CHUNK
-// listed entries) over `slots` slots, the slot's words loaded once for the
-// chunk: the entries live[0..nlive], i | j << 16, those whose parameters
-// are live in some entity of each side (src/device.rs, cross_entries); a
-// slot whose own parameter is fixed skips its entry.
+// One cross array's sums, a thread per (cross slot, chunk of C listed
+// entries) over `slots` slots, the slot's words loaded once for the chunk
+// (C is the device's CROSS_CHUNK, src/device.rs cross_chunk_on): the
+// entries live[0..nlive], i | j << 16, those whose parameters are live in
+// some entity of each side (src/device.rs, cross_entries); a slot whose
+// own parameter is fixed skips its entry.
 // Entry (i, j): 2 dA_i dB_j summed over the rows of the slot's instances
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
 // first, per slot), into the cross tile `tile_x` of the slot, between the
@@ -1079,28 +1080,28 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 // on the diagonal); that tile has the entity's sides as writers too, so it
 // is added to. A cross tile with this kernel its only writer (TILE_STORE)
 // is stored. t is the thread's global index.
-template <u32 NA, u32 NB, u32 R>
+template <u32 NA, u32 NB, u32 R, u32 C>
 DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
                          GLOBAL const u32* RESTRICT slot_a, GLOBAL const u32* RESTRICT slot_b,
                          GLOBAL const u32* RESTRICT idx_a, GLOBAL const u32* RESTRICT tile_a,
                          GLOBAL const u32* RESTRICT idx_b, GLOBAL const u32* RESTRICT tile_b,
                          GLOBAL const u32* RESTRICT tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
                          u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
-    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    const u32 chunks = (nlive + C - 1) / C;
     if (t >= slots * chunks) return;
     const u32 x = t / chunks;
-    const u32 first = (t - x * chunks) * ENTRY_CHUNK;
+    const u32 first = (t - x * chunks) * C;
     const u32 q0 = off[x], q1 = off[x + 1];
     if (q0 == q1) return;
     const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
     const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
     const bool alias = NA == NB && start_a == start_b;
     // the chunk's entries; past the list, entry (0, 0) summed and not stored
-    u32 ei[ENTRY_CHUNK];
-    u32 ej[ENTRY_CHUNK];
-    V acc[ENTRY_CHUNK];
+    u32 ei[C];
+    u32 ej[C];
+    V acc[C];
 #pragma unroll
-    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+    for (u32 m = 0; m < C; m++) {
         const u32 entry = first + m < nlive ? live[first + m] : 0u;
         ei[m] = entry & 0xffffu;
         ej[m] = entry >> 16;
@@ -1115,12 +1116,12 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
             GLOBAL const F* da = rr + roffa;
             GLOBAL const F* db = rr + roffb;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
+            for (u32 m = 0; m < C; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
         }
     }
     const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
 #pragma unroll
-    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+    for (u32 m = 0; m < C; m++) {
         if (first + m >= nlive) continue;
         const u32 gi = idx_a[sa * NA + ei[m]];
         const u32 gj = idx_b[sb * NB + ej[m]];

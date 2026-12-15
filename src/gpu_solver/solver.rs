@@ -313,7 +313,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         }
         let dev = &self.dev;
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "route"));
-        let asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure)?;
+        let asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, None)?;
         self.route = Some(Route {
             attempt_graph: None,
             tail_graph: None,
