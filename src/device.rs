@@ -2123,13 +2123,26 @@ where
         v
     };
     let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
-    let err = |dev: &[f64], cpu: &[T]| -> f64 {
-        let max = cpu.iter().fold(0.0f64, |m, v| m.max(v.to_f64().unwrap().abs()));
-        let diff = dev.iter().zip(cpu).fold(0.0f64, |m, (d, c)| m.max((d - c.to_f64().unwrap()).abs()));
-        if max > 0.0 { diff / max } else { diff }
-    };
+    let err = |dev: &[f64], cpu: &[T]| -> f64 { check_error(dev, &cpu.iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>()) };
     let chain = asm.counts.iter().copied().max().unwrap_or(0);
     Ok(DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks })
+}
+
+/// The larger of two errors, NaN when either is.
+fn worse_error(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
+/// The device's values' largest difference from the host's, relative to
+/// the host's largest magnitude (absolute when the host's are all 0): NaN
+/// where one side of a value is NaN (a value the device never wrote reads
+/// NaN), none where both are.
+fn check_error(dev: &[f64], host: &[f64]) -> f64 {
+    let max = host.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let diff = dev.iter().zip(host).fold(0.0f64, |m, (&d, &h)| {
+        worse_error(m, if d.is_nan() && h.is_nan() { 0.0 } else { (d - h).abs() })
+    });
+    if max > 0.0 { diff / max } else { diff }
 }
 
 /// The environment variable that turns on the device check: set (to
@@ -2332,6 +2345,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NaN on one side of a value (a value the device never wrote) is an
+    /// error of NaN, which no tolerance passes, though `f64::max` would drop
+    /// it; NaN on both sides agrees.
+    #[test]
+    fn a_nan_on_one_side_fails_the_device_check() {
+        assert_eq!(check_error(&[1.0, 2.5], &[1.0, 2.0]), 0.25);
+        assert!(check_error(&[1.0, f64::NAN], &[1.0, 2.0]).is_nan());
+        assert!(check_error(&[f64::NAN, 2.0], &[1.0, 2.0]).is_nan());
+        assert!(check_error(&[1.0, 2.0], &[1.0, f64::NAN]).is_nan());
+        assert_eq!(check_error(&[1.0, f64::NAN], &[1.0, f64::NAN]), 0.0);
+        assert_eq!(check_error(&[0.5], &[0.0]), 0.5);
+        assert!(worse_error(1e-9, f64::NAN).is_nan());
+        assert_eq!(worse_error(1e-9, 1e-6), 1e-6);
+    }
 
     /// The block holds the columns alone, from byte 0 on 256-byte
     /// boundaries; the layout table, each column's offset, is the kernels'
