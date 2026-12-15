@@ -883,15 +883,17 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
     if (gi == FIXED) return;
     u32 gj = x.grad ? 0u : idx[s * N + x.j];
     if (!x.grad && gj == FIXED) return;
+    // the entry's two values in a record row: dI dJ, or of the gradient dI
+    // and the residual
+    const u32 ci = roff + x.i, cj = x.grad ? 0u : roff + x.j;
     V acc = 0.0f;
     for (u32 q = q0; q < q1; q++) {
-        GLOBAL const F* r = rec + inst[q] * (R * rstride);
+        // the instance's record at rec[at], its values read by 32-bit
+        // indices (with a run-time stride, fewer instructions than a
+        // pointer per row)
+        const u32 at = inst[q] * (R * rstride);
 #pragma unroll
-        for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * rstride;
-            GLOBAL const F* dd = rr + roff;
-            acc = v_fma(acc, dd[x.i], x.grad ? rr[0] : dd[x.j]);
-        }
+        for (u32 row = 0; row < R; row++) acc = v_fma(acc, rec[at + row * rstride + ci], rec[at + row * rstride + cj]);
     }
     acc += acc;
     entity_put(h, g, tile + s * 3, x.grad, gi, gj, acc);
@@ -1008,13 +1010,13 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
         acc[m] = 0.0f;
     }
     for (u32 q = q0 + lane; q < q1; q += WARP) {
-        GLOBAL const F* r = rec + inst[q] * (R * rstride);
+        const u32 at = inst[q] * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * rstride;
-            GLOBAL const F* dd = rr + roff;
+            // the entry's two values in the row, as reduce_entity takes them
+            const u32 rr = at + row * rstride;
 #pragma unroll
-            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], dd[ei[m]], eg[m] ? rr[0] : dd[ej[m]]);
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], rec[rr + roff + ei[m]], rec[rr + (eg[m] ? 0u : roff + ej[m])]);
         }
     }
 #pragma unroll
@@ -1096,38 +1098,52 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
     const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
     const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
     const bool alias = NA == NB && start_a == start_b;
-    // the chunk's entries; past the list, entry (0, 0) summed and not stored
+    // the chunk's entries (past the list, entry (0, 0), summed and not
+    // stored) and, bit m of `keep`, whether the slot stores entry m: both
+    // parameters live in its entities, i <= j in an aliased slot. A chunk
+    // the slot stores nothing of returns before its sums.
     u32 ei[C];
     u32 ej[C];
     V acc[C];
+    u32 keep = 0;
 #pragma unroll
     for (u32 m = 0; m < C; m++) {
         const u32 entry = first + m < nlive ? live[first + m] : 0u;
         ei[m] = entry & 0xffffu;
         ej[m] = entry >> 16;
         acc[m] = 0.0f;
+        const u32 gi = idx_a[sa * NA + ei[m]], gj = idx_b[sb * NB + ej[m]];
+        if (first + m < nlive && gi != FIXED && gj != FIXED && !(alias && ei[m] > ej[m])) keep |= 1u << m;
     }
-    for (u32 q = q0; q < q1; q++) {
-        GLOBAL const F* r = rec + inst[q] * (R * rstride);
-        const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
+    if (keep == 0) return;
+    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
+    // an aliased slot's loop and the others', each with its products fixed
+    if (alias) {
+        for (u32 q = q0; q < q1; q++) {
+            GLOBAL const F* r = rec + inst[q] * (R * rstride);
 #pragma unroll
-        for (u32 row = 0; row < R; row++) {
-            GLOBAL const F* rr = r + row * rstride;
-            GLOBAL const F* da = rr + roffa;
-            GLOBAL const F* db = rr + roffb;
+            for (u32 row = 0; row < R; row++) {
+                GLOBAL const F* rr = r + row * rstride;
 #pragma unroll
-            for (u32 m = 0; m < C; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
+                for (u32 m = 0; m < C; m++) acc[m] = cross_fma(acc[m], rr + roffa, rr + roffb, ei[m], ej[m], true, false);
+            }
+        }
+    } else {
+        for (u32 q = q0; q < q1; q++) {
+            GLOBAL const F* r = rec + inst[q] * (R * rstride);
+            const bool reversed = NA == NB && slot_a[inst[q]] != sa;
+#pragma unroll
+            for (u32 row = 0; row < R; row++) {
+                GLOBAL const F* rr = r + row * rstride;
+#pragma unroll
+                for (u32 m = 0; m < C; m++) acc[m] = cross_fma(acc[m], rr + roffa, rr + roffb, ei[m], ej[m], false, reversed);
+            }
         }
     }
-    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
 #pragma unroll
     for (u32 m = 0; m < C; m++) {
-        if (first + m >= nlive) continue;
-        const u32 gi = idx_a[sa * NA + ei[m]];
-        const u32 gj = idx_b[sb * NB + ej[m]];
-        if (gi == FIXED || gj == FIXED) continue;
-        if (alias && ei[m] > ej[m]) continue;
-        cross_put(h, base, sw, flip, start_a, start_b, alias, gi, gj, acc[m] + acc[m]);
+        if ((keep >> m & 1u) == 0) continue;
+        cross_put(h, base, sw, flip, start_a, start_b, alias, idx_a[sa * NA + ei[m]], idx_b[sb * NB + ej[m]], acc[m] + acc[m]);
     }
 }
 
