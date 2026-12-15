@@ -20,7 +20,9 @@ fn cuda_lists_the_devices_it_opens() {
     let listed = devices().unwrap();
     assert!(!listed.is_empty() && listed.iter().enumerate().all(|(i, d)| d.index == i), "{listed:?}");
     for d in &listed {
-        listed_as_opened(&listed, d.index, &CudaDevice::new(d.index).unwrap());
+        let dev = std::sync::Arc::new(CudaDevice::new(d.index).unwrap());
+        listed_as_opened(&listed, d.index, &*dev);
+        assert_eq!(arael_gpu::trace::Traced::new(dev.clone()).l2_cache_bytes(), dev.l2_cache_bytes());
     }
     assert!(matches!(CudaDevice::new(listed.len()), Err(arael_gpu::GpuError::Unavailable(_))));
 }

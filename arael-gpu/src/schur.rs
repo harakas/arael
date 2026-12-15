@@ -222,7 +222,9 @@ pub struct GpuSchurParams {
     /// lanes keeps 36 of 64 lane-products busy with one group, 36 of 48
     /// with two) and take more registers and shared memory. `None` (the
     /// default) takes two when they issue more than 10% fewer products over
-    /// the reduction's tiles than one, else one.
+    /// the reduction's tiles than one, else one. For large direct f64
+    /// reductions on CUDA, arael may set this to one based on the
+    /// coupling layout and the device's L2 cache size.
     pub tile_groups: Option<u32>,
     /// Whether the reduction computes in f32, as the host's f32 solve does:
     /// the eliminated blocks' factors, W, S, the reduced right-hand side,
@@ -2428,6 +2430,70 @@ mod tests {
                     assert!(es < 1e-12, "{wide:?}, tiles over {split_pairs} pairs split, {groups} groups: S err/max {es}");
                 }
             }
+        }
+    }
+
+    /// Mixed kept widths, both orientations of the couplings and tiles
+    /// on either side of the default split. The last two kept blocks
+    /// have a direct coupling but no common eliminated block.
+    #[test]
+    fn full_warp_reduction_at_the_tile_split() {
+        let mut widths = vec![3; 64];
+        widths.extend([6, 2, 6, 2]);
+        widths.extend([3; 65]);
+        let elim: Vec<_> = (0..64).chain(68..widths.len()).collect();
+        let mut part = vec![0u32];
+        for &w in &widths {
+            part.push(part.last().unwrap() + w);
+        }
+        let mut cells: Vec<_> = (0..widths.len()).map(|i| (i, i)).collect();
+        cells.push((66, 67));
+        for (i, &e) in elim.iter().enumerate() {
+            for (j, take) in [true, i < 128, i < 127, i == 128].into_iter().enumerate() {
+                if take {
+                    let k = 64 + j;
+                    cells.push((e.min(k), e.max(k)));
+                }
+            }
+        }
+        let hs = SymbolicSparseBlockColMat::covering(part.clone(), part.clone(), cells.len(), |i| {
+            (part[cells[i].0] as usize, part[cells[i].1] as usize)
+        });
+        let sym = schur_symbolic(&hs, &elim).unwrap();
+        for pairs in [0, 1, 127, 128, 129] {
+            assert!(sym.tile_pairs().contains(&pairs));
+        }
+        let mut vals: Vec<f64> = (0..hs.val_count()).map(|k| (k % 17) as f64 * 1e-4).collect();
+        for (j, &width) in widths.iter().enumerate() {
+            let b = hs.col_range(j).next_back().unwrap();
+            for k in 0..width as usize {
+                vals[hs.val_range(b).start + k * (width as usize + 1)] = 2.0;
+            }
+        }
+        let rhs: Vec<_> = (0..hs.ncols()).map(|i| (i % 7) as f64).collect();
+        let h = Matrix::new(hs, vals);
+        let dense = crate::test_util::dense_of(&h);
+        let mut s = sym.alloc_s::<f64>();
+        let mut r = vec![0.0; sym.kept_size()];
+        schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s, &mut r).unwrap();
+        let dev = device();
+        let wide = wide(&*dev);
+        let params = GpuSchurParams { tile_groups: Some(1), tile_warps: Some(4), ..Default::default() };
+        let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+        assert_eq!((g.tile_groups(), g.tile_warps()), (1, 4));
+        g.reduce(h.vals(), &rhs).unwrap();
+        let (sd, rd) = g.download().unwrap();
+        assert!(err_max(&sd, s.vals()) < 1e-11);
+        assert!(err_max(&rd, &r) < 1e-11);
+
+        let sn = SupernodalSymbolic::new(&sym.s, None, &SupernodalParams::default()).unwrap();
+        let (precision, refine, tol) = solve_settings(&dev)[0];
+        let mut f = factor(&dev, precision, &sn, &sym.s, wide);
+        let mut step = vec![0.0; rhs.len()];
+        for graphs in [false, true, true] {
+            g.use_graphs(graphs);
+            g.solve(&mut f, h.vals(), &rhs, refine, &mut step).unwrap();
+            assert!(rel_residual(&dense, rhs.len(), &step, &rhs) < tol);
         }
     }
 

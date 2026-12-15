@@ -1125,6 +1125,12 @@ its share of the work. The attempt lines then carry the GPU's part (see
 `LmResult::report` prints the report as a `gpu` block (see
 [Reporting a solve](#reporting-a-solve----lmresultprint)).
 
+For direct f64 solves on discrete CUDA devices, `SparseFaer` can use
+a full warp for each pair of blocks in the Schur reduction. It checks
+the coupling widths and estimates the size of scattered reads relative
+to the GPU's L2 cache when it builds the reduction. Other cases use
+the usual estimate of the number of products.
+
 ### Observers and drivers on a GPU
 
 With the LM loop on the GPU (`GpuWork::Loop`) the vectors stay there, so

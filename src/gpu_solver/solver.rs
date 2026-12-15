@@ -8,7 +8,7 @@ use arael_faer::schur::{SchurReal, SchurSymbolic};
 use arael_faer::{SparseIndex, ValueIndex};
 use arael_gpu::lm::{N_SCALARS, S_COST_TRY, S_COST_X, Scalars};
 use arael_gpu::schur::STATUS_BYTES;
-use arael_gpu::{Device, GpuCg, GpuCgParams, GpuError, GpuFactor, GpuPrecision, GpuSchur, GpuSchurError, LmVectors, Scope, Values, Wide};
+use arael_gpu::{Arch, Device, GpuCg, GpuCgParams, GpuError, GpuFactor, GpuPrecision, GpuSchur, GpuSchurError, GpuSchurParams, LmVectors, Scope, Values, Vendor, Wide};
 
 use super::{GpuSolver, Method, SolveStats, narrow, resident_attempt};
 use crate::device::DeviceRoot;
@@ -49,6 +49,56 @@ enum Solve<D: Device> {
     /// Conjugate gradients under these settings, built over the reduction
     /// ([`DeviceSolver::cg`]).
     Cg(CgParams),
+}
+
+/// Whether one group should load each Schur pair on the full warp. The
+/// product estimate favors two groups on small tiles, but each group
+/// needs a second, partly filled load for couplings of 17 to 31 values.
+fn prefer_full_warp(arch: &Arch, l2: usize, sym: &SchurSymbolic<SparseIndex>) -> bool {
+    if arch.vendor != Vendor::Nvidia || arch.integrated || arch.warp != 32 || l2 == 0 {
+        return false;
+    }
+    let lanes = arch.warp as usize;
+    // Even a full warp of doubles per observer must reach the threshold.
+    let threshold = l2.saturating_mul(2);
+    if sym.obs_w().len() < threshold.div_ceil(lanes * size_of::<f64>()) {
+        return false;
+    }
+    let Some(&ew) = sym.elim_w().first() else { return false };
+    if ew == 0 || ew as usize > lanes || !sym.elim_w().iter().all(|&w| w == ew) {
+        return false;
+    }
+    // The Schur kernels round widths up to powers of two starting at four.
+    let max_width = lanes / (ew as usize).max(4).next_power_of_two();
+    let (s, pairs) = (&sym.s, sym.tile_pairs());
+    let mut partial = 0u64;
+    let mut other = 0u64;
+    for j in 0..s.nblk_cols() {
+        let mut col = s.col_range(j);
+        let Some(diag) = col.next_back() else { continue };
+        if s.blk_row(diag) != j || pairs[diag] == 0 {
+            continue;
+        }
+        let width = s.col_span(j).len();
+        if width > max_width {
+            return false;
+        }
+        // A diagonal pair counts one observer. The preceding row counts
+        // those also observing j-1. Their W blocks are adjacent, so count
+        // just the first block of each run as a scattered load.
+        let shared = col.next_back().filter(|&b| s.blk_row(b) + 1 == j).map_or(0, |b| pairs[b]);
+        let entries = width * ew as usize;
+        let bytes = u64::from(pairs[diag] - shared) * (entries * size_of::<f64>()) as u64;
+        if entries > lanes / 2 && entries < lanes {
+            partial += bytes;
+        } else {
+            other += bytes;
+        }
+    }
+    // Keep the product estimate for uniform loads. For mixed loads
+    // require at least half the scattered bytes in partial second loads
+    // and a working set of at least twice L2 (an empirical margin).
+    other > 0 && partial >= other && partial + other >= threshold as u64
 }
 
 /// The stamps ([`Device::stamp`]) around a linearization, around an
@@ -259,8 +309,15 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.drop_reduction();
         let dev = &self.dev;
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "reduction"));
-        let params = arael_gpu::GpuSchurParams { f32_reduction: self.f32_reduction, threads, ..Default::default() };
+        let mut params = GpuSchurParams { f32_reduction: self.f32_reduction, threads, ..Default::default() };
         let values = self.values();
+        if let Some(s) = schur
+            && values == Values::from(Wide::F64) && !params.f32_reduction
+            && matches!(&self.solve, Solve::Factor { factor, refine: None } if factor.precision() == GpuPrecision::F64)
+            && prefer_full_warp(dev.arch(), dev.l2_cache_bytes(), s)
+        {
+            params.tile_groups = Some(1);
+        }
         let mut gs = match schur {
             Some(s) => GpuSchur::with_params(dev, s, hsym, values, &params)?,
             None => GpuSchur::whole_with_params(dev, hsym, values, &params)?,
@@ -585,5 +642,81 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.collect(false)?;
         let r = self.route.as_ref().expect("a resident solve has its device route");
         on_device(r.asm.restore(problem.device_root_mut().expect("a device route's problem has a device root")), "read of the rotations")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arael_faer::schur::schur_symbolic;
+
+    fn discrete() -> Arch {
+        Arch {
+            name: String::new(),
+            vendor: Vendor::Nvidia,
+            target: String::new(),
+            warp: 32,
+            shared_bytes: 49152,
+            multiprocessors: 16,
+            has_f64: true,
+            flushes_subnormals: false,
+            integrated: false,
+        }
+    }
+
+    // Each eliminated block touches the listed kept blocks. A kept block
+    // outside that list contributes a diagonal with no pairs.
+    fn reduction(kept: &[u32], eliminated: &[u32], observers: &[usize]) -> SchurSymbolic<SparseIndex> {
+        let mut part = vec![0];
+        for &w in kept.iter().chain(eliminated) {
+            part.push(part.last().unwrap() + w);
+        }
+        let n = part.len() - 1;
+        let elim: Vec<_> = (kept.len()..n).collect();
+        let mut cells: Vec<_> = (0..n).map(|k| (k, k)).collect();
+        for &e in &elim {
+            cells.extend(observers.iter().map(|&j| (j, e)));
+        }
+        let h = SymbolicSparseBlockColMat::covering(part.clone(), part.clone(), cells.len(), |i| {
+            (part[cells[i].0] as usize, part[cells[i].1] as usize)
+        });
+        schur_symbolic(&h, &elim).unwrap()
+    }
+
+    #[test]
+    fn the_schur_schedule_uses_scattered_loads_and_the_device_cache() {
+        let arch = discrete();
+        // Eight rows of W, each with two separate runs of 18 and 6 doubles.
+        let separate = reduction(&[6, 2, 2], &[3; 8], &[0, 2]);
+        let adjacent = reduction(&[6, 2, 2], &[3; 8], &[0, 1]);
+        assert_eq!(separate.pair_count(), adjacent.pair_count());
+        assert!(prefer_full_warp(&arch, 768, &separate));
+        assert!(!prefer_full_warp(&arch, 769, &separate));
+        assert!(!prefer_full_warp(&arch, 768, &adjacent));
+        assert!(!prefer_full_warp(&arch, 0, &separate));
+        // Different widths and unequal counts also straddle the half warp.
+        let more = reduction(&[5, 1, 7, 1, 3], &[4; 8], &[0, 2, 4]);
+        assert!(prefer_full_warp(&arch, 768, &more));
+        for other in [Arch { integrated: true, ..discrete() }, Arch { warp: 64, ..discrete() }, Arch { vendor: Vendor::Amd, ..discrete() }] {
+            assert!(!prefer_full_warp(&other, 768, &separate));
+        }
+    }
+
+    #[test]
+    fn other_schur_shapes_keep_the_product_estimate() {
+        let arch = discrete();
+        for sym in [
+            reduction(&[6, 2, 2], &[3; 8], &[]),
+            reduction(&[6, 2, 2], &[2, 3, 3, 3], &[0, 2]),
+            reduction(&[6, 2, 2], &[2; 8], &[0, 2]),
+            reduction(&[6, 2, 2], &[5; 8], &[0, 2]),
+            // Two fully occupied passes for 4 x 8, one for 2 x 8.
+            reduction(&[4, 1, 2], &[8; 8], &[0, 2]),
+            reduction(&[6, 6, 6], &[3; 8], &[0, 2]),
+            reduction(&[9, 9, 9], &[3; 8], &[0, 2]),
+            reduction(&[4, 1, 5, 1, 6], &[3; 8], &[0, 2, 4]),
+        ] {
+            assert!(!prefer_full_warp(&arch, 32, &sym));
+        }
     }
 }

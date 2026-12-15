@@ -121,6 +121,11 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `f32_reduction` | whether the reduction computes in f32 | off |
 | `kept_warps` | warps per kept block in the reduced right-hand side and the residual | by the structure |
 
+With `tile_groups` unset, `GpuSchur` estimates the number of products.
+For direct f64 solves on discrete CUDA devices, arael can request one
+group based on the coupling widths, their layout and the device's L2
+cache size. `Device::l2_cache_bytes()` returns zero if unknown.
+
 `GpuCgParams` (conjugate gradients):
 
 | Field | Meaning | Default |
