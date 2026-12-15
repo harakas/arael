@@ -880,6 +880,17 @@ fn warp_chunks_pay(entries: usize, live: usize) -> bool {
     2 * live.div_ceil(chunk) * chunk <= entries
 }
 
+/// The live entries a thread of a cross kernel (`reduce_cross`, a thread
+/// per cross slot and chunk of entries) sums on the device `arch`:
+/// [`ENTRY_CHUNK`] on an Apple GPU, 1 elsewhere. On bundle adjustments the
+/// chunks make the kernel faster on Apple GPUs and slower on NVIDIA GPUs.
+pub fn cross_chunk_on(arch: &arael_gpu::Arch) -> usize {
+    match arch.vendor {
+        arael_gpu::Vendor::Apple => ENTRY_CHUNK as usize,
+        _ => 1,
+    }
+}
+
 /// The instances per entity slot, on average over a constraint side, from
 /// which the side's sums take a block of [`THREADS`] threads per entity
 /// (`reduce_entity_block`), or a warp per entity and chunk of live entries
@@ -989,8 +1000,10 @@ pub struct DeviceAssembly<T, D: Device> {
     /// sums takes.
     side_live: Vec<Vec<usize>>,
     /// Per constraint, per pair: its live entries ([`cross_entries`]), the
-    /// threads a slot of its cross kernel takes.
+    /// threads (in chunks of `cross_chunk`) a slot of its cross kernel takes.
     cross_live: Vec<Vec<usize>>,
+    /// The live entries a thread of a cross kernel sums ([`cross_chunk_on`]).
+    cross_chunk: usize,
     /// H's values in the pattern laid out against.
     nh: usize,
     /// Whether an assembly zeroes H first: not when every block of H is
@@ -1582,7 +1595,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// `staging`. `structure` is the root's structure when the caller has
     /// walked it already ([`structure_of`]), else it is walked here. The
     /// model's working copies must be current (its guards, fixed values and
-    /// references are read).
+    /// references are read). `cross_chunk` is the live entries a thread of
+    /// a cross kernel sums, `None` for the device's ([`cross_chunk_on`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         dev: &Arc<D>,
         root: &dyn DeviceRoot<T>,
@@ -1591,9 +1606,12 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         wide: Wide,
         staging: Staging,
         structure: Option<DeviceStructure>,
+        cross_chunk: Option<usize>,
     ) -> Result<Self, GpuError> {
         let ts = core::mem::size_of::<T>();
         assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
+        let cross_chunk = cross_chunk.unwrap_or_else(|| cross_chunk_on(dev.arch()));
+        assert!((1..=ENTRY_CHUNK as usize).contains(&cross_chunk), "a cross kernel's thread sums 1 to {ENTRY_CHUNK} entries, not {cross_chunk}");
         let shape = root.device_shape();
         let st = structure.unwrap_or_else(|| structure_of(root));
         let slots: Vec<usize> = shape.entities.iter().zip(&st.idx).map(|(&n, ix)| ix.len() / n.max(1)).collect();
@@ -1615,7 +1633,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let geometry = record_geometry(&shape, &live);
         let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
         let scalar = if ts == 8 { "double" } else { "float" };
-        let defines = format!("{}#define SCALAR {scalar}\n{}", route.defines(), layout.defines());
+        let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
         let source = format!("{WIDE}\n{}\n{}", arael_gpu::ASSEMBLY, root.device_cpp());
         if let Some(dir) = std::env::var_os(KERNEL_DUMP_VAR) {
             dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, wide, &dev.unit(&source, &defines))?;
@@ -1686,6 +1704,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             counts,
             side_live,
             cross_live,
+            cross_chunk,
             nh: pattern.val_count(),
             zero_h,
             ref_index,
@@ -1936,11 +1955,10 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             for ((&(_, _, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
                 let sx = self.cross_slots[x];
                 let args = [b, l, h, Arg::U32(sx as u32), Arg::U32(live as u32)];
-                let chunks = sx * live.div_ceil(ENTRY_CHUNK as usize);
                 if sx > 0 && n >= HEAVY_SIDE * sx {
-                    self.run(kxw, chunks * WARP, &args)?;
+                    self.run(kxw, sx * live.div_ceil(ENTRY_CHUNK as usize) * WARP, &args)?;
                 } else {
-                    self.run(kx, chunks, &args)?;
+                    self.run(kx, sx * live.div_ceil(self.cross_chunk), &args)?;
                 }
             }
         }
@@ -2038,7 +2056,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
 /// tiled pattern (the reduced route's), and compare (for tests). The device
 /// is laid out from the model at `x0`, as a solve lays it out at its start
 /// and assembles at the points it moves to: what it computes at `x` must
-/// not lean on the model's caches at `x0`.
+/// not lean on the model's caches at `x0`. The device assembles once per
+/// chunk of entries a cross kernel's thread may sum (1 and
+/// [`ENTRY_CHUNK`], [`cross_chunk_on`]), and the check reports the worse.
 pub fn device_check<T, D>(problem: &mut dyn crate::simple_lm::LmProblemInternals<T>, x0: &[T], x: &[T], dev: &Arc<D>, wide: Wide) -> DeviceCheck
 where
     T: crate::utils::Float + 'static,
@@ -2099,33 +2119,50 @@ where
         stored.len()
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    let asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None)
-        .expect("lay the root out on the device");
-    // the cost (wide), x, the gradient and the values (the root's values)
-    // in one block of the test's own
-    let values = asm.values();
-    let (at_cost, at_x) = (0, 8);
-    let at_g = at_x + n * values.bytes();
-    let at_h = at_g + n * values.bytes();
-    let bytes = at_h + nv * values.bytes();
-    let mut work = dev.alloc(bytes).expect("allocate the targets");
-    // every target NaN first: the assembly writes all of them (H's values
-    // stored or zeroed, the gradient and the cost zeroed)
-    dev.write(&mut work, 0, &vec![0xffu8; bytes]).expect("fill the targets");
-    let x64: Vec<f64> = x.iter().map(|v| v.to_f64().unwrap()).collect();
-    dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
-    asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), nv, (&work, at_cost)).expect("assemble on the device");
-    let read = |at: usize, len: usize, values: Values| -> Vec<f64> {
-        let mut bytes = vec![0u8; values.bytes() * len];
-        dev.read(&work, at, &mut bytes).expect("read a target");
-        let mut v = vec![0f64; len];
-        values.decode(&bytes, &mut v);
-        v
-    };
-    let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
     let err = |dev: &[f64], cpu: &[T]| -> f64 { check_error(dev, &cpu.iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>()) };
-    let chain = asm.counts.iter().copied().max().unwrap_or(0);
-    Ok(DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks })
+    // the device assembled with each chunk of entries a cross kernel's
+    // thread may sum ([`cross_chunk_on`]); the check is the worse of them
+    let mut check: Option<DeviceCheck> = None;
+    for cross_chunk in [1, ENTRY_CHUNK as usize] {
+        let asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, Some(cross_chunk))
+            .expect("lay the root out on the device");
+        // the cost (wide), x, the gradient and the values (the root's values)
+        // in one block of the test's own
+        let values = asm.values();
+        let (at_cost, at_x) = (0, 8);
+        let at_g = at_x + n * values.bytes();
+        let at_h = at_g + n * values.bytes();
+        let bytes = at_h + nv * values.bytes();
+        let mut work = dev.alloc(bytes).expect("allocate the targets");
+        // every target NaN first: the assembly writes all of them (H's values
+        // stored or zeroed, the gradient and the cost zeroed)
+        dev.write(&mut work, 0, &vec![0xffu8; bytes]).expect("fill the targets");
+        let x64: Vec<f64> = x.iter().map(|v| v.to_f64().unwrap()).collect();
+        dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
+        asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), nv, (&work, at_cost)).expect("assemble on the device");
+        let read = |at: usize, len: usize, values: Values| -> Vec<f64> {
+            let mut bytes = vec![0u8; values.bytes() * len];
+            dev.read(&work, at, &mut bytes).expect("read a target");
+            let mut v = vec![0f64; len];
+            values.decode(&bytes, &mut v);
+            v
+        };
+        let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
+        let chain = asm.counts.iter().copied().max().unwrap_or(0);
+        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks };
+        // how far a device cost is off the host's, a NaN farthest
+        let off = |cost: f64| if cost.is_nan() { f64::INFINITY } else { (cost - host_cost).abs() };
+        check = Some(match check {
+            None => this,
+            Some(c) => DeviceCheck {
+                device_cost: if off(this.device_cost) > off(c.device_cost) { this.device_cost } else { c.device_cost },
+                grad_err: worse_error(c.grad_err, this.grad_err),
+                hess_err: worse_error(c.hess_err, this.hess_err),
+                ..c
+            },
+        });
+    }
+    Ok(check.expect("a check per cross chunk"))
 }
 
 /// The larger of two errors, NaN when either is.
