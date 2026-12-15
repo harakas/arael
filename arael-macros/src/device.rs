@@ -862,7 +862,8 @@ fn cpp_kernels(
     // side's partials up to its width, where the record's geometry
     // (C<c>_RGEO: the row stride, then per side its partials' offset in a
     // row and their count) puts them; straight-line, so that `rec` stays in
-    // registers
+    // registers. A pointer per row and side: its partials at constant
+    // offsets from it.
     let mut out = format!(
         "GLOBAL const u32* RESTRICT geo = COL(B, u32, C{cid}_RGEO);\nconst u32 rs = geo[0];\n\
          GLOBAL F* out = COL_MUT(B, F, C{cid}_REC) + o * ({rows}u * rs);\n"
@@ -871,12 +872,14 @@ fn cpp_kernels(
         out.push_str(&format!("const u32 so{i} = geo[{}], sw{i} = geo[{}];\n", 1 + 2 * i, 2 + 2 * i));
     }
     for ri in 0..rows {
-        out.push_str(&format!("out[{ri}u * rs] = rec[{}];\n", ri * stride));
+        out.push_str(&format!("{{\nGLOBAL F* row = out + {ri}u * rs;\nrow[0] = rec[{}];\n", ri * stride));
         for (i, (&n, &off)) in ns.iter().zip(&offs).enumerate() {
+            out.push_str(&format!("GLOBAL F* d{i} = row + so{i};\n"));
             for k in 0..n {
-                out.push_str(&format!("if ({k}u < sw{i}) out[{ri}u * rs + so{i} + {k}u] = rec[{}];\n", ri * stride + off + k));
+                out.push_str(&format!("if ({k}u < sw{i}) d{i}[{k}] = rec[{}];\n", ri * stride + off + k));
             }
         }
+        out.push_str("}\n");
     }
     let gh_kernel = format!(
         "// C{cid}'s linearization, a thread per instance: its record of {rows} row{} (the residual, then each side's\n\
@@ -896,50 +899,48 @@ fn cpp_kernels(
          KERNEL_THREADS(256) void __dk{cid}_csum(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL W* RESTRICT cost, u32 parts) {{\n\
          SHARED CACC arael_sh[256];\ncost_sum(COL(B, CACC, C{cid}_PART), parts, cost, arael_sh, thread_x());\n}}\n"
     );
-    // the record's geometry (C<c>_RGEO) a sum reads: the row stride and its
-    // side's partials' offset in a row
-    let geo = format!("GLOBAL const u32* RESTRICT geo = COL(B, u32, C{cid}_RGEO);\n");
+    // a sum takes the record's geometry (C<c>_RGEO) as arguments: the row
+    // stride and its sides' partials' offsets in a row
     for (i, &n) in ns.iter().enumerate() {
-        let go = 1 + 2 * i;
         reduce.push_str(&format!(
             "\n// C{cid}, side {i}: each entity's tile and gradient, summed over its instances' records, a thread per live entry\n\
              // ({n} parameters)\n\
-             KERNEL_THREADS(256) void __dk{cid}_r{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots, u32 nlive) {{\n{geo}\
+             KERNEL_THREADS(256) void __dk{cid}_r{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive) {{\n\
              reduce_entity<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, geo[0], geo[{go}], slots, nlive, global_x());\n}}\n"
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
         ));
         reduce.push_str(&format!(
             "\n// C{cid}, side {i}, for wide entities of many instances: a warp per entity and chunk of live entries\n\
-             KERNEL_THREADS(256) void __dk{cid}_rw{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots, u32 nlive) {{\n{geo}\
+             KERNEL_THREADS(256) void __dk{cid}_rw{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive) {{\n\
              reduce_entity_warp<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, geo[0], geo[{go}], slots, nlive, global_x());\n}}\n"
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
         ));
         let ne = n * (n + 1) / 2 + n;
         reduce.push_str(&format!(
             "\n// C{cid}, side {i}, for entities of many instances: a block of 256 threads per entity\n\
-             KERNEL_THREADS(256) void __dk{cid}_rb{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 slots) {{\n\
-             SHARED V arael_rsh[(256u / WARP) * {ne}u];\n{geo}\
+             KERNEL_THREADS(256) void __dk{cid}_rb{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots) {{\n\
+             SHARED V arael_rsh[(256u / WARP) * {ne}u];\n\
              reduce_entity_block<{n}u, {rows}u, 256u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, arael_rsh, geo[0], geo[{go}], slots, block_x(), thread_x());\n}}\n"
+             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, arael_rsh, rstride, roff, slots, block_x(), thread_x());\n}}\n"
         ));
     }
     for (p, &(i, j)) in pairs.iter().enumerate() {
-        let (ni, nj, gi, gj) = (ns[i], ns[j], 1 + 2 * i, 1 + 2 * j);
+        let (ni, nj) = (ns[i], ns[j]);
         reduce.push_str(&format!(
             "\n// C{cid}, cross tile {p} (sides {i} and {j}): each tile summed over its instances' products, a thread per tile and chunk of CROSS_CHUNK live entries\n\
-             KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 slots, u32 nlive) {{\n{geo}\
+             KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
              reduce_cross<{ni}u, {nj}u, {rows}u, CROSS_CHUNK>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
              COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
              COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
-             geo[0], geo[{gi}], geo[{gj}], slots, nlive, global_x());\n}}\n"
+             rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
         reduce.push_str(&format!(
             "\n// C{cid}, cross tile {p}, for cross slots of many instances: a warp per tile and chunk of live entries\n\
-             KERNEL_THREADS(256) void __dk{cid}_xw{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 slots, u32 nlive) {{\n{geo}\
+             KERNEL_THREADS(256) void __dk{cid}_xw{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
              reduce_cross_warp<{ni}u, {nj}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
              COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
              COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
-             geo[0], geo[{gi}], geo[{gj}], slots, nlive, global_x());\n}}\n"
+             rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
     }
     // the cost: the rows alone, or rho of their squared norm

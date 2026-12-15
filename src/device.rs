@@ -1004,6 +1004,9 @@ pub struct DeviceAssembly<T, D: Device> {
     cross_live: Vec<Vec<usize>>,
     /// The live entries a thread of a cross kernel sums ([`cross_chunk_on`]).
     cross_chunk: usize,
+    /// Per constraint, its record's geometry ([`record_geometry`]), the
+    /// sums' arguments.
+    geometry: Vec<Vec<u32>>,
     /// H's values in the pattern laid out against.
     nh: usize,
     /// Whether an assembly zeroes H first: not when every block of H is
@@ -1705,6 +1708,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             side_live,
             cross_live,
             cross_chunk,
+            geometry,
             nh: pattern.val_count(),
             zero_h,
             ref_index,
@@ -1938,23 +1942,27 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             // per pair its cross tiles: a thread per slot and chunk of live
             // entries, or for cross slots of many instances a warp per slot
             // and chunk
+            // the record's row stride and each side's partials' offset in a
+            // row ([`record_geometry`])
+            let geo = &self.geometry[c];
+            let (stride, offset) = (Arg::U32(geo[0]), |i: usize| Arg::U32(geo[1 + 2 * i]));
             let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
-            for ((&e, ((kr, kb), kw)), &live) in shape.sides.iter().zip(side_kernels).zip(&self.side_live[c]) {
+            for (i, ((&e, ((kr, kb), kw)), &live)) in shape.sides.iter().zip(side_kernels).zip(&self.side_live[c]).enumerate() {
                 let (np, se) = (self.shape.entities[e], self.slots[e]);
                 let entries = np * (np + 1) / 2 + np;
-                let args = [b, l, h, g, Arg::U32(se as u32), Arg::U32(live as u32)];
+                let args = [b, l, h, g, stride, offset(i), Arg::U32(se as u32), Arg::U32(live as u32)];
                 if se == 0 || n < HEAVY_SIDE * se {
                     self.run(kr, se * live, &args)?;
                 } else if warp_chunks_pay(entries, live) {
                     let warps = se * live.div_ceil(ENTRY_CHUNK as usize);
                     self.run(kw, warps * WARP, &args)?;
                 } else {
-                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..5])?;
+                    self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..7])?;
                 }
             }
-            for ((&(_, _, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
+            for ((&(i, j, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
                 let sx = self.cross_slots[x];
-                let args = [b, l, h, Arg::U32(sx as u32), Arg::U32(live as u32)];
+                let args = [b, l, h, stride, offset(i), offset(j), Arg::U32(sx as u32), Arg::U32(live as u32)];
                 if sx > 0 && n >= HEAVY_SIDE * sx {
                     self.run(kxw, sx * live.div_ceil(ENTRY_CHUNK as usize) * WARP, &args)?;
                 } else {
