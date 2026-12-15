@@ -12,8 +12,8 @@
 // residual rows and their derivative rows (a record of RECW values of F,
 // row after row: the residual, then each of its entities' derivatives in
 // side order), and per block of 256 instances its part of the cost. Then
-// one kernel per side sums the records of each entity's instances into its
-// tile and gradient, one per pair of sides with a cross tile its instances'
+// each side sums the records of each entity's instances into its tile and
+// gradient, each pair of sides with a cross tile its instances'
 // products, and one block the
 // cost's parts: each output has one writer per launch, and the launches run
 // one after another, so constraints that share an output add into it in turn.
@@ -817,9 +817,8 @@ struct EntityEntry {
     bool grad;
 };
 
-template <u32 N>
-DEVICE EntityEntry entity_entry(u32 e) {
-    const u32 nt = N * (N + 1) / 2;
+DEVICE_INLINE EntityEntry entity_entry(u32 n, u32 e) {
+    const u32 nt = n * (n + 1) / 2;
     EntityEntry x;
     x.i = 0;
     x.j = 0;
@@ -828,8 +827,8 @@ DEVICE EntityEntry entity_entry(u32 e) {
         x.i = e - nt;
     } else {
         u32 left = e;
-        while (left >= N - x.i) {
-            left -= N - x.i;
+        while (left >= n - x.i) {
+            left -= n - x.i;
             x.i++;
         }
         x.j = x.i + left;
@@ -876,7 +875,7 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
                           u32 roff, u32 slots, u32 nlive, u32 t) {
     if (t >= slots * nlive) return;
     u32 s = t / nlive;
-    const EntityEntry x = entity_entry<N>(live[t - s * nlive]);
+    const EntityEntry x = entity_entry(N, live[t - s * nlive]);
     u32 q0 = off[s], q1 = off[s + 1];
     if (q0 == q1) return;
     u32 gi = idx[s * N + x.i];
@@ -964,7 +963,7 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
         V sum = 0.0f;
         for (u32 w = 0; w < BT / WARP; w++) sum += sh[w * ne + e];
         sum += sum;
-        const EntityEntry x = entity_entry<N>(e);
+        const EntityEntry x = entity_entry(N, e);
         const u32 gi = idx[s * N + x.i];
         if (gi == FIXED) continue;
         const u32 gj = x.grad ? 0u : idx[s * N + x.j];
@@ -1003,7 +1002,7 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
     V acc[ENTRY_CHUNK];
 #pragma unroll
     for (u32 m = 0; m < ENTRY_CHUNK; m++) {
-        const EntityEntry x = entity_entry<N>(first + m < nlive ? live[first + m] : 0u);
+        const EntityEntry x = entity_entry(N, first + m < nlive ? live[first + m] : 0u);
         ei[m] = x.i;
         ej[m] = x.j;
         eg[m] = x.grad;
@@ -1031,6 +1030,66 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
         entity_put(h, g, tile + s * 3, eg[m], gi, gj, sum);
     }
 }
+
+#if ARAEL_CUDA
+// Split long lists on a side with too few warps. Each stripe takes every
+// parts-th group of 32 instances. One pair of kernels serves the whole
+// model, with the geometry and stripe count passed at launch.
+KERNEL_THREADS(256) void k_entity_parts(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
+                                        GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT live,
+                                        GLOBAL V* RESTRICT partial, u32 n, u32 rows, u32 rstride, u32 roff,
+                                        u32 slots, u32 nlive, u32 parts) {
+    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    const u32 w = global_x() / WARP, lane = global_x() % WARP;
+    const u32 chunk = w / parts, p = w % parts;
+    const u32 s = chunk / chunks, first = (chunk % chunks) * ENTRY_CHUNK;
+    if (s >= slots || off[s] == off[s + 1]) return;
+    u32 ci[ENTRY_CHUNK], cj[ENTRY_CHUNK];
+    V acc[ENTRY_CHUNK];
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const EntityEntry x = entity_entry(n, first + m < nlive ? live[first + m] : 0u);
+        ci[m] = roff + x.i;
+        cj[m] = x.grad ? 0u : roff + x.j;
+        acc[m] = 0.0f;
+    }
+    // A wide index keeps the last stripe's increment from wrapping.
+    for (u64 q = u64(off[s]) + p * WARP + lane; q < off[s + 1]; q += parts * WARP) {
+        const u64 at = u64(inst[q]) * rows * rstride;
+        for (u32 row = 0; row < rows; row++) {
+            const u64 rr = at + u64(row) * rstride;
+#pragma unroll
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = v_fma(acc[m], rec[rr + ci[m]], rec[rr + cj[m]]);
+        }
+    }
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const V sum = warp_sum(acc[m]);
+        if (lane == m && first + m < nlive) partial[(s * nlive + first + m) * parts + p] = sum;
+    }
+}
+
+// One warp per output. Empty slots left no partials and must not write.
+KERNEL_THREADS(256) void k_entity_finish(GLOBAL const V* RESTRICT partial, GLOBAL const u32* RESTRICT off,
+                                         GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile,
+                                         GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
+                                         u32 n, u32 slots, u32 nlive, u32 parts) {
+    const u32 w = global_x() / WARP, lane = global_x() % WARP;
+    if (w >= slots * nlive) return;
+    const u32 s = w / nlive;
+    if (off[s] == off[s + 1]) return;
+    V v = 0.0f;
+    for (u32 p = lane; p < parts; p += WARP) v += partial[w * parts + p];
+    const V sum = warp_sum(v);
+    if (lane != 0) return;
+    const EntityEntry x = entity_entry(n, live[w % nlive]);
+    const u32 gi = idx[s * n + x.i];
+    if (gi == FIXED) return;
+    const u32 gj = x.grad ? 0u : idx[s * n + x.j];
+    if (gj == FIXED) return;
+    entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum + sum);
+}
+#endif
 
 // Entry (i, j)'s products in a record row, A's derivatives at da and B's at
 // db, added to acc: dA_i dB_j; of an instance reversed (its A the slot's B)

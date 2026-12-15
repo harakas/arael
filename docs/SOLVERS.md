@@ -1049,6 +1049,13 @@ How much of the solve runs on the GPU depends on the model:
   `with_gpu_assembly(false)`, and for an f64 root on a GPU without f64
   (Metal).
 
+CUDA assembly can split long lists of contributions to a few entities
+across thread blocks. For example, hundreds of images can share the
+same camera parameters. A second pass sums the partial results into
+the gradient and Hessian. The passes reuse up to 1 MiB of temporary
+device storage per assembly. The order of floating-point additions
+can change.
+
 The host always does the analysis: the structure, the ordering and the
 symbolic factorization. `SolveOrdering::Auto` can order a reduced system
 differently on a GPU than on the host, as fits a GPU's factorization;

@@ -1958,6 +1958,47 @@ fn cameras_of_many_observations_and_live_rotations_only_assemble_on_the_device_a
     );
 }
 
+/// Nine live entries, a fixed camera and enough repeated observations
+/// to require several warps per chunk on CUDA.
+#[cfg(feature = "gpu-cuda")]
+fn shared_cameras<T: Float>() -> Parts<T> {
+    let (cameras, points, mut observations) = many_observations_rotations_scene::<T>();
+    let n = observations.len();
+    for _ in 1..12 {
+        observations.extend_from_within(..n);
+    }
+    assert!(observations.len() >= 4096 * cameras.len());
+    (cameras, points, observations)
+}
+
+#[cfg(feature = "gpu-cuda")]
+#[test]
+fn shared_camera_stripes_assemble_like_the_host() {
+    cameras_of_many_observations_assemble(shared_cameras::<f32>, shared_cameras::<f64>, "striped camera sums");
+}
+
+/// Rebuilding the same model on either side of the split threshold
+/// must not replay a graph referencing a previous layout's partials.
+#[cfg(feature = "gpu-cuda")]
+#[test]
+fn shared_camera_graphs_survive_changes_to_the_observation_lists() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let opts = options(Some(&GpuDevice::cuda(0)), true);
+    let mut session = LmSession::new(SparseFaer::<f64>::from_options(&opts));
+    let cfg = LmConfig::<f64> { max_iters: 4, ..Default::default() };
+    for split in [true, false, true] {
+        let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
+        let mut scene = Scene { cameras, points, observations };
+        let mut cpu = scene.clone();
+        let host = cpu.solve_with(&mut SparseFaer::from_options(&options(None, true)), &cfg).unwrap();
+        session.invalidate();
+        let result = session.solve(&mut scene, &cfg).unwrap();
+        assert!(looped(session.solver().gpu_report()));
+        assert!(result.accepted_iterations >= 2);
+        assert!((result.end_cost - host.end_cost).abs() <= 1e-8 * host.end_cost);
+    }
+}
+
 /// The device assembly of a scene of `make32` (and its f64 twin `make64`)
 /// against the CPU's: in f32, and in f64 on a device with f64.
 fn cameras_of_many_observations_assemble(make32: impl Fn() -> Parts<f32>, make64: impl Fn() -> Parts<f64>, what: &str) {
