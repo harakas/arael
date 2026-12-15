@@ -1264,6 +1264,22 @@ version. So only a program's first run on a machine compiles, and a
 rebuilt program whose kernels did not change compiles nothing. Metal
 keeps its own cache instead.
 
+Every device keeps loaded modules and kernel handles in memory.
+These include compute pipeline states on Metal and launchers on the
+CPU test device. Solvers using the same `GpuDevice` can reuse them
+across changes in problem size. The handles stay cached until the
+device is dropped or the program calls `GpuDevice::flush()`.
+
+```rust
+// Release unused kernels on all devices.
+arael::simple_lm::GpuDevice::flush();
+```
+
+Existing solvers and captured graphs keep the kernels they use. A
+new solver loads its modules again as needed. The flush leaves the
+disk cache and buffer pools intact. It does nothing in a build
+without device runtimes.
+
 | Variable | Meaning |
 |---|---|
 | `ARAEL_KERNEL_CACHE` | the cache's directory, or `off`. Unset, it is `arael/kernels` in the user's cache directory (`~/.cache/arael/kernels` on Linux). A program can set it with `arael_gpu::set_kernel_cache` (crate arael-gpu) before its first GPU solve |

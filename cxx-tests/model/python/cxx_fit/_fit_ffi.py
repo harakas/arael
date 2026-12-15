@@ -205,6 +205,7 @@ SIGS = [
     ("fit_set_log_level", [ctypes.c_uint32], None),
     ("fit_set_log_sink", [_solver.log_sink_fn, ctypes.c_void_p], None),
     ("fit_pool_shutdown", [], None),
+    ("fit_gpu_flush", [], None),
     ("fit_arael_version", [ctypes.POINTER(_solver.AraelVersion)], None),
     ("fit_gpu_available", [ctypes.POINTER(_solver.GpuInfoRaw), ctypes.c_uint64], ctypes.c_uint64),
     ("fit_gpu_detect", [ctypes.POINTER(_solver.GpuInfoRaw)], ctypes.c_bool),

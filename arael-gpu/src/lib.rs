@@ -22,6 +22,10 @@
 //! `hip::devices`, `metal::devices`) lists the machine's devices
 //! ([`DeviceInfo`]) without opening one.
 //!
+//! Each device caches loaded modules and kernel handles in memory.
+//! `arael_gpu::flush()` clears those caches on all devices. Live kernels
+//! and graphs keep their code. The buffer pools and disk cache stay intact.
+//!
 //! The solvers, each built once per sparsity structure from arael-faer's
 //! symbolic analysis, which runs on the host:
 //!
@@ -95,6 +99,10 @@ pub mod cg;
 #[doc(hidden)]
 pub mod fault;
 pub mod lm;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "cpu", all(feature = "metal", target_vendor = "apple")))]
+mod modules;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "cpu", all(feature = "metal", target_vendor = "apple")))]
+pub use modules::flush;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
 pub mod plan;
@@ -886,7 +894,7 @@ pub trait Device: Send + Sync {
     fn read_many(&self, reads: &mut [(&Self::Block, usize, &mut [u8])]) -> Result<(), GpuError>;
 
     /// Entry point `entry` of `source`, compiled with `defines` in front of [`HEADER`].
-    /// A source compiles once per device; later calls find it in memory.
+    /// Later calls find the module in memory until the cache is flushed.
     fn compile(&self, source: &str, defines: &str, entry: &str) -> Result<Self::Kernel, GpuError> {
         Ok(self.compile_many(source, defines, &[entry])?.remove(0))
     }
@@ -894,6 +902,13 @@ pub trait Device: Send + Sync {
     /// The entry points `entries` of `source`, as [`compile`](Self::compile)
     /// gives each, the source looked up once.
     fn compile_many(&self, source: &str, defines: &str, entries: &[&str]) -> Result<Vec<Self::Kernel>, GpuError>;
+
+    /// Entry points of static source fragments joined with a newline.
+    /// A runtime can recognize the fragments before building the full
+    /// source string. The definitions and entry names may vary per call.
+    fn compile_static(&self, sources: &[&'static str], defines: &str, entries: &[&str]) -> Result<Vec<Self::Kernel>, GpuError> {
+        self.compile_many(&sources.join("\n"), defines, entries)
+    }
 
     /// The translation unit [`compile_many`](Self::compile_many) compiles
     /// for `source` and `defines`: the architecture's defines, `defines`,

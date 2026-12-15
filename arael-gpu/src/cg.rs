@@ -299,10 +299,9 @@ impl<D: Device> GpuCg<D> {
         assert!((1..=MAX_MATVEC_WARPS).contains(&warps), "{warps} warps a kept block in the product, 1 to {MAX_MATVEC_WARPS}");
         define_u32s(&mut defines, &[("MWARPS", warps as usize)]);
         let matvec_threads = warps * PLANE;
-        let source = format!("{WIDE}\n{SHARED}\n{SOURCE}");
         let entries = ["k_cg_blocks", "k_cg_precond", "k_cg_start", "k_cg_begin", "k_cg_matvec", "k_cg_alpha", "k_cg_update", "k_cg_apply", "k_cg_rho", "k_cg_direction"];
         let [blocks, precond, start, begin, matvec, alpha, update, apply, rho, direction]: [D::Kernel; 10] =
-            dev.compile_many(&source, &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
+            dev.compile_static(&[WIDE, SHARED, SOURCE], &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
         let k = Kernels { blocks, precond, start, begin, matvec, alpha, update, apply, rho, direction };
         let mut l = Layout::new();
         let sec = Sections {

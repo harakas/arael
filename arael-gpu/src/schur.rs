@@ -1133,10 +1133,9 @@ impl<D: Device> GpuSchur<D> {
             bytes: l.bytes(),
         };
         let work = dev.alloc(sec.bytes)?;
-        let source = format!("{WIDE}\n{SHARED}\n{SOURCE}");
         let entries = ["k_zero_u32", "k_schur_elim", "k_schur_w", "k_schur_tiles", "k_schur_rhs", "k_scatter_kept", "k_schur_backsub", "k_symv_sub", "k_copy_r", "k_refine_start", "k_refine_apply", "k_refine_judge", "k_refine_revert", "k_schur_pairs", "k_schur_kobs", "k_schur_kt"];
         let [zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt]: [D::Kernel; 16] =
-            dev.compile_many(&source, &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
+            dev.compile_static(&[WIDE, SHARED, SOURCE], &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
         let k = Kernels { zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt };
         let header: [u32; SHEADER] = words[..SHEADER].try_into().expect("the plan's header");
         // the expanded records of the pairs, the kept blocks' observers and

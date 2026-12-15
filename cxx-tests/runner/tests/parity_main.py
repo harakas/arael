@@ -15,6 +15,7 @@ from cxx_fit.arael.math import matrix3d, quaternd, vect3d  # noqa: E402
 
 # Binds and runs; a no-op in this build, which has no worker threads.
 fit.pool_shutdown()
+assert fit.flush_gpu_kernels() is None
 
 # The former names of SolveOrdering and SchurMethod: the new classes, each
 # with a DeprecationWarning, from the model's module and from arael's.

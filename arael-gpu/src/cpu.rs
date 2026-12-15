@@ -26,7 +26,6 @@
 use core::ffi::{c_char, c_void};
 use core::ptr::NonNull;
 use std::alloc::Layout;
-use std::collections::HashMap;
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use crate::disk::DiskCache;
+use crate::modules::{ModuleCache, Source};
 use crate::pool::{Pool, capacity};
 use crate::{Arch, Arg, Device, GpuError, HEADER, Lane, Launch, MAX_ARGS};
 
@@ -305,8 +305,7 @@ impl core::fmt::Debug for CpuDevice {
 /// run on it in order.
 pub struct CpuDevice {
     arch: Arch,
-    /// Compiled modules by their full source.
-    modules: Mutex<HashMap<String, Arc<Module>>>,
+    modules: Arc<ModuleCache<Module, CpuKernel>>,
     /// The open capture: its thread and what it recorded.
     capture: Mutex<Option<(ThreadId, Vec<Recorded>)>>,
     /// Held by every copy and launch: they run one at a time, in the order
@@ -367,7 +366,7 @@ impl CpuDevice {
                 flushes_subnormals: false,
                 integrated: true,
             },
-            modules: Mutex::new(HashMap::new()),
+            modules: ModuleCache::new(),
             capture: Mutex::new(None),
             stream: Mutex::new(()),
             forks: crate::Forks::default(),
@@ -414,13 +413,42 @@ impl CpuDevice {
         self.stream.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The module of `source`: in memory when this device loaded it before,
-    /// else from the disk cache, else compiled; given the runtime's table.
-    fn module(&self, entry: &str, source: String) -> Result<Arc<Module>, GpuError> {
-        if let Some(module) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(&source) {
-            return Ok(module.clone());
-        }
-        let (lib, compiled) = library(DiskCache::open(Self::RUNTIME).as_ref(), entry, &source, self.probe.is_some())?;
+    fn kernels(&self, source: Source<'_>, defines: &str, entries: &[&str]) -> Result<Vec<CpuKernel>, GpuError> {
+        crate::fault::check("compile")?;
+        self.not_capturing("a compile")?;
+        // The CPU compiles a launcher per name into the library. Include
+        // that set in the static lookup key, independent of request order.
+        let mut launchers = entries.to_vec();
+        launchers.sort_unstable();
+        launchers.dedup();
+        let key = format!("{}:{defines}{launchers:?}", defines.len());
+        self.modules.kernels(
+            source,
+            &key,
+            entries,
+            |text| {
+                let mut full = self.unit(text, defines);
+                for e in launchers {
+                    full.push_str(&format!(
+                        "ARAEL_CPU_EXPORT int arael_cpu_launch_{e}(void** p, const unsigned* l, const char** error) {{ return arael_cpu::launch({e}, p, l, error); }}\n"
+                    ));
+                }
+                full
+            },
+            |entry, full| self.module(entry, full),
+            |module, e| {
+                let symbol = format!("arael_cpu_launch_{e}\0");
+                // SAFETY: the launcher generated above for `e`, of type `Launcher`.
+                let launcher = unsafe { module.lib.get::<Launcher>(symbol.as_bytes()) }
+                    .map_err(|err| GpuError::Driver(format!("the CPU device's launcher of `{e}`: {err}")))?;
+                Ok(CpuKernel { _module: module.clone(), launcher: *launcher, name: e.into() })
+            },
+        )
+    }
+
+    /// Loads or compiles a module and gives it the runtime's table.
+    fn module(&self, entry: &str, source: &str) -> Result<Arc<Module>, GpuError> {
+        let (lib, compiled) = library(DiskCache::open(Self::RUNTIME).as_ref(), entry, source, self.probe.is_some())?;
         if compiled {
             COMPILES.fetch_add(1, Ordering::Relaxed);
         }
@@ -437,9 +465,7 @@ impl CpuDevice {
             // SAFETY: the hook lives as long as the process.
             unsafe { set(crate::cpu_probe::hook) };
         }
-        let module = Arc::new(Module { lib });
-        self.modules.lock().unwrap_or_else(|e| e.into_inner()).insert(source, module.clone());
-        Ok(module)
+        Ok(Arc::new(Module { lib }))
     }
 }
 
@@ -630,25 +656,11 @@ impl Device for CpuDevice {
     }
 
     fn compile_many(&self, source: &str, defines: &str, entries: &[&str]) -> Result<Vec<CpuKernel>, GpuError> {
-        crate::fault::check("compile")?;
-        self.not_capturing("a compile")?;
-        let mut full = self.unit(source, defines);
-        for e in entries {
-            full.push_str(&format!(
-                "ARAEL_CPU_EXPORT int arael_cpu_launch_{e}(void** p, const unsigned* l, const char** error) {{ return arael_cpu::launch({e}, p, l, error); }}\n"
-            ));
-        }
-        let module = self.module(entries.first().copied().unwrap_or("module"), full)?;
-        entries
-            .iter()
-            .map(|&e| {
-                let symbol = format!("arael_cpu_launch_{e}\0");
-                // SAFETY: the launcher generated above for `e`, of type `Launcher`.
-                let launcher = unsafe { module.lib.get::<Launcher>(symbol.as_bytes()) }
-                    .map_err(|err| GpuError::Driver(format!("the CPU device's launcher of `{e}`: {err}")))?;
-                Ok(CpuKernel { _module: module.clone(), launcher: *launcher, name: e.into() })
-            })
-            .collect()
+        self.kernels(Source::Text(source), defines, entries)
+    }
+
+    fn compile_static(&self, sources: &[&'static str], defines: &str, entries: &[&str]) -> Result<Vec<CpuKernel>, GpuError> {
+        self.kernels(Source::Parts(sources), defines, entries)
     }
 
     /// The CPU's unit: the target's define, the architecture's defines,

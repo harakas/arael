@@ -271,6 +271,7 @@ const char* path_validate(Path*);
 void path_set_log_level(uint32_t);
 void path_set_log_sink(void (*)(void*, uint32_t, const char*), void*);
 void path_pool_shutdown(void);
+void path_gpu_flush(void);
 void path_arael_version(AraelVersion*);
 uint64_t path_gpu_available(GpuInfo*, uint64_t);
 bool path_gpu_detect(GpuInfo*);
@@ -351,6 +352,12 @@ inline AraelVersion arael_version() {
     AraelVersion v{};
     ffi::path_arael_version(&v);
     return v;
+}
+
+/// Clears cached modules and kernels on all devices. Active
+/// solvers and graphs keep their kernels. Leaves the disk cache intact.
+inline void flush_gpu_kernels() {
+    ffi::path_gpu_flush();
 }
 
 /// The machine's GPUs among the runtimes the interface was built with

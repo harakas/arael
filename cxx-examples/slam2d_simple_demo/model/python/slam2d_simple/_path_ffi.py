@@ -84,6 +84,7 @@ SIGS = [
     ("path_set_log_level", [ctypes.c_uint32], None),
     ("path_set_log_sink", [_solver.log_sink_fn, ctypes.c_void_p], None),
     ("path_pool_shutdown", [], None),
+    ("path_gpu_flush", [], None),
     ("path_arael_version", [ctypes.POINTER(_solver.AraelVersion)], None),
     ("path_gpu_available", [ctypes.POINTER(_solver.GpuInfoRaw), ctypes.c_uint64], ctypes.c_uint64),
     ("path_gpu_detect", [ctypes.POINTER(_solver.GpuInfoRaw)], ctypes.c_bool),
