@@ -87,6 +87,7 @@ int main() {
     set_log_level(LogLevel::Warn);
     // Links and runs; a no-op in this build, which has no worker threads.
     pool_shutdown();
+    flush_gpu_kernels();
     pi("log_smoke", 1);
     const AraelVersion ver = arael_version();
     pi("arael_version_major", ver.major);

@@ -1691,9 +1691,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
         let scalar = if ts == 8 { "double" } else { "float" };
         let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
-        let source = format!("{WIDE}\n{}\n{}", arael_gpu::ASSEMBLY, root.device_cpp());
+        let sources = [WIDE, arael_gpu::ASSEMBLY, root.device_cpp()];
         if let Some(dir) = std::env::var_os(KERNEL_DUMP_VAR) {
-            dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, wide, &dev.unit(&source, &defines))?;
+            dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, wide, &dev.unit(&sources.join("\n"), &defines))?;
         }
         // every entry point in one lookup of the source, in the order the
         // kernels take them below
@@ -1716,7 +1716,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             entries.extend(["k_entity_parts", "k_entity_finish"].map(String::from));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let mut compiled = dev.compile_many(&source, &defines, &entries)?.into_iter();
+        let mut compiled = dev.compile_static(&sources, &defines, &entries)?.into_iter();
         let mut k = || compiled.next().expect("a kernel per entry point");
         let kernels = Kernels {
             gather: k(),

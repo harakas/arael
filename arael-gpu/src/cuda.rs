@@ -3,12 +3,12 @@
 //! loaded at run time through cudarc, so a build needs no CUDA toolkit.
 
 use crate::disk::DiskCache;
+use crate::modules::{ModuleCache, Source};
 use crate::pool::{Pool, capacity};
 use crate::{Arch, Arg, Device, GpuError, Lane, Launch, MAX_ARGS};
 use cudarc::driver::sys::{self, CUdevice_attribute, CUfunction_attribute};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, result};
 use cudarc::nvrtc::{self, Ptx};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,8 +28,10 @@ pub struct CudaDevice {
     forks: crate::Forks,
     arch: Arch,
     l2_cache_bytes: usize,
-    /// Compiled modules by their full source.
-    modules: Mutex<HashMap<String, Arc<CudaModule>>>,
+    modules: Arc<ModuleCache<CudaModule, CudaKernel>>,
+    /// Functions used by the current stream capture, moved to the graph
+    /// so a cache flush can release unrelated modules.
+    recording: Mutex<Vec<CudaFunction>>,
     /// A graph capture is open on the stream.
     capturing: AtomicBool,
     /// Launches are timed ([`Device::time_launches`]).
@@ -86,7 +88,7 @@ impl Drop for CudaBlock {
 }
 
 /// A compiled entry point on a [`CudaDevice`]; holds its module.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CudaKernel {
     function: CudaFunction,
 }
@@ -135,6 +137,7 @@ struct Timer {
 pub struct CudaGraph {
     exec: sys::CUgraphExec,
     timed: Vec<TimedLaunch>,
+    _functions: Vec<CudaFunction>,
     // Keeps the context the graph belongs to alive.
     ctx: Arc<CudaContext>,
 }
@@ -199,6 +202,7 @@ impl Drop for OpenCapture<'_> {
                 }
             }
         }
+        self.dev.recording.lock().unwrap().clear();
         self.dev.capturing.store(false, Ordering::Release);
     }
 }
@@ -315,7 +319,8 @@ impl CudaDevice {
             forks: crate::Forks::default(),
             arch,
             l2_cache_bytes,
-            modules: Mutex::new(HashMap::new()),
+            modules: ModuleCache::new(),
+            recording: Mutex::new(Vec::new()),
             capturing: AtomicBool::new(false),
             timing: AtomicBool::new(false),
             timer: Mutex::new(timer),
@@ -395,7 +400,7 @@ impl CudaDevice {
         if timed.is_empty() {
             return Err(GpuError::Capture("the capture recorded nothing".into()));
         }
-        Ok(CudaGraph { exec: core::ptr::null_mut(), timed, ctx: self.ctx.clone() })
+        Ok(CudaGraph { exec: core::ptr::null_mut(), timed, _functions: Vec::new(), ctx: self.ctx.clone() })
     }
 
     fn not_capturing(&self, op: &str) -> Result<(), GpuError> {
@@ -405,33 +410,46 @@ impl CudaDevice {
         Ok(())
     }
 
-    /// The module of `source`: in memory when this device loaded it before,
-    /// else from the disk cache when an earlier process compiled it, else
-    /// compiled (`entry` names it in the compiler's messages). A cached
-    /// entry the driver does not load is compiled again and written over.
-    fn module(&self, entry: &str, source: String) -> Result<Arc<CudaModule>, GpuError> {
-        self.module_in(entry, source, DiskCache::open("cuda").as_ref())
+    fn kernels(&self, source: Source<'_>, defines: &str, entries: &[&str]) -> Result<Vec<CudaKernel>, GpuError> {
+        crate::fault::check("compile")?;
+        self.not_capturing("a compile")?;
+        self.modules.kernels(
+            source,
+            defines,
+            entries,
+            |text| self.unit(text, defines),
+            |entry, full| self.module_in(entry, full, DiskCache::open("cuda").as_ref()),
+            |code, entry| {
+                let function = code.load_function(entry).map_err(driver)?;
+                // Opt in to the full shared memory of the device once per function.
+                let fixed = function.shared_size_bytes().map_err(driver)?;
+                function
+                    .set_attribute(
+                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        self.arch.shared_bytes as i32 - fixed,
+                    )
+                    .map_err(driver)?;
+                Ok(CudaKernel { function })
+            },
+        )
     }
 
-    /// [`module`](Self::module) with the disk cache `disk`.
-    fn module_in(&self, entry: &str, source: String, disk: Option<&DiskCache>) -> Result<Arc<CudaModule>, GpuError> {
-        if let Some(module) = self.modules.lock().unwrap().get(&source) {
-            return Ok(module.clone());
-        }
+    /// Loads a module from disk or compiles it, replacing a cached
+    /// binary that the driver refuses.
+    fn module_in(&self, entry: &str, source: &str, disk: Option<&DiskCache>) -> Result<Arc<CudaModule>, GpuError> {
         let opts = self.compile_options();
-        let key = self.cache_key(&opts, &source)?;
+        let key = self.cache_key(&opts, source)?;
         let cached = disk.and_then(|d| d.load(key.as_bytes())).and_then(|cubin| self.load(cubin).ok());
         let module = match cached {
             Some(module) => module,
             None => {
-                let cubin = compile_cubin(entry, &source, &opts)?;
+                let cubin = compile_cubin(entry, source, &opts)?;
                 if let Some(d) = disk {
                     d.store(key.as_bytes(), &cubin);
                 }
                 self.load(cubin)?
             }
         };
-        self.modules.lock().unwrap().insert(source, module.clone());
         Ok(module)
     }
 
@@ -685,26 +703,11 @@ impl Device for CudaDevice {
     }
 
     fn compile_many(&self, source: &str, defines: &str, entries: &[&str]) -> Result<Vec<CudaKernel>, GpuError> {
-        crate::fault::check("compile")?;
-        self.not_capturing("a compile")?;
-        let full = self.unit(source, defines);
-        let module = self.module(entries.first().copied().unwrap_or("module"), full)?;
-        entries
-            .iter()
-            .map(|&entry| {
-                let function = module.load_function(entry).map_err(driver)?;
-                // Launches may take all the shared memory the device allows a
-                // block, not only the 48 KB a kernel gets without asking.
-                let fixed = function.shared_size_bytes().map_err(driver)?;
-                function
-                    .set_attribute(
-                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        self.arch.shared_bytes as i32 - fixed,
-                    )
-                    .map_err(driver)?;
-                Ok(CudaKernel { function })
-            })
-            .collect()
+        self.kernels(Source::Text(source), defines, entries)
+    }
+
+    fn compile_static(&self, sources: &[&'static str], defines: &str, entries: &[&str]) -> Result<Vec<CudaKernel>, GpuError> {
+        self.kernels(Source::Parts(sources), defines, entries)
     }
 
     fn launch(&self, kernel: &CudaKernel, launch: Launch, args: &[Arg<'_, CudaBlock>]) -> Result<(), GpuError> {
@@ -757,6 +760,12 @@ impl Device for CudaDevice {
                 }
                 None => self.run_timed(&mut timer, &timed),
             };
+        }
+        if self.capturing.load(Ordering::Acquire) {
+            let mut used = self.recording.lock().unwrap();
+            if !used.iter().any(|f| f.cu_function() == kernel.function.cu_function()) {
+                used.push(kernel.function.clone());
+            }
         }
         self.issue(&kernel.function, stream, launch, &mut values, args.len(), &mut tables)
     }
@@ -821,6 +830,7 @@ impl Device for CudaDevice {
         let forks = self.forks.open();
         let open = OpenCapture::begin(self)?;
         let recorded = record();
+        let functions = core::mem::take(&mut *self.recording.lock().unwrap());
         // ours first: CUDA's own error for a fork not joined says less
         let joined = self.forks.check_capture(forks);
         let graph = open.end();
@@ -836,7 +846,7 @@ impl Device for CudaDevice {
         // independent of it.
         let exec = unsafe { result::graph::instantiate(graph.0, sys::CUgraphInstantiate_flags(0)) }.map_err(driver)?;
         drop(graph);
-        let graph = CudaGraph { exec, timed: Vec::new(), ctx: self.ctx.clone() };
+        let graph = CudaGraph { exec, timed: Vec::new(), _functions: functions, ctx: self.ctx.clone() };
         // the first replay then pays no setup
         // SAFETY: the executable graph and the stream are alive.
         unsafe { result::graph::upload(graph.exec, self.stream.cu_stream()) }.map_err(driver)?;
@@ -875,7 +885,7 @@ mod tests {
         let key = dev.cache_key(&dev.compile_options(), &source).unwrap();
         disk.store(key.as_bytes(), b"not a cubin");
         assert_eq!(disk.load(key.as_bytes()).as_deref(), Some(&b"not a cubin"[..]));
-        let module = dev.module_in("k", source.clone(), Some(&disk)).unwrap();
+        let module = dev.module_in("k", &source, Some(&disk)).unwrap();
         module.load_function("k").unwrap();
         let cubin = disk.load(key.as_bytes()).expect("the entry written over");
         assert_ne!(cubin, b"not a cubin");

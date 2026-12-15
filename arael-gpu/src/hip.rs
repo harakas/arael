@@ -4,9 +4,9 @@
 
 use crate::disk::DiskCache;
 use crate::hip_sys::{rt, rtc};
+use crate::modules::{ModuleCache, Source};
 use crate::pool::{Pool, capacity};
 use crate::{Arch, Arg, Device, GpuError, Lane, Launch, MAX_ARGS};
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -81,8 +81,9 @@ pub struct HipDevice {
     /// The side stream's forks open.
     forks: crate::Forks,
     arch: Arch,
-    /// Compiled modules by their full source.
-    modules: Mutex<HashMap<String, Arc<HipModule>>>,
+    modules: Arc<ModuleCache<HipModule, HipKernel>>,
+    /// Modules in the current stream capture, moved to the graph.
+    recording: Mutex<Vec<Arc<HipModule>>>,
     /// A graph capture is open on the stream.
     capturing: AtomicBool,
     /// Launches are timed ([`Device::time_launches`]).
@@ -269,6 +270,7 @@ impl Drop for HipModule {
 }
 
 /// A compiled entry point on a [`HipDevice`].
+#[derive(Clone)]
 pub struct HipKernel {
     function: rt::hipFunction_t,
     module: Arc<HipModule>,
@@ -337,6 +339,7 @@ struct Timer {
 pub struct HipGraph {
     exec: rt::hipGraphExec_t,
     timed: Vec<TimedLaunch>,
+    _modules: Vec<Arc<HipModule>>,
     l: &'static Libs,
     index: i32,
 }
@@ -402,6 +405,7 @@ impl Drop for OpenCapture<'_> {
                 }
             }
         }
+        self.dev.recording.lock().unwrap().clear();
         self.dev.capturing.store(false, Ordering::Release);
     }
 }
@@ -575,7 +579,8 @@ impl HipDevice {
                 join_event,
                 forks: crate::Forks::default(),
                 arch,
-                modules: Mutex::new(HashMap::new()),
+                modules: ModuleCache::new(),
+                recording: Mutex::new(Vec::new()),
                 capturing: AtomicBool::new(false),
                 timing: AtomicBool::new(false),
                 timer: Mutex::new(Timer { start, end, times: Vec::new(), capture: None }),
@@ -666,7 +671,7 @@ impl HipDevice {
         if timed.is_empty() {
             return Err(GpuError::Capture("the capture recorded nothing".into()));
         }
-        Ok(HipGraph { exec: core::ptr::null_mut(), timed, l: self.l, index: self.index })
+        Ok(HipGraph { exec: core::ptr::null_mut(), timed, _modules: Vec::new(), l: self.l, index: self.index })
     }
 
     /// [`GpuError::Capture`] while a capture is open.
@@ -683,33 +688,42 @@ impl HipDevice {
         vec![format!("--offload-arch={}", self.arch.target), "-std=c++17".into(), "-O3".into()]
     }
 
-    /// The module of `source`: in memory when this device loaded it before,
-    /// else from the disk cache when an earlier process compiled it, else
-    /// compiled. A cached entry the runtime does not load is compiled again
-    /// and written over.
-    fn module(&self, entry: &str, source: String) -> Result<Arc<HipModule>, GpuError> {
-        self.module_in(entry, source, DiskCache::open("hip").as_ref())
+    fn kernels(&self, source: Source<'_>, defines: &str, entries: &[&str]) -> Result<Vec<HipKernel>, GpuError> {
+        crate::fault::check("compile")?;
+        self.not_capturing("a compile")?;
+        self.modules.kernels(
+            source,
+            defines,
+            entries,
+            |text| self.unit(text, defines),
+            |entry, full| self.module_in(entry, full, DiskCache::open("hip").as_ref()),
+            |module, entry| {
+                self.bind()?;
+                let name = c_string(entry, entry)?;
+                let mut function = core::ptr::null_mut();
+                // SAFETY: a loaded module and a C string.
+                check(self.l, unsafe { self.l.rt.hipModuleGetFunction(&mut function, module.module, name.as_ptr()) }, &format!("hipModuleGetFunction({entry})"))?;
+                Ok(HipKernel { function, module: module.clone() })
+            },
+        )
     }
 
-    /// [`module`](Self::module) with the disk cache `disk`.
-    fn module_in(&self, entry: &str, source: String, disk: Option<&DiskCache>) -> Result<Arc<HipModule>, GpuError> {
-        if let Some(module) = self.modules.lock().unwrap().get(&source) {
-            return Ok(module.clone());
-        }
+    /// Loads a module from disk or compiles it, replacing a cached
+    /// binary that the driver refuses.
+    fn module_in(&self, entry: &str, source: &str, disk: Option<&DiskCache>) -> Result<Arc<HipModule>, GpuError> {
         let opts = self.compile_options();
-        let key = self.cache_key(&opts, &source)?;
+        let key = self.cache_key(&opts, source)?;
         let cached = disk.and_then(|d| d.load(key.as_bytes())).and_then(|code| self.load(&code).ok());
         let module = match cached {
             Some(module) => module,
             None => {
-                let code = compile_code(self.l, entry, &source, &opts)?;
+                let code = compile_code(self.l, entry, source, &opts)?;
                 if let Some(d) = disk {
                     d.store(key.as_bytes(), &code);
                 }
                 self.load(&code)?
             }
         };
-        self.modules.lock().unwrap().insert(source, module.clone());
         Ok(module)
     }
 
@@ -863,21 +877,11 @@ impl Device for HipDevice {
     }
 
     fn compile_many(&self, source: &str, defines: &str, entries: &[&str]) -> Result<Vec<HipKernel>, GpuError> {
-        crate::fault::check("compile")?;
-        self.not_capturing("a compile")?;
-        let full = self.unit(source, defines);
-        let module = self.module(entries.first().copied().unwrap_or("module"), full)?;
-        self.bind()?;
-        entries
-            .iter()
-            .map(|&entry| {
-                let name = c_string(entry, entry)?;
-                let mut function = core::ptr::null_mut();
-                // SAFETY: a loaded module and a C string.
-                check(self.l, unsafe { self.l.rt.hipModuleGetFunction(&mut function, module.module, name.as_ptr()) }, &format!("hipModuleGetFunction({entry})"))?;
-                Ok(HipKernel { function, module: module.clone() })
-            })
-            .collect()
+        self.kernels(Source::Text(source), defines, entries)
+    }
+
+    fn compile_static(&self, sources: &[&'static str], defines: &str, entries: &[&str]) -> Result<Vec<HipKernel>, GpuError> {
+        self.kernels(Source::Parts(sources), defines, entries)
     }
 
     fn launch(&self, kernel: &HipKernel, launch: Launch, args: &[Arg<'_, HipBlock>]) -> Result<(), GpuError> {
@@ -925,6 +929,12 @@ impl Device for HipDevice {
                 }
                 None => self.run_timed(&mut timer, &timed),
             };
+        }
+        if self.capturing.load(Ordering::Acquire) {
+            let mut used = self.recording.lock().unwrap();
+            if !used.iter().any(|m| Arc::ptr_eq(m, &kernel.module)) {
+                used.push(kernel.module.clone());
+            }
         }
         self.issue(kernel.function, stream, launch, &mut values, &mut tables)
     }
@@ -1010,6 +1020,7 @@ impl Device for HipDevice {
         let forks = self.forks.open();
         let open = OpenCapture::begin(self)?;
         let recorded = record();
+        let modules = core::mem::take(&mut *self.recording.lock().unwrap());
         // ours first: HIP's own error for a fork not joined says less
         let joined = self.forks.check_capture(forks);
         let graph = open.end();
@@ -1026,7 +1037,7 @@ impl Device for HipDevice {
         let e = unsafe { self.l.rt.hipGraphInstantiate(&mut exec, graph.0, core::ptr::null_mut(), core::ptr::null_mut(), 0) };
         check(self.l, e, "hipGraphInstantiate")?;
         drop(graph);
-        let graph = HipGraph { exec, timed: Vec::new(), l: self.l, index: self.index };
+        let graph = HipGraph { exec, timed: Vec::new(), _modules: modules, l: self.l, index: self.index };
         // the first replay then pays no setup
         // SAFETY: the executable graph and the stream are alive.
         check(self.l, unsafe { self.l.rt.hipGraphUpload(graph.exec, self.stream) }, "hipGraphUpload")?;
@@ -1065,7 +1076,7 @@ mod tests {
         disk.store(key.as_bytes(), b"not a code object");
         assert_eq!(disk.load(key.as_bytes()).as_deref(), Some(&b"not a code object"[..]));
         assert!(matches!(dev.load(b"not a code object"), Err(GpuError::Driver(_))));
-        dev.module_in("k", source.clone(), Some(&disk)).unwrap();
+        dev.module_in("k", &source, Some(&disk)).unwrap();
         let code = disk.load(key.as_bytes()).expect("the entry written over");
         assert!(code.starts_with(b"\x7fELF"));
         // which a device without it in memory loads

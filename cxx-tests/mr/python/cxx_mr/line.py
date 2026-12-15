@@ -117,6 +117,13 @@ def arael_version():
     return v
 
 
+def flush_gpu_kernels():
+    """Clear cached modules and kernels on all devices. Active
+    solvers and graphs keep their kernels. Leaves the disk cache intact."""
+    load()
+    _f.line_gpu_flush()
+
+
 def available_gpus():
     """The machine's GPUs (arael.solver.GpuInfo) among the runtimes the
     cdylib was built with, the preferred first: discrete before

@@ -68,6 +68,10 @@ on a machine compiles them: in `~/.cache/arael/kernels` on Linux, or the
 directory `ARAEL_KERNEL_CACHE` names (`off` keeps nothing), or the one
 `set_kernel_cache` sets. Metal keeps its own cache.
 
+Each device caches loaded modules and kernel handles in memory.
+`arael_gpu::flush()` clears those caches on all devices. Live kernels
+and graphs keep their code. The buffer pools and disk cache stay intact.
+
 ## Tracing
 
 `ARAEL_GPU_TRACE=<file>` (or `trace::start`) writes every operation of a

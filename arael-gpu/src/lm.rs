@@ -238,10 +238,9 @@ impl<D: Device> LmVectors<D> {
         );
         // above FAULT_BELOW in either scalar
         defines.push_str("#define NO_FAULT ARAEL_WIDE(1e300, 3.0e38f, 0.0f)\n");
-        let source = format!("{WIDE}\n{SOURCE}");
         let entries = ["k_gather_diag", "k_lin_pass", "k_damp", "k_attempt_pass", "k_combine_lin", "k_combine_attempt", "k_copy", "k_zero_steps"];
         let [gather_diag, lin_pass, damp, attempt_pass, combine_lin, combine_attempt, copy, zero_steps]: [D::Kernel; 8] =
-            dev.compile_many(&source, &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
+            dev.compile_static(&[WIDE, SOURCE], &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
         let k = Kernels { gather_diag, lin_pass, damp, attempt_pass, combine_lin, combine_attempt, copy, zero_steps };
         let v = LmVectors { dev: dev.clone(), values, wide, k, n, block, sec };
         v.dev.describe(&v.block, "lm", &|| v.sections());

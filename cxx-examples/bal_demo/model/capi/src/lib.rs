@@ -1604,6 +1604,12 @@ pub extern "C" fn scene_pool_shutdown() {
     arael::pool::shutdown();
 }
 
+/// Clears cached modules and kernels on all devices.
+#[no_mangle]
+pub extern "C" fn scene_gpu_flush() {
+    arael::simple_lm::GpuDevice::flush();
+}
+
 /// The arael version the shim was built with; `pre` points at a static
 /// C string.
 #[no_mangle]

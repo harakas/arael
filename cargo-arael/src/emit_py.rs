@@ -1076,6 +1076,7 @@ class Covariance:
     sig(&mut py, &format!("{root_sn}_set_log_sink"),
         &["_solver.log_sink_fn", "ctypes.c_void_p"], "None");
     sig(&mut py, &format!("{root_sn}_pool_shutdown"), &[], "None");
+    sig(&mut py, &format!("{root_sn}_gpu_flush"), &[], "None");
     sig(&mut py, &format!("{root_sn}_arael_version"),
         &["ctypes.POINTER(_solver.AraelVersion)"], "None");
     sig(&mut py, &format!("{root_sn}_gpu_available"),
@@ -1518,6 +1519,13 @@ def arael_version():
     v = AraelVersion()
     _f.{root_sn}_arael_version(ctypes.byref(v))
     return v
+
+
+def flush_gpu_kernels():
+    \"\"\"Clear cached modules and kernels on all devices. Active
+    solvers and graphs keep their kernels. Leaves the disk cache intact.\"\"\"
+    load()
+    _f.{root_sn}_gpu_flush()
 
 
 def available_gpus():

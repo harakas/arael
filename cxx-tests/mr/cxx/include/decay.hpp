@@ -203,6 +203,7 @@ const char* decay_validate(Decay*);
 void decay_set_log_level(uint32_t);
 void decay_set_log_sink(void (*)(void*, uint32_t, const char*), void*);
 void decay_pool_shutdown(void);
+void decay_gpu_flush(void);
 void decay_arael_version(AraelVersion*);
 uint64_t decay_gpu_available(GpuInfo*, uint64_t);
 bool decay_gpu_detect(GpuInfo*);
@@ -283,6 +284,12 @@ inline AraelVersion arael_version() {
     AraelVersion v{};
     ffi::decay_arael_version(&v);
     return v;
+}
+
+/// Clears cached modules and kernels on all devices. Active
+/// solvers and graphs keep their kernels. Leaves the disk cache intact.
+inline void flush_gpu_kernels() {
+    ffi::decay_gpu_flush();
 }
 
 /// The machine's GPUs among the runtimes the interface was built with

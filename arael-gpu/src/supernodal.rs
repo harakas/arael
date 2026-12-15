@@ -470,10 +470,10 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         // the seed's threads per stored tile: the device's lockstep width
         let seed_lanes = dev.arch().warp;
         let defines = format!("{}{}", wide.defines(), defines(F::CPP, fs, lu, seed_lanes, sizes));
-        let source = format!("{WIDE}\n{SOURCE}");
+        let sources = [WIDE, SOURCE];
         let entries = ["k_zero", "k_zero_u32", "k_seed_f32", "k_seed_wide", "k_pair_update", "k_big_update", "k_small_factor", "k_chain", "k_potf2", "k_trsm", "k_syrk", "k_fwd_gather", "k_fwd_trsv", "k_bwd_gemv", "k_bwd_trsv", "k_fwd_chain", "k_bwd_chain", "k_perm_in", "k_perm_out", "k_perm_in_f32", "k_perm_out_f32", "k_tile_inv", "k_fwd_trsv_wide", "k_bwd_trsv_wide", "k_big_pair"];
-        let kernels = dev.compile_many(&source, &defines, &entries)?;
-        let seed_f64 = if dev.arch().has_f64 { Some(dev.compile(&source, &defines, "k_seed_f64")?) } else { None };
+        let kernels = dev.compile_static(&sources, &defines, &entries)?;
+        let seed_f64 = if dev.arch().has_f64 { Some(dev.compile_static(&sources, &defines, &["k_seed_f64"])?.remove(0)) } else { None };
         let [zero, zero_u32, seed_f32, seed_wide, pair_update, big_update, small_factor, chain, potf2, trsm, syrk, fwd_gather, fwd_trsv, bwd_gemv, bwd_trsv, fwd_chain, bwd_chain, perm_in, perm_out, perm_in_f32, perm_out_f32, tile_inv, fwd_trsv_wide, bwd_trsv_wide, big_pair]: [D::Kernel; 25] =
             kernels.try_into().ok().expect("a kernel per entry point");
         let k = Kernels { zero, zero_u32, seed_f32, seed_f64, seed_wide, pair_update, big_update, small_factor, chain, potf2, trsm, syrk, fwd_gather, fwd_trsv, bwd_gemv, bwd_trsv, fwd_chain, bwd_chain, perm_in, perm_out, perm_in_f32, perm_out_f32, tile_inv, fwd_trsv_wide, bwd_trsv_wide, big_pair };

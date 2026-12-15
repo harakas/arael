@@ -5629,6 +5629,19 @@ impl GpuDevice {
         d
     }
 
+    /// Clears cached modules and kernels on all devices in this process.
+    /// New solvers load them again on demand. Existing solvers and graphs
+    /// keep their kernels. The disk cache and buffer pools are unchanged.
+    /// Does nothing in a build without device runtimes.
+    ///
+    /// ```
+    /// arael::simple_lm::GpuDevice::flush();
+    /// ```
+    pub fn flush() {
+        #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
+        arael_gpu::flush();
+    }
+
     /// Bytes of GPU memory the state holds, in use or free; 0 before its
     /// first solve.
     pub fn reserved_bytes(&self) -> usize {

@@ -1607,6 +1607,12 @@ pub extern "C" fn decay_pool_shutdown() {
     arael::pool::shutdown();
 }
 
+/// Clears cached modules and kernels on all devices.
+#[no_mangle]
+pub extern "C" fn decay_gpu_flush() {
+    arael::simple_lm::GpuDevice::flush();
+}
+
 /// The arael version the shim was built with; `pre` points at a static
 /// C string.
 #[no_mangle]
@@ -4306,6 +4312,12 @@ pub extern "C" fn line_set_log_sink(sink: Option<CLogSinkFn>, user: *mut core::f
 #[no_mangle]
 pub extern "C" fn line_pool_shutdown() {
     arael::pool::shutdown();
+}
+
+/// Clears cached modules and kernels on all devices.
+#[no_mangle]
+pub extern "C" fn line_gpu_flush() {
+    arael::simple_lm::GpuDevice::flush();
 }
 
 /// The arael version the shim was built with; `pre` points at a static

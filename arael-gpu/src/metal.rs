@@ -48,6 +48,7 @@ use objc2_metal::{
     MTLMathFloatingPointFunctions, MTLMathMode, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 
+use crate::modules::{ModuleCache, Source};
 use crate::pool::{Pool, capacity};
 use crate::{Arch, Arg, Device, GpuError, Lane, Launch, MAX_ARGS};
 use signature::{Entry, Param};
@@ -157,8 +158,7 @@ pub struct MetalDevice {
     streams: Mutex<Streams>,
     /// The side stream's forks open.
     forks: crate::Forks,
-    /// Compiled sources by their full text.
-    modules: Mutex<HashMap<String, Arc<Module>>>,
+    modules: Arc<ModuleCache<Module, MetalKernel>>,
     /// The open capture: its thread and what it recorded.
     capture: Mutex<Option<(ThreadId, Vec<Op>)>>,
     pool: Arc<Pool<Buf>>,
@@ -166,8 +166,6 @@ pub struct MetalDevice {
     /// Each stamp's command buffer ([`Device::stamp`]): one empty dispatch,
     /// run when the main queue reaches the stamp.
     stamps: Mutex<[Option<StampCb>; crate::STAMPS]>,
-    /// The stamps' empty kernel, compiled at the first stamp.
-    stamp_kernel: std::sync::OnceLock<MetalKernel>,
 }
 
 impl core::fmt::Debug for MetalDevice {
@@ -619,12 +617,11 @@ impl MetalDevice {
                 arch,
                 streams: Mutex::new(streams),
                 forks: crate::Forks::default(),
-                modules: Mutex::new(HashMap::new()),
+                modules: ModuleCache::new(),
                 capture: Mutex::new(None),
                 pool: Arc::new(Pool::new()),
                 host_pool: Arc::new(Pool::new()),
                 stamps: Mutex::new(Default::default()),
-                stamp_kernel: std::sync::OnceLock::new(),
             })
         })
     }
@@ -694,13 +691,9 @@ impl MetalDevice {
             .ok_or_else(|| GpuError::Limit(format!("a Metal buffer of {bytes} bytes")))
     }
 
-    /// The module of `unit`: in memory when this device compiled it before,
-    /// else compiled (`entry` names it in the compiler's messages).
-    fn module(&self, entry: &str, unit: String) -> Result<Arc<Module>, GpuError> {
-        if let Some(m) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(&unit) {
-            return Ok(m.clone());
-        }
-        let (msl, entries) = signature::rewrite(&unit).map_err(|log| GpuError::Compile { entry: entry.to_string(), log })?;
+    /// Builds a Metal library and its argument bindings on a cache miss.
+    fn module(&self, entry: &str, unit: &str) -> Result<Arc<Module>, GpuError> {
+        let (msl, entries) = signature::rewrite(unit).map_err(|log| GpuError::Compile { entry: entry.to_string(), log })?;
         let options = MTLCompileOptions::new();
         if objc2::available!(macos = 15.0) {
             options.setMathMode(MTLMathMode::Safe);
@@ -714,9 +707,49 @@ impl MetalDevice {
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(&msl), Some(&options))
             .map_err(|e| GpuError::Compile { entry: entry.to_string(), log: e.localizedDescription().to_string() })?;
-        let module = Arc::new(Module { entries, library });
-        self.modules.lock().unwrap_or_else(|e| e.into_inner()).insert(unit, module.clone());
-        Ok(module)
+        Ok(Arc::new(Module { entries, library }))
+    }
+
+    fn kernels(&self, source: Source<'_>, defines: &str, entries: &[&str]) -> Result<Vec<MetalKernel>, GpuError> {
+        crate::fault::check("compile")?;
+        self.not_capturing("a compile")?;
+        autoreleasepool(|_| {
+            self.modules.kernels(
+                source,
+                defines,
+                entries,
+                |text| self.unit(text, defines),
+                |name, unit| self.module(name, unit),
+                |module, name| self.pipeline(module, name),
+            )
+        })
+    }
+
+    /// Builds the pipeline for one entry of a loaded library.
+    fn pipeline(&self, module: &Module, name: &str) -> Result<MetalKernel, GpuError> {
+        let entry = module
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .cloned()
+            .ok_or_else(|| GpuError::Compile { entry: name.to_string(), log: "no such kernel entry in the source".into() })?;
+        let function = module
+            .library
+            .newFunctionWithName(&NSString::from_str(name))
+            .ok_or_else(|| GpuError::Compile { entry: name.to_string(), log: "not in the compiled library".into() })?;
+        let pipeline = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| GpuError::Compile { entry: name.to_string(), log: e.localizedDescription().to_string() })?;
+        if pipeline.threadExecutionWidth() != self.arch.warp as usize {
+            return Err(GpuError::Unavailable(format!(
+                "kernel `{name}` runs {} lanes in lockstep on {}, the kernels need {}",
+                pipeline.threadExecutionWidth(),
+                self.arch.name,
+                self.arch.warp
+            )));
+        }
+        Ok(MetalKernel { inner: Arc::new(KernelInner { pipeline, entry }) })
     }
 
     /// Encodes one launch of `kernel` on the open command buffer.
@@ -916,40 +949,11 @@ impl Device for MetalDevice {
     }
 
     fn compile_many(&self, source: &str, defines: &str, entries: &[&str]) -> Result<Vec<MetalKernel>, GpuError> {
-        crate::fault::check("compile")?;
-        self.not_capturing("a compile")?;
-        autoreleasepool(|_| {
-            let first = entries.first().copied().unwrap_or("module");
-            let module = self.module(first, self.unit(source, defines))?;
-            entries
-                .iter()
-                .map(|&name| {
-                    let entry = module
-                        .entries
-                        .iter()
-                        .find(|e| e.name == name)
-                        .cloned()
-                        .ok_or_else(|| GpuError::Compile { entry: name.to_string(), log: "no such kernel entry in the source".into() })?;
-                    let function = module
-                        .library
-                        .newFunctionWithName(&NSString::from_str(name))
-                        .ok_or_else(|| GpuError::Compile { entry: name.to_string(), log: "not in the compiled library".into() })?;
-                    let pipeline = self
-                        .device
-                        .newComputePipelineStateWithFunction_error(&function)
-                        .map_err(|e| GpuError::Compile { entry: name.to_string(), log: e.localizedDescription().to_string() })?;
-                    if pipeline.threadExecutionWidth() != self.arch.warp as usize {
-                        return Err(GpuError::Unavailable(format!(
-                            "kernel `{name}` runs {} lanes in lockstep on {}, the kernels need {}",
-                            pipeline.threadExecutionWidth(),
-                            self.arch.name,
-                            self.arch.warp
-                        )));
-                    }
-                    Ok(MetalKernel { inner: Arc::new(KernelInner { pipeline, entry }) })
-                })
-                .collect()
-        })
+        self.kernels(Source::Text(source), defines, entries)
+    }
+
+    fn compile_static(&self, sources: &[&'static str], defines: &str, entries: &[&str]) -> Result<Vec<MetalKernel>, GpuError> {
+        self.kernels(Source::Parts(sources), defines, entries)
     }
 
     fn launch(&self, kernel: &MetalKernel, launch: Launch, args: &[Arg<'_, MetalBlock>]) -> Result<(), GpuError> {
@@ -1087,13 +1091,7 @@ impl Device for MetalDevice {
     fn stamp(&self, slot: usize) -> Result<(), GpuError> {
         assert!(slot < crate::STAMPS, "stamp {slot} of {}", crate::STAMPS);
         self.not_capturing("a stamp")?;
-        let kernel = match self.stamp_kernel.get() {
-            Some(k) => k,
-            None => {
-                let k = self.compile("KERNEL void k_stamp() {}", "", "k_stamp")?;
-                self.stamp_kernel.get_or_init(|| k)
-            }
-        };
+        let kernel = self.compile_static(&["KERNEL void k_stamp() {}"], "", &["k_stamp"])?.remove(0);
         autoreleasepool(|_| {
             let mut streams = self.streams();
             if streams.last != Lane::Main {
@@ -1141,6 +1139,16 @@ impl Device for MetalDevice {
 mod tests {
     use super::*;
     use crate::HEADER;
+
+    #[test]
+    fn repeated_entry_lookups_share_the_compute_pipeline() {
+        let dev = MetalDevice::new(0).unwrap();
+        let parts = ["KERNEL void first() {}", "KERNEL void second() {}"];
+        let first = dev.compile_static(&parts, "", &["first"]).unwrap();
+        let both = dev.compile_many(&parts.join("\n"), "", &["second", "first"]).unwrap();
+        assert!(Arc::ptr_eq(&first[0].inner, &both[1].inner));
+        assert!(!Arc::ptr_eq(&first[0].inner, &both[0].inner));
+    }
 
     /// The device's description: an Apple GPU of family 7 or later, 32
     /// lanes, no f64, its cores counted.

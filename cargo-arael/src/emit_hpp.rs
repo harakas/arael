@@ -912,6 +912,7 @@ private:
          void {root_sn}_set_log_level(uint32_t);\n\
          void {root_sn}_set_log_sink(void (*)(void*, uint32_t, const char*), void*);\n\
          void {root_sn}_pool_shutdown(void);\n\
+         void {root_sn}_gpu_flush(void);\n\
          void {root_sn}_arael_version(AraelVersion*);\n\
          uint64_t {root_sn}_gpu_available(GpuInfo*, uint64_t);\n\
          bool {root_sn}_gpu_detect(GpuInfo*);\n\
@@ -1108,6 +1109,12 @@ inline AraelVersion arael_version() {{
     AraelVersion v{{}};
     ffi::{root_sn}_arael_version(&v);
     return v;
+}}
+
+/// Clears cached modules and kernels on all devices. Active
+/// solvers and graphs keep their kernels. Leaves the disk cache intact.
+inline void flush_gpu_kernels() {{
+    ffi::{root_sn}_gpu_flush();
 }}
 
 /// The machine's GPUs among the runtimes the interface was built with

@@ -560,6 +560,10 @@ then CUDA, HIP, Metal, then the lower index. It logs what it found.
 `index`, `name`, `integrated`), preferred first. Neither opens a
 device, and neither lists the CPU device.
 
+`flush_gpu_kernels()` clears the in-memory kernel caches
+on all devices in the library. Existing solvers and captured graphs
+keep their kernels. The disk cache and buffer pools stay intact.
+
 `r->gpu()` is a `GpuReport` of what the solve did on its GPU
 (`arael/solver.hpp` documents each field), and `r->report()` prints it
 as a `gpu` block. Its `work` says how much ran there: `Loop`, the
