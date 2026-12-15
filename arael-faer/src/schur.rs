@@ -1574,6 +1574,17 @@ fn note_uniform_run() {
 #[inline(always)]
 fn note_uniform_run() {}
 
+/// Packs four bits per width, with a leading zero for uniform rows.
+/// Return the fallback key 0 if a width would overlap its neighbor.
+/// For example, unchecked packing maps (3, 20, 1) to (3, 4, 1).
+#[inline]
+fn shape_key(wa: usize, we: usize, wb: usize) -> usize {
+    if (wa | we | wb) > 0xf {
+        return 0;
+    }
+    (wa << 8) | (we << 4) | wb
+}
+
 /// The tile shapes that get a fully unrolled kernel, as
 /// `(observer, marginalized, observer)` widths. Every other shape falls to the
 /// nano-gemm fallback ([`SchurReal::gemm_sub_nano`]), which is correct for any
@@ -1605,8 +1616,7 @@ fn note_uniform_run() {}
 /// the list free to grow.
 macro_rules! fixed_shapes {
     ($kernel:ident, $dst:expr, $ca:expr, $zb:expr, $wa:expr, $we:expr, $wb:expr) => {
-        // widths are tile dimensions, far below 16
-        match ($wa << 8) | ($we << 4) | $wb {
+        match shape_key($wa, $we, $wb) {
             0x323 => return $kernel::<T, 3, 2, 3>($dst, $ca, $zb),
             0x333 => return $kernel::<T, 3, 3, 3>($dst, $ca, $zb),
             0x343 => return $kernel::<T, 3, 4, 3>($dst, $ca, $zb),
@@ -1692,8 +1702,7 @@ macro_rules! fixed_shapes {
 /// reaches the uniform path, so the two cannot drift apart.
 macro_rules! uniform_pair_shapes {
     ($run:ident, $w:expr, $we:expr, $($arg:expr),*) => {
-        // widths are tile dimensions, far below 16
-        match ($w << 4) | $we {
+        match shape_key(0, $w, $we) {
             0x32 => return $run!(3, 2, $($arg),*),
             0x33 => return $run!(3, 3, $($arg),*),
             0x34 => return $run!(3, 4, $($arg),*),
@@ -2779,12 +2788,25 @@ mod tests {
         run_and_compare(&[5]); // eliminated last, all couplings direct
     }
 
+    #[test]
+    fn wide_blocks_match_dense_in_both_coupling_orientations() {
+        // Eliminating the wide block exercises the uniform row dispatch.
+        // Keeping it exercises back-substitution with a wide inner dimension.
+        for width in [15, 16, 18, 19, 20, 34] {
+            for part in [[0, 3, 3 + width], [0, width, width + 3]] {
+                let (h, rhs) = build_upper(&part, &[(0, 0), (0, 1), (1, 1)], 7);
+                for elim in [0, 1] {
+                    check_vs_dense(&h, &rhs, &part, &[elim]);
+                }
+            }
+        }
+    }
 
     /// FIXED_SHAPES advertises which shapes are fast; fixed_shapes! decides
     /// which ones actually are. Nothing in the OUTPUT distinguishes them --
     /// the fallback computes the same values -- so a match arm that never
     /// fires, or a list that promises a kernel nobody wrote, would cost speed
-    /// in silence. Walk every shape up to 9x9x9 and demand the two agree, in
+    /// in silence. Walk every shape up to 10x10x10 and demand the two agree, in
     /// both orientations. This is the only test that can see the property.
     #[test]
     fn the_shape_list_and_the_dispatch_agree() {
@@ -2839,6 +2861,10 @@ mod tests {
                 (16, 16, 4), // 256: well over
                 (20, 3, 5),  // 60: wide but under the cap
                 (3, 20, 5),  // 60: tall but under the cap
+                (3, 20, 1),  // collides with (3, 4, 1) if packed unchecked
+                (2, 19, 1),  // (3, 3, 1) would overrun the two-row output
+                (3, 3, 17),  // collides with (3, 3, 1)
+                (3, 2, 19),  // collides with (3, 3, 3)
             ])
             .collect();
         for (wa, we, wb) in shapes {
@@ -3081,6 +3107,26 @@ mod tests {
         // would let those stages sit on the fallback unseen.
         for &((wa, we, wb), _) in sym.gemm_shapes() {
             assert!(has_fixed_kernel(wa, we, wb), "no kernel for ({}, {}, {})", wa, we, wb);
+        }
+    }
+
+    #[test]
+    fn implicit_product_uses_the_last_column_of_a_wide_block() {
+        let (h, _) = build_upper(&[0, 20, 23], &[(0, 0), (0, 1), (1, 1)], 7);
+        let h = SparseBlockColMat::new(h.symbolic().clone(), h.vals().iter().map(|&v| v as f32).collect());
+        let sym = schur_symbolic(h.symbolic(), &[1]).unwrap();
+        let mut ctx = SchurContext::new();
+        let mut s = sym.alloc_s::<f32>();
+        schur_reduce(&sym, &h, &[0.0; 23], &mut ctx, &mut s, &mut [0.0; 20]).unwrap();
+
+        let mut x = [0.0; 20];
+        x[19] = 1.0;
+        let mut want = [0.0; 20];
+        let mut got = [0.0; 20];
+        s.mul_symmetric_upper(&x, &mut want);
+        schur_apply(&sym, &h, &mut ctx, &x, &mut got);
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert!((a - b).abs() < 1e-5, "row {i}: {a} vs {b}");
         }
     }
 
