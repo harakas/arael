@@ -140,10 +140,12 @@ let opts = SparseFaerOptions::default()
 ```
 
 The model proposes pairs from parent-owned cross blocks. For example,
-an image can hold the cross block between its pose and camera. Each
-kept block must have exactly one kept neighbor. Both members must
-couple to the same nonempty set of eliminated blocks. The solver
-checks the actual Hessian before combining any pair.
+an image can hold the cross block between its pose and camera. A kept
+block in a pair must have no kept neighbor but its partner, and both
+members must couple to the same nonempty set of eliminated blocks. A
+kept block without a proposed pair, such as the camera of a fixed pose,
+stays alone; it must have no kept neighbor and at least one eliminated
+one. The solver checks the actual Hessian before combining any pair.
 
 Grouping requires forced Schur, automatic ordering and direct
 factorization, with or without [mixed precision](#mixed-precision).
@@ -164,7 +166,7 @@ chooses Schur.
 `SchurPlan::grouped_pairs` reports the number combined.
 `plan.grouping.status` gives the outcome or the first failed check.
 `plan.grouping.candidates` counts distinct proposals and
-`plan.grouping.width` gives the widest pair, zero without a complete
+`plan.grouping.width` gives the widest pair, zero without a valid
 matching. `plan.grouping_summary()` returns the text shown in the solve
 report. Parameter indices and the elimination set stay the same.
 
