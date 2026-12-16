@@ -599,6 +599,23 @@ pub enum DiagonalFault {
     Zero,
 }
 
+impl DiagonalFault {
+    /// A floor permits zero curvature. NaN and negative curvature always fail.
+    #[inline]
+    pub(crate) fn check<T: Float>(d: T, has_floor: bool) -> Option<Self> {
+        let valid = if has_floor { d >= T::zero() } else { d > T::zero() };
+        if valid {
+            None
+        } else if d.is_nan() {
+            Some(Self::Nan)
+        } else if d < T::zero() {
+            Some(Self::Negative)
+        } else {
+            Some(Self::Zero)
+        }
+    }
+}
+
 /// What broke a solve (see [`SolveFailure`]).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -608,7 +625,7 @@ pub enum SolveFailureKind {
     /// A parameter's Gauss-Newton Hessian diagonal went bad -- the system
     /// is degenerate at the current iterate.
     DegenerateDiagonal {
-        /// Scalar index of the offending parameter.
+        /// First offending scalar index in the model's parameter order.
         param: usize,
         /// How its diagonal was bad.
         fault: DiagonalFault,
@@ -2568,8 +2585,9 @@ pub trait LmSolver<T: Float> {
 
 /// The LM loop's work on a device, for a solver whose linearizations,
 /// damped solves and trial costs all run there: the parameters, the
-/// gradient, the diagonal and the steps stay on the device, and an attempt
-/// reads back only the scalars the loop decides on.
+/// gradient, the diagonal and the steps stay on the device. An attempt
+/// normally reads back only the scalars the loop decides on. A grouped
+/// diagonal fault may need a second read to find the first bad parameter.
 #[doc(hidden)]
 pub trait ResidentLoop<T> {
     /// Take the loop over at `x`, whose linearization the host has checked;
@@ -2611,11 +2629,11 @@ pub struct ResidentAttempt {
     pub try2: f64,
     /// [`LambdaStep::predicted_reduction`].
     pub predicted: f64,
-    /// The linearization's checks: the gradient's largest magnitude, the
-    /// largest `|g_i| / sqrt(H_ii)` over `H_ii > 0`, the first bad diagonal
-    /// entry.
+    /// The gradient's largest magnitude.
     pub grad_max: f64,
+    /// The largest `|g_i| / sqrt(H_ii)` over `H_ii > 0`.
     pub grad_scaled: f64,
+    /// The first bad diagonal in the model's parameter order.
     pub fault: Option<(usize, DiagonalFault)>,
 }
 
@@ -3659,24 +3677,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             // CSC build time instead.
             let mut bad = None;
             for (i, d) in diagonal.iter().enumerate() {
-                let fatal = match floor {
-                    // Zero is fine with a floor; the damping carries it. NaN fails
-                    // `>=` and a negative fails it too, so both are still caught.
-                    Some(_) => !(*d >= T::zero()),
-                    None => !(*d > T::zero()),
-                };
-                if fatal {
-                    // NaN first: every comparison against it is false, so a `d < 0`
-                    // test would let it fall through and be reported as a zero -- and
-                    // then advise min_diagonal, which floors a zero and does nothing
-                    // for a NaN.
-                    let fault = if d.is_nan() {
-                        DiagonalFault::Nan
-                    } else if *d < T::zero() {
-                        DiagonalFault::Negative
-                    } else {
-                        DiagonalFault::Zero
-                    };
+                if let Some(fault) = DiagonalFault::check(*d, floor.is_some()) {
                     bad = Some((i, fault));
                     break;
                 }
@@ -8660,7 +8661,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
 
     fn attempt(&mut self, lambda: T) -> Result<ResidentAttempt, DeviceFailure> {
         let clock = self.verbose.then(Instant::now);
-        let (stats, attempt) = self.gpu.solver_mut().attempt(arael_faer::schur::SchurReal::to_f64(lambda))?;
+        let (stats, attempt) = self.gpu.solver_mut().attempt(arael_faer::schur::SchurReal::to_f64(lambda), true)?;
         self.note_gpu_solve(stats, clock);
         Ok(attempt)
     }

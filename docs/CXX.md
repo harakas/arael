@@ -402,7 +402,9 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   in) plus the indices a caller can act on -- the offending parameter
   for `UnconstrainedParameter` / `DegenerateDiagonal` with its
   `DiagonalFault`, row/col/kd for `BandOverflow`, and so on; -1 where
-  not applicable. `NanCost` is a NaN cost with no bad diagonal entry
+  not applicable. For `DegenerateDiagonal`, the reported parameter
+  is the lowest failing scalar index in the model's parameter order.
+  `NanCost` is a NaN cost with no bad diagonal entry
   (`lowest` holds the lowest cost before it),
   `CostJump` a cost that jumped after an accepted step (the cost is not
   continuous there; `lowest` and `cost` hold the two costs, see

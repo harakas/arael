@@ -129,8 +129,9 @@ pub(crate) trait GpuSolver<T>: Send {
     fn linearize(&mut self) -> Result<(), DeviceFailure>;
     /// [`ResidentLoop::attempt`](crate::simple_lm::ResidentLoop::attempt)
     /// at `lambda`, with what the damped solve took (`None` for a system
-    /// that is not positive definite).
-    fn attempt(&mut self, lambda: f64) -> Result<(Option<SolveStats>, ResidentAttempt), DeviceFailure>;
+    /// that is not positive definite). Only a resident loop has device
+    /// diagonal checks to report.
+    fn attempt(&mut self, lambda: f64, resident: bool) -> Result<(Option<SolveStats>, ResidentAttempt), DeviceFailure>;
     /// [`ResidentLoop::accept`](crate::simple_lm::ResidentLoop::accept).
     fn accept(&mut self);
     /// [`ResidentLoop::params`](crate::simple_lm::ResidentLoop::params).

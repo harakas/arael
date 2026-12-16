@@ -378,7 +378,9 @@ state the solve stopped at when it got past its first assembly, and
 the model holds its parameters; `e.failure` is the structured cause:
 a `SolveFailure` with its `SolveFailureKind`, the parameter / row /
 block indices (-1 where not applicable) and a `DiagonalFault` for a
-degenerate diagonal. `NAN_COST` is a NaN cost with no bad diagonal
+degenerate diagonal. If several diagonal entries fail, the solver
+reports the lowest failing scalar index in the model's parameter order.
+`NAN_COST` is a NaN cost with no bad diagonal
 entry (`e.failure.lowest` holds the lowest cost before it), `COST_JUMP`
 a cost that jumped after an accepted step (the cost
 is not continuous there; `e.failure.lowest` and `e.failure.cost` hold
