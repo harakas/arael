@@ -850,8 +850,8 @@ impl Layout {
 /// the sum of its cost parts, the cost alone, and the sums of its records
 /// per side (a thread per live entry; for entities of many instances,
 /// [`HEAVY_SIDE`], a block per entity, or a warp per entity and chunk of
-/// live entries where [`warp_chunks_pay`], split over more warps on CUDA
-/// for a few long lists) and per pair's cross tiles (a
+/// live entries where [`warp_chunks_pay`], split over more warps for a few
+/// long lists) and per pair's cross tiles (a
 /// thread per slot and chunk of live entries; for cross slots of many
 /// instances a warp per slot and chunk).
 struct ConstraintKernels<K> {
@@ -895,7 +895,7 @@ pub fn cross_chunk_on(arch: &arael_gpu::Arch) -> usize {
 /// The minimum average number of instances per slot for parallel sums
 /// within a slot. A constraint side uses a block per entity or, where
 /// [`warp_chunks_pay`], a warp per entity and chunk of live entries.
-/// CUDA can split long lists across several warps per chunk.
+/// Long lists split across several warps per chunk.
 /// A pair of sides uses the same threshold for its cross tiles, with
 /// one warp per cross slot and chunk of live entries.
 pub const HEAVY_SIDE: usize = 64;
@@ -911,17 +911,19 @@ enum SideSum {
 }
 
 /// Split only a long list on a side whose ordinary warp launch has at
-/// most eight blocks. Aim for 256 instances per stripe. Limiting the
-/// total to 16,384 warps bounds scratch at 1 MiB (eight doubles per
-/// warp), and both launches and their scratch indices fit in u32.
-fn side_sum(cuda: bool, instances: usize, slots: usize, entries: usize, live: usize) -> SideSum {
+/// most eight blocks, on every device: one camera shared by the images of
+/// a bundle adjustment otherwise leaves a warp per chunk to read every
+/// observation. Aim for 256 instances per stripe. Limiting the total to
+/// 16,384 warps bounds scratch at 1 MiB (eight doubles per warp), and both
+/// launches and their scratch indices fit in u32.
+fn side_sum(instances: usize, slots: usize, entries: usize, live: usize) -> SideSum {
     if slots == 0 || live == 0 || instances / slots < HEAVY_SIDE {
         return SideSum::Threads;
     }
     if !warp_chunks_pay(entries, live) {
         return SideSum::Blocks;
     }
-    if cuda && instances / slots >= 4096 {
+    if instances / slots >= 4096 {
         let chunks = live.div_ceil(ENTRY_CHUNK as usize);
         if let Some(warps) = slots.checked_mul(chunks)
             && warps <= 8 * THREADS as usize / WARP
@@ -1757,14 +1759,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let geometry = record_geometry(&shape, &live);
         let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
         let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
-        let cuda = dev.arch().vendor == arael_gpu::Vendor::Nvidia;
         let mut scratch = 0;
         let mut side_sums = Vec::with_capacity(shape.constraints.len());
         for (c, k) in shape.constraints.iter().enumerate() {
             let mut sides = Vec::with_capacity(k.sides.len());
             for (i, &e) in k.sides.iter().enumerate() {
                 let (np, se, live) = (shape.entities[e], slots[e], elive[c][i].len());
-                let sum = side_sum(cuda, counts[c], se, np * (np + 1) / 2 + np, live);
+                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live);
                 if let SideSum::Split { parts } = sum {
                     scratch = scratch.max(se * live * parts * route.bytes());
                 }
@@ -2924,25 +2925,24 @@ mod tests {
     #[test]
     fn split_only_long_warp_lists_with_few_blocks() {
         use SideSum::*;
-        assert_eq!(side_sum(true, 0, 0, 152, 5), Threads);
-        assert_eq!(side_sum(true, 4096, 1, 152, 0), Threads);
-        assert_eq!(side_sum(true, 63, 1, 152, 5), Threads);
-        assert_eq!(side_sum(true, 64, 1, 152, 5), Warps);
-        assert_eq!(side_sum(false, 600_000, 2, 152, 5), Warps);
-        assert_eq!(side_sum(true, 4096, 1, 54, 54), Blocks);
-        assert_eq!(side_sum(true, 8191, 2, 152, 5), Warps);
-        assert_eq!(side_sum(true, 8192, 2, 152, 5), Split { parts: 16 });
-        assert_eq!(side_sum(true, 8193, 2, 152, 5), Split { parts: 17 });
+        assert_eq!(side_sum(0, 0, 152, 5), Threads);
+        assert_eq!(side_sum(4096, 1, 152, 0), Threads);
+        assert_eq!(side_sum(63, 1, 152, 5), Threads);
+        assert_eq!(side_sum(64, 1, 152, 5), Warps);
+        assert_eq!(side_sum(4096, 1, 54, 54), Blocks);
+        assert_eq!(side_sum(8191, 2, 152, 5), Warps);
+        assert_eq!(side_sum(8192, 2, 152, 5), Split { parts: 16 });
+        assert_eq!(side_sum(8193, 2, 152, 5), Split { parts: 17 });
         // The ninth entry starts another chunk, doubling the warp count.
         for live in [7, 8] {
-            assert_eq!(side_sum(true, 4096 * 64, 64, 54, live), Split { parts: 16 });
-            assert_eq!(side_sum(true, 4096 * 65, 65, 54, live), Warps);
+            assert_eq!(side_sum(4096 * 64, 64, 54, live), Split { parts: 16 });
+            assert_eq!(side_sum(4096 * 65, 65, 54, live), Warps);
         }
-        assert_eq!(side_sum(true, 4096 * 32, 32, 54, 9), Split { parts: 16 });
-        assert_eq!(side_sum(true, 4096 * 33, 33, 54, 9), Warps);
-        assert_eq!(side_sum(true, 798_249, 2, 152, 5), Split { parts: 1560 });
-        assert_eq!(side_sum(true, u32::MAX as usize, 1, 54, 8), Split { parts: 16384 });
-        assert_eq!(side_sum(true, u32::MAX as usize, 64, 54, 8), Split { parts: 256 });
+        assert_eq!(side_sum(4096 * 32, 32, 54, 9), Split { parts: 16 });
+        assert_eq!(side_sum(4096 * 33, 33, 54, 9), Warps);
+        assert_eq!(side_sum(798_249, 2, 152, 5), Split { parts: 1560 });
+        assert_eq!(side_sum(u32::MAX as usize, 1, 54, 8), Split { parts: 16384 });
+        assert_eq!(side_sum(u32::MAX as usize, 64, 54, 8), Split { parts: 256 });
     }
 
     /// A pair's live entries leave out the parameters fixed in every entity
