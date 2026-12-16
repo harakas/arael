@@ -934,6 +934,10 @@ pub const THREADED_SIDE: usize = 128;
 /// scenes of 12 to 1536 cameras and 24 to 1536 observations a camera
 /// (`side_sum_sweep` in tests/device_assembly.rs): significantly faster
 /// than 256-thread blocks on most, and close to the fastest form on each.
+/// Apple keeps 256 threads by choice: on an M4 Pro, smaller blocks and
+/// the thread form win in `side_sum_sweep`, but smaller blocks are slower
+/// on BAL's Ladybug-372 and on a COLMAP global bundle adjustment of 778
+/// images.
 ///
 /// ```
 /// use arael::__gpu::{Arch, HeavySums, Values, Vendor, Wide, heavy_sums_on};
