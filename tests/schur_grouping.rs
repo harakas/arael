@@ -266,6 +266,50 @@ fn wide_solve(nine: bool, opts: &SparseFaerOptions) -> (SchurPlan, Vec<f64>) {
     (solver.plan().unwrap(), result.x)
 }
 
+/// Solves the calibration with the gain of the second sensor fixed: the
+/// model proposes no pair for that sensor, which is grouped alone. The
+/// first sensor's coefficients are live, so its pair is 8 wide and the
+/// second sensor 2.
+fn fixed_gain_solve(opts: &SparseFaerOptions) -> (SchurPlan, Vec<f64>, f64, Option<arael::simple_lm::GpuWork>) {
+    let mut m = build();
+    m.gains[0].factor.optimize = false;
+    m.sensors[0].coefficients.optimize = true;
+    m.serialize(&mut Vec::new());
+    let mut links = Vec::new();
+    m.schur_grouping_candidates(&mut links);
+    // gain b with the first sensor; the second sensor, at 15, has none
+    assert_eq!(links, [(17, 8)]);
+    let mut solver = SparseFaer::from_options(opts);
+    let r = m.solve_with(&mut solver, &LmConfig::well_conditioned().with_max_iters(5)).unwrap();
+    (solver.plan().unwrap(), r.x, r.end_cost, r.gpu.map(|g| g.work))
+}
+
+/// [`fixed_gain_solve`] grouped as with `opts`, against the solve
+/// without grouping.
+fn grouped_alone(opts: Opts, device: Option<GpuDevice>) {
+    let (off, x, cost, _) = fixed_gain_solve(&opts(SchurGrouping::Off).with_gpu(device.clone()));
+    assert_eq!(off.grouped_pairs, 0);
+    let auto = opts(SchurGrouping::Auto).with_schur_grouping_l2_factor(0.0).with_gpu(device.clone());
+    let (plan, y, c, work) = fixed_gain_solve(&auto);
+    // as in `session`: the loop on a device of f64, the damped solves on Metal
+    match (&device, work) {
+        (None, work) => assert!(work.is_none()),
+        (Some(d), Some(work)) if d.has_f64() => assert_eq!(work, arael::simple_lm::GpuWork::Loop),
+        (Some(_), work) => assert!(matches!(work, Some(arael::simple_lm::GpuWork::Solves(_))), "{work:?}"),
+    }
+    assert_eq!(plan.grouping.status, SchurGroupingStatus::Grouped);
+    assert_eq!((plan.grouped_pairs, plan.grouping.candidates, plan.grouping.width), (1, 1, 8));
+    assert!(plan.grouping_summary().contains("grouped 1 of 1"));
+    close(&x, &y);
+    close(&[cost], &[c]);
+}
+
+#[test]
+fn a_block_without_a_live_partner_is_grouped_alone() {
+    grouped_alone(options, None);
+    grouped_alone(mixed, None);
+}
+
 #[test]
 fn invalid_cache_factors_are_rejected_when_the_solver_is_configured() {
     for factor in [f64::NAN, f64::INFINITY, -1.0] {
@@ -468,6 +512,7 @@ fn device_assembly_and_host_assembly_use_the_same_pairs() {
             }
             diagonal_fault(Some(device.clone()), opts);
             session(Some(device.clone()), opts);
+            grouped_alone(opts, Some(device.clone()));
         }
     }
 }

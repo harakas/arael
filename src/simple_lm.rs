@@ -6201,7 +6201,8 @@ impl SparseFaerOptions {
     ///
     /// [`SchurGrouping::Auto`] considers model-proposed pairs with identical
     /// eliminated neighbors under [`SchurPolicy::Force`] and automatic
-    /// ordering. On a GPU, a wide product stays split when the
+    /// ordering. A kept block without a pair, such as the camera of a
+    /// fixed pose, stays alone. On a GPU, a wide product stays split when the
     /// transformed couplings fit in the reported L2 cache.
     /// Parameter and result indices stay in model order.
     /// Unsupported layouts keep the original blocks. Small solves can
@@ -6742,7 +6743,7 @@ impl SchurPlan {
         match status {
             Off => "off".into(),
             NoReduction | AutomaticPolicy | Iterative | ExplicitOrdering | MixedPrecision
-                | TooFewKept | OddKeptCount => format!("auto skipped ({status})"),
+                | TooFewKept => format!("auto skipped ({status})"),
             Grouped => format!("auto grouped {} of {candidates} candidate pairs, max live width {width}", self.grouped_pairs),
             _ => {
                 let width = if width == 0 { String::new() } else { format!(", max live width {width}") };
@@ -9096,7 +9097,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             pattern
         };
         if vb && self.schur_grouping == SchurGrouping::Auto {
-            info!("schur: grouping {}, {} candidate pairs, max live width {}",
+            let alone = self.grouping.as_ref().map_or(0, |layout| layout.groups() - layout.pairs());
+            info!("schur: grouping {}, {} candidate pairs, {alone} kept blocks alone, max live width {}",
                 grouping_report.status, grouping_report.candidates, grouping_report.width);
         }
         let nblk = partition.len() - 1;
@@ -9527,7 +9529,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             // A declined reduction keeps everything: `schur` still describes
             // the reduction we did NOT take, so its size is not the answer.
             kept_params: if reduced { schur.s.nrows() } else { n },
-            grouped_pairs: self.grouping.as_ref().map_or(0, |layout| layout.groups()),
+            grouped_pairs: self.grouping.as_ref().map_or(0, |layout| layout.pairs()),
             grouping: if reduced { grouping_report } else { self.ungrouped(SchurGroupingStatus::NoReduction) },
             fill_ratio,
             route_flops,
