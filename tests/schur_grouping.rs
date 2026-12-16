@@ -310,6 +310,27 @@ fn a_block_without_a_live_partner_is_grouped_alone() {
     grouped_alone(mixed, None);
 }
 
+/// A grouped Hessian is not cleared before its scatter, as an ungrouped
+/// one is not: the tiles, the zero tiles below the pairs' diagonal
+/// among them, write every value.
+#[test]
+fn grouped_tiles_cover_the_hessian() {
+    use std::sync::{Arc, Mutex};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&seen);
+    arael::log::set_sink(move |_, msg| sink.lock().unwrap().push(msg.to_string()));
+    for (grouping, pairs) in [(SchurGrouping::Off, 0), (SchurGrouping::Auto, 2)] {
+        let mut solver = SparseFaer::from_options(&options(grouping));
+        let cfg = LmConfig::well_conditioned().with_max_iters(2).with_verbose(true);
+        build().solve_with(&mut solver, &cfg).unwrap();
+        assert_eq!(solver.plan().unwrap().grouped_pairs, pairs);
+    }
+    arael::log::reset_sink();
+    let assembly: Vec<_> = seen.lock().unwrap().iter().filter(|m| m.contains("assembly: ")).cloned().collect();
+    assert_eq!(assembly.len(), 2, "{assembly:?}");
+    assert!(assembly.iter().all(|m| m.ends_with("the tiles cover them")), "{assembly:?}");
+}
+
 #[test]
 fn invalid_cache_factors_are_rejected_when_the_solver_is_configured() {
     for factor in [f64::NAN, f64::INFINITY, -1.0] {

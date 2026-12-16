@@ -136,7 +136,19 @@ pub struct GroupedLayout {
     to_solver: Vec<u32>,
     to_public: Vec<u32>,
     groups: usize,
-    pairs: usize,
+    pairs: Vec<PairSpan>,
+}
+
+/// Where a pair lies in solver order: its columns are
+/// `start..start + first + second`, the first member's first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairSpan {
+    /// The pair's first scalar.
+    pub start: usize,
+    /// The first member's width.
+    pub first: usize,
+    /// The second member's width.
+    pub second: usize,
 }
 
 impl GroupedLayout {
@@ -148,7 +160,15 @@ impl GroupedLayout {
 
     /// Number of pairs combined.
     pub fn pairs(&self) -> usize {
-        self.pairs
+        self.pairs.len()
+    }
+
+    /// The pairs in solver order. A pair's diagonal tile holds its two
+    /// members' blocks and their cross block above the diagonal; below it
+    /// lies the `second` by `first` rectangle at row `start + first`,
+    /// column `start`.
+    pub fn pair_spans(&self) -> &[PairSpan] {
+        &self.pairs
     }
 
     /// Physical scalar index for each public index.
@@ -424,7 +444,11 @@ fn grouped(
     }
     // The group of each kept member, by its place in the grouped order.
     let mut group = vec![0u32; kept];
+    let mut pairs = Vec::with_capacity(groups.pairs);
     for g in 0..ng {
+        if let &[a, b] = groups.members(g) {
+            pairs.push(PairSpan { start: end as usize, first: span(a) as usize, second: span(b) as usize });
+        }
         for (m, &b) in (groups.starts[g]..).zip(groups.members(g)) {
             group[m] = g as u32;
             end += span(b);
@@ -535,7 +559,7 @@ fn grouped(
             to_solver,
             to_public,
             groups: ng,
-            pairs: groups.pairs,
+            pairs,
         },
     ))
 }
@@ -661,6 +685,7 @@ mod tests {
         assert_eq!((layout.groups(), layout.pairs()), (2, 1));
         // E3, E4, then the pair (0, 1), then 2 alone
         assert_eq!(layout.to_public(), &[4, 5, 0, 1, 2, 3]);
+        assert_eq!(layout.pair_spans(), &[PairSpan { start: 2, first: 2, second: 1 }]);
         assert_eq!(pattern.col_part(), &[0, 1, 2, 5, 6]);
         let permuted: Vec<_> = cells
             .iter()
@@ -782,6 +807,13 @@ mod tests {
             accepted += 1;
             assert_eq!((layout.groups(), layout.pairs()), (pairs.len() + alone.len(), pairs.len()));
             assert_eq!(layout.to_public(), to_public);
+            let width = |b: usize| (part[b + 1] - part[b]) as usize;
+            let mut spans: Vec<_> = pairs
+                .iter()
+                .map(|&(a, b)| PairSpan { start: layout.to_solver()[part[a] as usize] as usize, first: width(a), second: width(b) })
+                .collect();
+            spans.sort_by_key(|s| s.start);
+            assert_eq!(layout.pair_spans(), spans);
             assert_eq!(pattern.col_part(), col_part);
             let permuted: Vec<_> = cells
                 .iter()
