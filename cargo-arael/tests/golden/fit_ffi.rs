@@ -1692,7 +1692,7 @@ pub extern "C" fn fit_pool_shutdown() {
     arael::pool::shutdown();
 }
 
-/// Clears cached modules and kernels on all devices.
+/// Clears cached modules and kernels on all devices of this library.
 #[no_mangle]
 pub extern "C" fn fit_gpu_flush() {
     arael::simple_lm::GpuDevice::flush();

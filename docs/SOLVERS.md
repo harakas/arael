@@ -1313,10 +1313,12 @@ across changes in problem size. The handles stay cached until the
 device is dropped or the program calls `GpuDevice::flush()`.
 
 ```rust
-// Release unused kernels on all devices.
+// Release unused kernels on all devices of this copy of arael.
 arael::simple_lm::GpuDevice::flush();
 ```
 
+A model library built for C++ or Python links its own copy of arael,
+with its own devices; its `flush_gpu_kernels()` clears those.
 Existing solvers and captured graphs keep the kernels they use. A
 new solver loads its modules again as needed. The flush leaves the
 disk cache and buffer pools intact. It does nothing in a build

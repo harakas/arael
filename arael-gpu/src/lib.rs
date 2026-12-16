@@ -23,8 +23,10 @@
 //! ([`DeviceInfo`]) without opening one.
 //!
 //! Each device caches loaded modules and kernel handles in memory.
-//! `arael_gpu::flush()` clears those caches on all devices. Live kernels
-//! and graphs keep their code. The buffer pools and disk cache stay intact.
+//! `arael_gpu::flush()` clears those caches on all devices made by this
+//! copy of arael-gpu; a library that links its own copy keeps its own.
+//! Live kernels and graphs keep their code. The buffer pools and disk
+//! cache stay intact.
 //!
 //! The solvers, each built once per sparsity structure from arael-faer's
 //! symbolic analysis, which runs on the host:

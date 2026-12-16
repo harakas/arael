@@ -1629,7 +1629,7 @@ pub extern "C" fn path_pool_shutdown() {
     arael::pool::shutdown();
 }
 
-/// Clears cached modules and kernels on all devices.
+/// Clears cached modules and kernels on all devices of this library.
 #[no_mangle]
 pub extern "C" fn path_gpu_flush() {
     arael::simple_lm::GpuDevice::flush();

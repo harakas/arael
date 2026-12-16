@@ -69,8 +69,10 @@ directory `ARAEL_KERNEL_CACHE` names (`off` keeps nothing), or the one
 `set_kernel_cache` sets. Metal keeps its own cache.
 
 Each device caches loaded modules and kernel handles in memory.
-`arael_gpu::flush()` clears those caches on all devices. Live kernels
-and graphs keep their code. The buffer pools and disk cache stay intact.
+`arael_gpu::flush()` clears those caches on all devices made by this
+copy of arael-gpu; a library that links its own copy keeps its own.
+Live kernels and graphs keep their code. The buffer pools and disk
+cache stay intact.
 
 ## Tracing
 

@@ -1632,7 +1632,7 @@ pub extern "C" fn decay_pool_shutdown() {
     arael::pool::shutdown();
 }
 
-/// Clears cached modules and kernels on all devices.
+/// Clears cached modules and kernels on all devices of this library.
 #[no_mangle]
 pub extern "C" fn decay_gpu_flush() {
     arael::simple_lm::GpuDevice::flush();
@@ -4364,7 +4364,7 @@ pub extern "C" fn line_pool_shutdown() {
     arael::pool::shutdown();
 }
 
-/// Clears cached modules and kernels on all devices.
+/// Clears cached modules and kernels on all devices of this library.
 #[no_mangle]
 pub extern "C" fn line_gpu_flush() {
     arael::simple_lm::GpuDevice::flush();

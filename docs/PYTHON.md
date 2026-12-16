@@ -599,8 +599,10 @@ then CUDA, HIP, Metal, then the lower index. It logs what it found.
 lists the CPU device.
 
 `fit.flush_gpu_kernels()` clears the in-memory kernel
-caches on all devices in the library. Existing solvers and captured
-graphs keep their kernels. The disk cache and buffer pools stay intact.
+caches on all devices of the model's library: every model the library
+exports shares them, and another model library keeps its own. Existing
+solvers and captured graphs keep their kernels. The disk cache and
+buffer pools stay intact.
 
 `r.gpu` is a `GpuReport` of what the solve did on its GPU
 (`help(fit.GpuReport)` describes each field), and `r.report()` prints
