@@ -899,22 +899,25 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
 }
 
 // reduce_entity's sums for entities of many instances (a bundle
-// adjustment's poses, each seen thousands of times), a block of BT threads
+// adjustment's poses, each seen thousands of times), a block of bt threads
 // per slot: block s sums slot s. Each thread sums every entry over the
-// instances q0 + tid, q0 + tid + BT, ...; the warps' sums (warp_sum) meet
-// in `sh` (BT / WARP times N (N + 1) / 2 + N values), and thread e of the
+// instances q0 + tid, q0 + tid + bt, ...; the warps' sums (warp_sum) meet
+// in `sh` (bt / WARP times N (N + 1) / 2 + N values), and thread e of the
 // block stores entry e as reduce_entity does. The serial chain of a slot is
-// its instances over BT, not all its instances. A side's record may hold
-// fewer than N derivatives (up to its last parameter live in some entity):
-// the loads of all N read on into the next values of the record, or into
-// the slack past the record column's end (src/device.rs, REC's tail), for
-// parameters fixed in every entity, whose entries are never stored. tid:
-// the thread's index in its block.
-template <u32 N, u32 R, u32 BT>
+// its instances over bt, not all its instances; each warp of the block
+// sums all the entries once more, so a smaller block costs less a slot
+// where the threads have few instances each (src/device.rs, side_sum).
+// bt is a multiple of WARP, at most the block size `sh` was sized for. A
+// side's record may hold fewer than N derivatives (up to its last
+// parameter live in some entity): the loads of all N read on into the next
+// values of the record, or into the slack past the record column's end
+// (src/device.rs, REC's tail), for parameters fixed in every entity, whose
+// entries are never stored. tid: the thread's index in its block.
+template <u32 N, u32 R>
 DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
                                 GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
                                 GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
-                                SHARED_PTR V* sh, u32 rstride, u32 roff, u32 slots, u32 s, u32 tid) {
+                                SHARED_PTR V* sh, u32 rstride, u32 roff, u32 slots, u32 s, u32 tid, u32 bt) {
     const u32 nt = N * (N + 1) / 2;
     const u32 ne = nt + N;
     // uniform over the block: every thread returns, or none
@@ -929,7 +932,7 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
     V acc[ne];
 #pragma unroll
     for (u32 e = 0; e < ne; e++) acc[e] = 0.0f;
-    for (u32 q = q0 + tid; q < q1; q += BT) {
+    for (u32 q = q0 + tid; q < q1; q += bt) {
         GLOBAL const F* r = rec + inst[q] * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
@@ -959,9 +962,9 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
         if (lane == 0) sh[warp * ne + e] = v;
     }
     BARRIER();
-    for (u32 e = tid; e < ne; e += BT) {
+    for (u32 e = tid; e < ne; e += bt) {
         V sum = 0.0f;
-        for (u32 w = 0; w < BT / WARP; w++) sum += sh[w * ne + e];
+        for (u32 w = 0; w < bt / WARP; w++) sum += sh[w * ne + e];
         sum += sum;
         const EntityEntry x = entity_entry(N, e);
         const u32 gi = idx[s * N + x.i];

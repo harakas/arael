@@ -392,7 +392,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 }
             }
         }
-        let mut asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, None)?;
+        let mut asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, crate::device::AssemblyForms::default())?;
         if let Some(layout) = &grouping {
             asm.restore_public_indices(layout);
         }
