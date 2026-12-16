@@ -898,7 +898,7 @@ pub fn cross_chunk_on(arch: &arael_gpu::Arch) -> usize {
 ///
 /// ```
 /// use arael::__gpu::HeavySums;
-/// // the default: 256 threads a block on every heavy side
+/// // 256 threads a block on every heavy side
 /// let all = HeavySums::Blocks(256);
 /// // a 6-CU AMD GPU with 8-byte values
 /// let amd = HeavySums::Sized { cus: 6, wide_values: true };
@@ -928,8 +928,9 @@ pub enum HeavySums {
 pub const THREADED_SIDE: usize = 128;
 
 /// The heavy-side sums on the device `arch` for `values`:
-/// [`HeavySums::Sized`] on AMD, [`HeavySums::Blocks`] of 256 threads
-/// elsewhere and where the device reports no compute units. `Sized` was
+/// [`HeavySums::Sized`] on AMD, [`HeavySums::Blocks`] of 128 threads on
+/// NVIDIA, of 256 threads elsewhere and on an AMD device that reports no
+/// compute units. `Sized` was
 /// measured on a 64-lane AMD iGPU (gfx90c, 6 CUs) over bundle-adjustment
 /// scenes of 12 to 1536 cameras and 24 to 1536 observations a camera
 /// (`side_sum_sweep` in tests/device_assembly.rs): significantly faster
@@ -937,7 +938,10 @@ pub const THREADED_SIDE: usize = 128;
 /// Apple keeps 256 threads by choice: on an M4 Pro, smaller blocks and
 /// the thread form win in `side_sum_sweep`, but smaller blocks are slower
 /// on BAL's Ladybug-372 and on a COLMAP global bundle adjustment of 778
-/// images.
+/// images. NVIDIA takes 128 threads: on an RTX 4090 they are faster than
+/// 256 in f64 and level in f32 on BAL, slam and COLMAP global bundle
+/// adjustments; 32 and 64 threads win in `side_sum_sweep` but are slower
+/// on BAL's Ladybug-1723.
 ///
 /// ```
 /// use arael::__gpu::{Arch, HeavySums, Values, Vendor, Wide, heavy_sums_on};
@@ -946,11 +950,13 @@ pub const THREADED_SIDE: usize = 128;
 ///     shared_bytes: 65536, multiprocessors: 6, has_f64: true, flushes_subnormals: false, integrated: true,
 /// };
 /// assert_eq!(heavy_sums_on(&arch, Values::from(Wide::F64)), HeavySums::Sized { cus: 6, wide_values: true });
-/// assert_eq!(heavy_sums_on(&Arch { vendor: Vendor::Nvidia, ..arch }, Values::from(Wide::F64)), HeavySums::Blocks(256));
+/// assert_eq!(heavy_sums_on(&Arch { vendor: Vendor::Nvidia, ..arch.clone() }, Values::from(Wide::F64)), HeavySums::Blocks(128));
+/// assert_eq!(heavy_sums_on(&Arch { vendor: Vendor::Apple, ..arch }, Values::from(Wide::Df32)), HeavySums::Blocks(256));
 /// ```
 pub fn heavy_sums_on(arch: &arael_gpu::Arch, values: Values) -> HeavySums {
     match arch.vendor {
         arael_gpu::Vendor::Amd if arch.multiprocessors > 0 => HeavySums::Sized { cus: arch.multiprocessors as usize, wide_values: !values.is_f32() },
+        arael_gpu::Vendor::Nvidia => HeavySums::Blocks(128),
         _ => HeavySums::Blocks(THREADS),
     }
 }
@@ -3206,8 +3212,8 @@ mod tests {
     }
 
     /// AMD takes the sized blocks, 8-byte values (f64 or df32) the thread
-    /// form too; other vendors, and a device of unknown compute units, 256
-    /// threads a block.
+    /// form too; NVIDIA 128 threads a block; other vendors, and an AMD
+    /// device of unknown compute units, 256.
     #[test]
     fn heavy_sums_follow_the_vendor() {
         let amd = arael_gpu::Arch {
@@ -3225,10 +3231,10 @@ mod tests {
         assert_eq!(heavy_sums_on(&amd, Values::from(Wide::Df32)), HeavySums::Sized { cus: 6, wide_values: true });
         assert_eq!(heavy_sums_on(&amd, Values::f32(Wide::F64)), HeavySums::Sized { cus: 6, wide_values: false });
         assert_eq!(heavy_sums_on(&arael_gpu::Arch { multiprocessors: 0, ..amd.clone() }, Values::from(Wide::F64)), HeavySums::Blocks(256));
-        for vendor in [arael_gpu::Vendor::Nvidia, arael_gpu::Vendor::Apple, arael_gpu::Vendor::Cpu] {
+        for (vendor, threads) in [(arael_gpu::Vendor::Nvidia, 128), (arael_gpu::Vendor::Apple, 256), (arael_gpu::Vendor::Cpu, 256)] {
             let arch = arael_gpu::Arch { vendor, ..amd.clone() };
             for values in [Values::from(Wide::F64), Values::f32(Wide::Df32)] {
-                assert_eq!(heavy_sums_on(&arch, values), HeavySums::Blocks(256));
+                assert_eq!(heavy_sums_on(&arch, values), HeavySums::Blocks(threads));
             }
         }
     }
