@@ -1130,7 +1130,30 @@ fn tile_owners(blocks: &[u32], first: &mut [u32], (threads, min): (usize, usize)
 /// [`tile_owners`] of every cross array of `t`, against H's `nblocks`.
 fn all_tile_owners(t: &Tiles, nblocks: usize, par: (usize, usize)) -> Vec<Vec<u32>> {
     let mut first = vec![NO_BLOCK; nblocks];
-    t.cross_block.iter().map(|b| tile_owners(b, &mut first, par)).collect()
+    let subtiles = t.whole.contains(&false);
+    t.cross_block.iter().zip(&t.cross).map(|(blocks, records)| {
+        let mut owners = tile_owners(blocks, &mut first, par);
+        if subtiles && records.chunks_exact(TILE_WORDS).zip(&owners)
+            .any(|(tile, &slot)| tile[0] != records[slot as usize * TILE_WORDS])
+        {
+            // Distinct rectangles of one block can now belong to this
+            // array. Equal bases identify exactly the same rectangle.
+            let mut keys = Vec::with_capacity(owners.len());
+            for (i, tile) in records.chunks_exact(TILE_WORDS).enumerate() {
+                owners[i] = i as u32;
+                if tile[1] != 0 {
+                    keys.push(((tile[0] as u64) << 32) | i as u64);
+                }
+            }
+            arael_faer::sort_keys_threaded(&mut keys, 32..64, par.0);
+            for run in keys.chunk_by(|a, b| a >> 32 == b >> 32) {
+                for &key in run {
+                    owners[key as u32 as usize] = run[0] as u32;
+                }
+            }
+        }
+        owners
+    }).collect()
 }
 
 /// [`Tiles::cross_block`] of a slot without a tile.
@@ -2157,6 +2180,15 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         Ok(())
     }
 
+    /// Reference restoration looks up model fields by their public indices.
+    pub(crate) fn restore_public_indices(&mut self, layout: &arael_faer::schur::GroupedLayout) {
+        for index in self.ref_index.iter_mut().flatten() {
+            if *index != FIXED {
+                *index = layout.to_public()[*index as usize];
+            }
+        }
+    }
+
     /// Write the device's references into the model's optimized referenced
     /// fields ([`DeviceRoot::device_restore`]), one read per field.
     pub fn restore(&self, root: &mut dyn DeviceRoot<T>) -> Result<(), GpuError> {
@@ -2586,6 +2618,21 @@ mod tests {
         for par in [(1, usize::MAX), (8, 1), (3, 3)] {
             assert_eq!(tile_owners(&blocks, &mut first, par), [0, 1, 0, 3, 1, 5, 0, 7], "{par:?}");
             assert!(first.iter().all(|&f| f == NO_BLOCK), "{par:?}");
+        }
+    }
+
+    #[test]
+    fn distinct_subtiles_of_one_block_have_distinct_owners() {
+        let t = Tiles {
+            entity: vec![],
+            whole: vec![false, true],
+            // Slots 0 and 1 address disjoint rectangles in block 4.
+            // Reversed references to the same rectangle still share it.
+            cross_block: vec![vec![4, 4, NO_BLOCK, 4, 4, 2]],
+            cross: vec![[[10, 8, 0], [16, 8, 1], [0, 0, 0], [16, 8, 0], [10, 8, 1], [0, 3, 0]].concat()],
+        };
+        for par in [(1, usize::MAX), (4, 1)] {
+            assert_eq!(all_tile_owners(&t, 5, par), [vec![0, 1, 2, 1, 0, 5]]);
         }
     }
 

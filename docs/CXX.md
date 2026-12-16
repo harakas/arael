@@ -361,6 +361,10 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   - `envelope`, the envelope route for the reduced system (Auto /
     Always / Never), with `envelope_panel_width`;
   - `supernodal` and `narrow_band`;
+  - `schur_grouping` defaults to `SchurGrouping::Off`. With
+    `schur = SchurPolicy::Force`, set it to `SchurGrouping::Auto` to
+    [group compatible kept blocks](SOLVERS.md#grouping-kept-blocks).
+    The plan reports `grouped_pairs`.
   - `schur_solve`, how the reduced system is solved (`SchurMethod`
     Factorize / Iterative / IterativeImplicit: Cholesky, or
     preconditioned conjugate gradients on the formed or the implicit

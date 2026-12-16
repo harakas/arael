@@ -28,6 +28,9 @@ use crate::{value_index, ValueIndex};
 use faer::Index;
 use faer::traits::ComplexField;
 
+mod grouping;
+pub use grouping::{GroupedLayout, GroupingCost, SchurGrouping};
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for f32 {}

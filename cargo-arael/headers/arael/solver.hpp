@@ -299,6 +299,9 @@ enum class BlockSupernodalMode : uint32_t {
     Never = 2,
 };
 
+/// Pairing of kept blocks in a direct Schur solve.
+enum class SchurGrouping : uint32_t { Off = 0, Auto = 1 };
+
 /// How the reduced Schur system is solved (mirrors arael's
 /// SchurMethod). The iterative routes need a reduction: pair them with
 /// SchurPolicy::Force, or a solve without one fails.
@@ -427,6 +430,8 @@ struct SparseOptionsT {
     GpuWide gpu_wide;
     /// Where the GPU assembly writes the model's data; Pinned by default.
     GpuStaging gpu_staging;
+    /// Try compatible pairs with forced Schur and automatic ordering.
+    SchurGrouping schur_grouping;
 };
 
 /// Where a solve's one-time setup went: the parts of LmTiming::analysis
@@ -637,6 +642,8 @@ struct SchurPlan {
     /// Damped solves that ended above the refinement tolerance, under
     /// mixed_precision.
     option<uint32_t> refinement_shortfalls;
+    /// Pairs of kept blocks combined for the reduction.
+    uint32_t grouped_pairs;
 };
 
 /// How the GPU solved the system, the reduced one or the whole one

@@ -318,6 +318,9 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
             _ => panic!("the default policy must be Auto"),
         };
         assert_eq!(g("so_schur"), 0.0);
+        assert_eq!(d.schur_grouping, arael::simple_lm::SchurGrouping::Off);
+        assert_eq!(g("so_grouping"), 0.0);
+        assert_eq!(g("so_grouping_auto"), 1.0);
         assert!(matches!(d.ordering, SolveOrdering::Auto));
         assert_eq!(g("so_ordering"), 0.0);
         assert!(matches!(d.envelope, EnvelopeMode::Auto));
@@ -347,6 +350,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         fill(&mut f11);
         let mut s11 = SparseFaer::from_options(&SparseFaerOptions::auto()
             .with_policy(SchurPolicy::Force)
+            .with_schur_grouping(arael::simple_lm::SchurGrouping::Auto)
             .with_ordering(SolveOrdering::Natural)
             .with_envelope_schur(EnvelopeMode::Always));
         let r11 = f11.solve_with(&mut s11, &cfg).unwrap();
@@ -358,6 +362,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert!(p11.reduced, "Force must reduce");
         assert!(p11.envelope, "Always with a natural order must take the envelope");
         assert_eq!(g("opt_reduced"), p11.reduced as u8 as f64);
+        assert_eq!(g("opt_grouped_pairs"), p11.grouped_pairs as f64);
         assert_eq!(g("opt_envelope"), p11.envelope as u8 as f64);
         assert_eq!(g("opt_ordering"), ord_code(p11.ordering));
 

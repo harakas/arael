@@ -306,16 +306,43 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         coord: impl Fn(usize) -> (usize, usize) + Sync,
         threads: usize,
     ) -> Self {
+        let keys = Self::sorted_cell_keys(&row_part, &col_part, n_coords, coord, threads);
+        Self::from_sorted_keys(row_part, col_part, &keys)
+    }
+
+    /// Unique block cells, in column order. A Schur layout can inspect
+    /// these and still build the ordinary pattern without another sort.
+    pub(crate) fn sorted_cell_keys(
+        row_part: &[I],
+        col_part: &[I],
+        n_coords: usize,
+        coord: impl Fn(usize) -> (usize, usize) + Sync,
+        threads: usize,
+    ) -> Vec<u64> {
         let parts = threads.min(n_coords / COVER_MIN).max(1);
-        if parts == 1 {
-            return Self::covering(row_part, col_part, n_coords, coord);
-        }
-        let tables = block_tables(&row_part, &col_part);
+        let tables = block_tables(row_part, col_part);
+        let mut keys = if parts == 1 {
+            cell_keys(0..n_coords, &coord, &tables)
+        } else {
+            Self::parallel_keys(n_coords, &coord, &tables, parts)
+        };
+        drop(tables);
+        crate::sort_keys_threaded(&mut keys, 0..64, if parts == 1 { 1 } else { threads });
+        keys.dedup();
+        keys
+    }
+
+    fn parallel_keys(
+        n_coords: usize,
+        coord: &(impl Fn(usize) -> (usize, usize) + Sync),
+        tables: &BlockTables,
+        parts: usize,
+    ) -> Vec<u64> {
         // per range of coordinates its run-compressed keys, in range order
         let step = n_coords.div_ceil(parts);
         let mut keys: Vec<Vec<u64>> = vec![Vec::new(); parts];
         crate::pool::run_over(&mut keys, |p, out| {
-            *out = cell_keys(p * step..((p + 1) * step).min(n_coords), &coord, &tables);
+            *out = cell_keys(p * step..((p + 1) * step).min(n_coords), coord, tables);
         });
         // the ranges' keys into one list, each range copied by a thread
         let mut cuts = Vec::with_capacity(parts + 1);
@@ -337,7 +364,7 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         // the tasks wrote every one of the first `total` keys
         unsafe { cells.set_len(total) };
         drop(keys);
-        Self::from_cell_keys(row_part, col_part, cells, threads)
+        cells
     }
 
     /// The structure, the sorted keys of its cells (block column over
@@ -349,23 +376,15 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         coord: &impl Fn(usize) -> (usize, usize),
     ) -> (Self, Vec<u64>, BlockTables) {
         let tables = block_tables(&row_part, &col_part);
-        let cells = cell_keys(0..n_coords, coord, &tables);
-        let (this, cells) = Self::from_cell_keys_kept(row_part, col_part, cells, 1);
+        let mut cells = cell_keys(0..n_coords, coord, &tables);
+        crate::sort_keys_threaded(&mut cells, 0..64, 1);
+        cells.dedup();
+        let this = Self::from_sorted_keys(row_part, col_part, &cells);
         (this, cells, tables)
     }
 
-    /// The structure of the cells `cells` (keys of [`cell_keys`], in any
-    /// order, with repeats), sorted on up to `threads` threads.
-    fn from_cell_keys(row_part: Vec<I>, col_part: Vec<I>, cells: Vec<u64>, threads: usize) -> Self {
-        Self::from_cell_keys_kept(row_part, col_part, cells, threads).0
-    }
-
-    /// [`from_cell_keys`](Self::from_cell_keys), and the cells' keys
-    /// sorted and unique: the blocks in storage order.
-    fn from_cell_keys_kept(row_part: Vec<I>, col_part: Vec<I>, mut cells: Vec<u64>, threads: usize) -> (Self, Vec<u64>) {
-        crate::sort_keys_threaded(&mut cells, 0..64, threads);
-        cells.dedup();
-
+    /// Build from the unique cells in block storage order.
+    pub(crate) fn from_sorted_keys(row_part: Vec<I>, col_part: Vec<I>, cells: &[u64]) -> Self {
         let nblk_cols = col_part.len() - 1;
         let nblocks = cells.len();
         let mut blk_col_ptr = Vec::with_capacity(nblk_cols + 1);
@@ -375,7 +394,7 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         val_ptr.push(I::truncate(0));
         let mut val_total = 0usize;
         let mut col = 0usize;
-        for &cell in &cells {
+        for &cell in cells {
             let (bc, br) = ((cell >> 32) as usize, cell as u32 as usize);
             while col < bc {
                 blk_col_ptr.push(I::truncate(blk_row_idx.len()));
@@ -401,10 +420,9 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
             col += 1;
         }
 
-        let this = Self::new_built(
+        Self::new_built(
             row_part, col_part, blk_col_ptr, blk_row_idx, val_ptr,
-        );
-        (this, cells)
+        )
     }
 
     /// row partition: block-row `r` spans scalar rows

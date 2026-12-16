@@ -81,6 +81,7 @@ pub struct HipDevice {
     /// The side stream's forks open.
     forks: crate::Forks,
     arch: Arch,
+    l2_cache_bytes: usize,
     modules: Arc<ModuleCache<HipModule, HipKernel>>,
     /// Modules in the current stream capture, moved to the graph.
     recording: Mutex<Vec<Arc<HipModule>>>,
@@ -579,6 +580,7 @@ impl HipDevice {
                 join_event,
                 forks: crate::Forks::default(),
                 arch,
+                l2_cache_bytes: prop.l2CacheSize.max(0) as usize,
                 modules: ModuleCache::new(),
                 recording: Mutex::new(Vec::new()),
                 capturing: AtomicBool::new(false),
@@ -756,6 +758,10 @@ impl Device for HipDevice {
 
     fn arch(&self) -> &Arch {
         &self.arch
+    }
+
+    fn l2_cache_bytes(&self) -> usize {
+        self.l2_cache_bytes
     }
 
     fn allocations(&self) -> usize {

@@ -221,6 +221,7 @@ pi("th_held", len(r2.threads_held))
 # drives the backend (pinned by the plan it produces).
 so = fit.SparseOptions()
 pi("so_schur", int(so.schur))
+pi("so_grouping", int(so.schur_grouping))
 pi("so_ordering", int(so.ordering))
 pi("so_envelope", int(so.envelope))
 pi("so_panel", so.envelope_panel_width)
@@ -264,12 +265,15 @@ f11 = fit.Fit()
 fill(f11)
 so11 = fit.SparseOptions()
 so11.schur = fit.SchurPolicy.FORCE
+so11.schur_grouping = fit.SchurGrouping.AUTO
+pi("so_grouping_auto", int(so11.schur_grouping))
 so11.ordering = fit.SolveOrdering.NATURAL
 so11.envelope = fit.EnvelopeMode.ALWAYS
 r11 = f11.solve_sparse(cfg, so11)
 p("opt_end", r11.end_cost)
 p11 = r11.plan
 pi("opt_reduced", 1 if p11.reduced else 0)
+pi("opt_grouped_pairs", p11.grouped_pairs)
 pi("opt_envelope", 1 if p11.envelope else 0)
 pi("opt_ordering", int(p11.ordering) if p11.ordering is not None else -1)
 

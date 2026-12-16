@@ -60,6 +60,36 @@ macro_rules! build_world {
     }};
 }
 
+#[test]
+fn an_optional_parent_can_group_an_imported_entity() {
+    use arael::simple_lm::{LmProblemInternals, RootProblem, SchurGrouping, SchurPolicy, SparseFaer, SparseFaerOptions};
+    use export_consumer::{PairedWorld, Receiver, Sample};
+
+    let mut w = build_world!(World64, f64);
+    w.beacons.truncate(1);
+    let beacon = w.beacons.iter_refs().next().unwrap().0;
+    let bias = w.biases.iter_refs().next().unwrap().0;
+    let cal = w.cals.iter_refs().next().unwrap().0;
+    let mut problem = PairedWorld {
+        beacons: w.beacons, cals: w.cals, biases: w.biases,
+        receiver: Some(Receiver {
+            beacon, bias, joint: CrossBlock::new(),
+            samples: vec![Sample { cal, left: CrossBlock::new(), right: CrossBlock::new() }],
+        }),
+    };
+    let opts = SparseFaerOptions::default()
+        .with_policy(SchurPolicy::Force)
+        .with_schur_grouping(SchurGrouping::Auto);
+    let mut solver = SparseFaer::from_options(&opts);
+    problem.solve_with(&mut solver, &LmConfig::well_conditioned()).unwrap();
+    assert_eq!(solver.plan().unwrap().grouped_pairs, 1);
+    problem.receiver = None;
+    problem.serialize(&mut Vec::new());
+    let mut pairs = Vec::new();
+    problem.schur_grouping_candidates(&mut pairs);
+    assert!(pairs.is_empty());
+}
+
 /// The imported const-generic entity carries its dims through the
 /// bundle: PARAM_COUNT and the converged optimum (the priors pin the
 /// vector to `t` exactly).
