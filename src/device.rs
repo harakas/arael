@@ -892,10 +892,81 @@ pub fn cross_chunk_on(arch: &arael_gpu::Arch) -> usize {
     }
 }
 
+/// How a device sums a side of many instances a slot whose entries take a
+/// block per entity ([`side_sum`]): the block's threads, and on AMD whether
+/// the side takes a thread per live entry instead.
+///
+/// ```
+/// use arael::__gpu::HeavySums;
+/// // the default: 256 threads a block on every heavy side
+/// let all = HeavySums::Blocks(256);
+/// // a 6-CU AMD GPU with 8-byte values
+/// let amd = HeavySums::Sized { cus: 6, wide_values: true };
+/// assert_ne!(all, amd);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeavySums {
+    /// A block of this many threads per entity: a multiple of 32, at most
+    /// 256.
+    Blocks(u32),
+    /// The block's threads from the side's slots against the device's `cus`
+    /// compute units of 4 SIMDs: 64 (one 64-lane wavefront) for at least
+    /// 4 x `cus` slots, 128 for at least 2 x `cus`, else 256. Each warp of
+    /// a block sums all the entity's entries again at its end, so a smaller
+    /// block costs less where its threads have few instances each. With
+    /// `wide_values` (8-byte values, f64 or df32) a side of fewer than
+    /// [`THREADED_SIDE`] instances a slot takes a thread per slot and live
+    /// entry once those threads number 8 x `cus` x 64 (two wavefronts a
+    /// SIMD), the reduction of 8-byte values costing more than the
+    /// threads' longer loops.
+    Sized { cus: usize, wide_values: bool },
+}
+
+/// The instances a slot below which a side of 8-byte values takes a thread
+/// per slot and live entry under [`HeavySums::Sized`], given threads
+/// enough.
+pub const THREADED_SIDE: usize = 128;
+
+/// The heavy-side sums on the device `arch` for `values`:
+/// [`HeavySums::Sized`] on AMD, [`HeavySums::Blocks`] of 256 threads
+/// elsewhere and where the device reports no compute units. `Sized` was
+/// measured on a 64-lane AMD iGPU (gfx90c, 6 CUs) over bundle-adjustment
+/// scenes of 12 to 1536 cameras and 24 to 1536 observations a camera
+/// (`side_sum_sweep` in tests/device_assembly.rs): significantly faster
+/// than 256-thread blocks on most, and close to the fastest form on each.
+///
+/// ```
+/// use arael::__gpu::{Arch, HeavySums, Values, Vendor, Wide, heavy_sums_on};
+/// let arch = Arch {
+///     name: String::new(), vendor: Vendor::Amd, target: "gfx90c".into(), warp: 64,
+///     shared_bytes: 65536, multiprocessors: 6, has_f64: true, flushes_subnormals: false, integrated: true,
+/// };
+/// assert_eq!(heavy_sums_on(&arch, Values::from(Wide::F64)), HeavySums::Sized { cus: 6, wide_values: true });
+/// assert_eq!(heavy_sums_on(&Arch { vendor: Vendor::Nvidia, ..arch }, Values::from(Wide::F64)), HeavySums::Blocks(256));
+/// ```
+pub fn heavy_sums_on(arch: &arael_gpu::Arch, values: Values) -> HeavySums {
+    match arch.vendor {
+        arael_gpu::Vendor::Amd if arch.multiprocessors > 0 => HeavySums::Sized { cus: arch.multiprocessors as usize, wide_values: !values.is_f32() },
+        _ => HeavySums::Blocks(THREADS),
+    }
+}
+
+/// The kernel forms of a [`DeviceAssembly`] that depend on the device, each
+/// `None` for the device's own. Tests and timings set them to run a form
+/// on any device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssemblyForms {
+    /// The live entries a thread of a cross kernel sums ([`cross_chunk_on`]).
+    pub cross_chunk: Option<usize>,
+    /// The sums of sides of many instances a slot ([`heavy_sums_on`]).
+    pub heavy: Option<HeavySums>,
+}
+
 /// The minimum average number of instances per slot for parallel sums
-/// within a slot. A constraint side uses a block per entity or, where
-/// [`warp_chunks_pay`], a warp per entity and chunk of live entries.
-/// Long lists split across several warps per chunk.
+/// within a slot. A constraint side uses a block per entity (sized by the
+/// device's [`HeavySums`]) or, where [`warp_chunks_pay`], a warp per entity
+/// and chunk of live entries. Long lists split across several warps per
+/// chunk.
 /// A pair of sides uses the same threshold for its cross tiles, with
 /// one warp per cross slot and chunk of live entries.
 pub const HEAVY_SIDE: usize = 64;
@@ -905,23 +976,45 @@ pub const HEAVY_SIDE: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SideSum {
     Threads,
-    Blocks,
+    Blocks { threads: u32 },
     Warps,
     Split { parts: usize },
+    /// Not summed: the other kernels alone, for [`side_sum_timing`].
+    Skip,
 }
 
+/// How a side of `instances` over `slots` entity slots, its entity of
+/// `entries` tile and gradient entries, `live` of them listed, sums on a
+/// device of `heavy` sums.
+///
 /// Split only a long list on a side whose ordinary warp launch has at
 /// most eight blocks, on every device: one camera shared by the images of
 /// a bundle adjustment otherwise leaves a warp per chunk to read every
 /// observation. Aim for 256 instances per stripe. Limiting the total to
 /// 16,384 warps bounds scratch at 1 MiB (eight doubles per warp), and both
 /// launches and their scratch indices fit in u32.
-fn side_sum(instances: usize, slots: usize, entries: usize, live: usize) -> SideSum {
+fn side_sum(instances: usize, slots: usize, entries: usize, live: usize, heavy: HeavySums) -> SideSum {
     if slots == 0 || live == 0 || instances / slots < HEAVY_SIDE {
         return SideSum::Threads;
     }
     if !warp_chunks_pay(entries, live) {
-        return SideSum::Blocks;
+        return match heavy {
+            HeavySums::Blocks(threads) => SideSum::Blocks { threads },
+            HeavySums::Sized { cus, wide_values } => {
+                if wide_values && instances / slots < THREADED_SIDE && slots.saturating_mul(live) >= 8 * cus * 64 {
+                    SideSum::Threads
+                } else {
+                    let threads = if slots >= 4 * cus {
+                        64
+                    } else if slots >= 2 * cus {
+                        128
+                    } else {
+                        THREADS
+                    };
+                    SideSum::Blocks { threads }
+                }
+            }
+        };
     }
     if instances / slots >= 4096 {
         let chunks = live.div_ceil(ENTRY_CHUNK as usize);
@@ -1721,8 +1814,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// `staging`. `structure` is the root's structure when the caller has
     /// walked it already ([`structure_of`]), else it is walked here. The
     /// model's working copies must be current (its guards, fixed values and
-    /// references are read). `cross_chunk` is the live entries a thread of
-    /// a cross kernel sums, `None` for the device's ([`cross_chunk_on`]).
+    /// references are read). `forms` sets the kernel forms that depend on
+    /// the device, the device's own where `None`.
+    ///
+    /// # Panics
+    ///
+    /// On a cross chunk not 1 to [`ENTRY_CHUNK`], or a [`HeavySums::Blocks`]
+    /// size not a multiple of 32 from 32 to 256.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         dev: &Arc<D>,
@@ -1732,12 +1830,18 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         wide: Wide,
         staging: Staging,
         structure: Option<DeviceStructure>,
-        cross_chunk: Option<usize>,
+        forms: AssemblyForms,
     ) -> Result<Self, GpuError> {
         let ts = core::mem::size_of::<T>();
         assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
-        let cross_chunk = cross_chunk.unwrap_or_else(|| cross_chunk_on(dev.arch()));
+        let cross_chunk = forms.cross_chunk.unwrap_or_else(|| cross_chunk_on(dev.arch()));
         assert!((1..=ENTRY_CHUNK as usize).contains(&cross_chunk), "a cross kernel's thread sums 1 to {ENTRY_CHUNK} entries, not {cross_chunk}");
+        let route = Values::of(ts, wide);
+        let heavy = forms.heavy.unwrap_or_else(|| heavy_sums_on(dev.arch(), route));
+        if let HeavySums::Blocks(n) = heavy {
+            let w = WARP as u32;
+            assert!(n % w == 0 && (w..=THREADS).contains(&n), "an entity block takes a multiple of {w} threads up to {THREADS}, not {n}");
+        }
         let shape = root.device_shape();
         let st = structure.unwrap_or_else(|| structure_of(root));
         let slots: Vec<usize> = shape.entities.iter().zip(&st.idx).map(|(&n, ix)| ix.len() / n.max(1)).collect();
@@ -1754,7 +1858,6 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let owners = all_tile_owners(&t, pattern.nblocks(), (threads, PAR_MIN));
         let groups = groups(&shape, &st, &slots, &cross_slots, &owners, (threads, PAR_MIN));
         let zero_h = stores(&shape, &groups, &mut t, pattern.nblocks());
-        let route = Values::of(ts, wide);
         let live = live_params(&shape, &st);
         let geometry = record_geometry(&shape, &live);
         let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
@@ -1765,7 +1868,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let mut sides = Vec::with_capacity(k.sides.len());
             for (i, &e) in k.sides.iter().enumerate() {
                 let (np, se, live) = (shape.entities[e], slots[e], elive[c][i].len());
-                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live);
+                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live, heavy);
                 if let SideSum::Split { parts } = sum {
                     scratch = scratch.max(se * live * parts * route.bytes());
                 }
@@ -2101,7 +2204,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 let warps = || se * live.div_ceil(ENTRY_CHUNK as usize);
                 match sum {
                     SideSum::Threads => self.run(kr, se * live, &args)?,
-                    SideSum::Blocks => self.dev.launch(kb, Launch::linear((se as u32) * THREADS, THREADS), &args[..7])?,
+                    SideSum::Blocks { threads } => {
+                        let block = [b, l, h, g, stride, offset(i), slots, Arg::U32(threads)];
+                        self.dev.launch(kb, Launch::linear((se as u32) * threads, threads), &block)?
+                    }
+                    SideSum::Skip => {}
                     SideSum::Warps => self.run(kw, warps() * WARP, &args)?,
                     SideSum::Split { parts } => {
                         let split = self.kernels.split.as_ref().expect("split side kernels");
@@ -2227,6 +2334,18 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     pub fn device(&self) -> &Arc<D> {
         &self.dev
     }
+
+    /// Whether some side of the root sums by blocks on a device of
+    /// [`HeavySums::Blocks`] (on some device, then, whatever this one takes).
+    fn sums_by_blocks(&self) -> bool {
+        self.shape.constraints.iter().enumerate().any(|(c, k)| {
+            k.sides.iter().enumerate().any(|(i, &e)| {
+                let np = self.shape.entities[e];
+                let sum = side_sum(self.counts[c], self.slots[e], np * (np + 1) / 2 + np, self.side_sums[c][i].0, HeavySums::Blocks(THREADS));
+                matches!(sum, SideSum::Blocks { .. })
+            })
+        })
+    }
 }
 
 /// Assemble `problem` at `x` on the host and on `dev` in `wide` against one
@@ -2235,7 +2354,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
 /// and assembles at the points it moves to: what it computes at `x` must
 /// not lean on the model's caches at `x0`. The device assembles once per
 /// chunk of entries a cross kernel's thread may sum (1 and
-/// [`ENTRY_CHUNK`], [`cross_chunk_on`]), and the check reports the worse.
+/// [`ENTRY_CHUNK`], [`cross_chunk_on`]) and, for a root with a side that
+/// sums by blocks, once per block size a device may take (32, 64, 128 and
+/// 256 threads, [`heavy_sums_on`]); the check reports the worst.
 pub fn device_check<T, D>(problem: &mut dyn crate::simple_lm::LmProblemInternals<T>, x0: &[T], x: &[T], dev: &Arc<D>, wide: Wide) -> DeviceCheck
 where
     T: crate::utils::Float + 'static,
@@ -2298,11 +2419,17 @@ where
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let err = |dev: &[f64], cpu: &[T]| -> f64 { check_error(dev, &cpu.iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>()) };
     // the device assembled with each chunk of entries a cross kernel's
-    // thread may sum ([`cross_chunk_on`]); the check is the worse of them
+    // thread may sum ([`cross_chunk_on`]) and, where a side sums by blocks
+    // on some device, with each block size; the check is the worst of them
     let mut check: Option<DeviceCheck> = None;
-    for cross_chunk in [1, ENTRY_CHUNK as usize] {
-        let asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, Some(cross_chunk))
-            .expect("lay the root out on the device");
+    let mut forms = vec![AssemblyForms { cross_chunk: Some(1), heavy: None }, AssemblyForms { cross_chunk: Some(ENTRY_CHUNK as usize), heavy: None }];
+    let mut next = 0;
+    while let Some(&form) = forms.get(next) {
+        next += 1;
+        let asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, form).expect("lay the root out on the device");
+        if next == 1 && asm.sums_by_blocks() {
+            forms.extend([32, 64, 128, THREADS].map(|n| AssemblyForms { cross_chunk: Some(1), heavy: Some(HeavySums::Blocks(n)) }));
+        }
         // the cost (wide), x, the gradient and the values (the root's values)
         // in one block of the test's own
         let values = asm.values();
@@ -2339,12 +2466,103 @@ where
             },
         });
     }
-    Ok(check.expect("a check per cross chunk"))
+    Ok(check.expect("a check per form"))
 }
 
 /// The larger of two errors, NaN when either is.
 fn worse_error(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
+/// The device assembly of `problem` at `x` on `dev`, timed with its timed
+/// sides in each form (for tuning [`heavy_sums_on`]): ms a call, the best of
+/// `runs` runs of `reps` calls after 3 calls of warm-up. The timed sides are
+/// those that sum by blocks, warps or split lists on a device of 256-thread
+/// blocks (on some device, whatever this one takes), and with `min_ips`
+/// also those of at least that many instances a slot. The forms:
+/// "auto" (the device's), "threads", "warps", "blocks32" to "blocks256"
+/// and "skip" (not summed, the other kernels alone: a form's side sums
+/// take its time less this). Also a line per timed side: its slots,
+/// instances, entries and live entries and the device's form.
+#[allow(clippy::too_many_arguments)]
+pub fn side_sum_timing<T, D>(
+    problem: &mut dyn crate::simple_lm::LmProblemInternals<T>,
+    x: &[T],
+    dev: &Arc<D>,
+    wide: Wide,
+    min_ips: Option<usize>,
+    reps: usize,
+    runs: usize,
+) -> (Vec<(String, f64)>, Vec<String>)
+where
+    T: crate::utils::Float + 'static,
+    D: Device,
+{
+    let mut ctx = crate::threads::Context::new();
+    problem.begin_with_context(&mut ctx);
+    let (mut cells, mut spans) = (Vec::new(), Vec::new());
+    problem.collect_hessian_cells(&mut cells, &mut ctx);
+    problem.collect_param_block_spans(&mut spans, &mut ctx);
+    let n = x.len();
+    let partition = crate::store::block_partition_from_spans(&spans, n);
+    let part = crate::simple_lm::partition_idx(&partition);
+    let hsym = arael_faer::bsc::SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| (cells[k].0 as usize, cells[k].1 as usize));
+    problem.update_params(x);
+    let root = problem.device_root().expect("the root has a device assembly");
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, AssemblyForms::default()).expect("lay the root out on the device");
+    let values = asm.values();
+    let nv = hsym.val_count();
+    let (at_cost, at_x) = (0, 8);
+    let at_g = at_x + n * values.bytes();
+    let at_h = at_g + n * values.bytes();
+    let mut work = dev.alloc(at_h + nv * values.bytes()).expect("allocate the targets");
+    let x64: Vec<f64> = x.iter().map(|v| v.to_f64().unwrap()).collect();
+    dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
+    let auto = asm.side_sums.clone();
+    let mut timed = Vec::new();
+    let mut shapes = Vec::new();
+    for (c, k) in asm.shape.constraints.iter().enumerate() {
+        for (i, &e) in k.sides.iter().enumerate() {
+            let (se, (live, sum)) = (asm.slots[e], auto[c][i]);
+            let (np, n) = (asm.shape.entities[e], asm.counts[c]);
+            let entries = np * (np + 1) / 2 + np;
+            let heavy = side_sum(n, se, entries, live, HeavySums::Blocks(THREADS)) != SideSum::Threads;
+            if heavy || min_ips.is_some_and(|m| se > 0 && live > 0 && n / se >= m) {
+                timed.push((c, i));
+                shapes.push(format!("C{c} side {i}: {se} slots, {n} instances, {entries} entries, {live} live, the device's {sum:?}"));
+            }
+        }
+    }
+    let mut forms: Vec<(String, Option<SideSum>)> = vec![("auto".into(), None), ("threads".into(), Some(SideSum::Threads)), ("warps".into(), Some(SideSum::Warps))];
+    forms.extend([32, 64, 128, THREADS].map(|t| (format!("blocks{t}"), Some(SideSum::Blocks { threads: t }))));
+    forms.push(("skip".into(), Some(SideSum::Skip)));
+    let mut times = Vec::new();
+    for (name, form) in forms {
+        asm.side_sums = auto.clone();
+        if let Some(f) = form {
+            for &(c, i) in &timed {
+                asm.side_sums[c][i].1 = f;
+            }
+        }
+        let call = |asm: &DeviceAssembly<T, D>| asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), nv, (&work, at_cost)).expect("assemble on the device");
+        let wait = || dev.read(&work, 0, &mut [0u8; 8]).expect("read the cost");
+        for _ in 0..3 {
+            call(&asm);
+        }
+        wait();
+        let mut best = f64::INFINITY;
+        for _ in 0..runs {
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                call(&asm);
+            }
+            wait();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3 / reps as f64);
+        }
+        times.push((name, best));
+    }
+    (times, shapes)
 }
 
 /// The device's values' largest difference from the host's, relative to
@@ -2925,11 +3143,12 @@ mod tests {
     #[test]
     fn split_only_long_warp_lists_with_few_blocks() {
         use SideSum::*;
+        let side_sum = |instances, slots, entries, live| super::side_sum(instances, slots, entries, live, HeavySums::Blocks(THREADS));
         assert_eq!(side_sum(0, 0, 152, 5), Threads);
         assert_eq!(side_sum(4096, 1, 152, 0), Threads);
         assert_eq!(side_sum(63, 1, 152, 5), Threads);
         assert_eq!(side_sum(64, 1, 152, 5), Warps);
-        assert_eq!(side_sum(4096, 1, 54, 54), Blocks);
+        assert_eq!(side_sum(4096, 1, 54, 54), Blocks { threads: 256 });
         assert_eq!(side_sum(8191, 2, 152, 5), Warps);
         assert_eq!(side_sum(8192, 2, 152, 5), Split { parts: 16 });
         assert_eq!(side_sum(8193, 2, 152, 5), Split { parts: 17 });
@@ -2943,6 +3162,71 @@ mod tests {
         assert_eq!(side_sum(798_249, 2, 152, 5), Split { parts: 1560 });
         assert_eq!(side_sum(u32::MAX as usize, 1, 54, 8), Split { parts: 16384 });
         assert_eq!(side_sum(u32::MAX as usize, 64, 54, 8), Split { parts: 256 });
+    }
+
+    /// AMD's heavy sides: blocks of a wavefront where the slots give every
+    /// SIMD (4 a CU) a block, larger where they do not, and on 8-byte
+    /// values a thread per live entry for sides of fewer than
+    /// THREADED_SIDE instances a slot once there are 8 x CUs x 64 threads.
+    /// The shapes are the camera sums of BAL's Ladybug-49 and -372 and the
+    /// pose sums of slam-bench's 1200-pose figure-eight on a 6-CU device.
+    #[test]
+    fn amd_sizes_heavy_blocks_by_slots_and_threads_wide_values_of_few_instances() {
+        use SideSum::*;
+        let wide = HeavySums::Sized { cus: 6, wide_values: true };
+        let narrow = HeavySums::Sized { cus: 6, wide_values: false };
+        for heavy in [wide, narrow] {
+            assert_eq!(side_sum(49 * 650, 49, 54, 54, heavy), Blocks { threads: 64 });
+            assert_eq!(side_sum(372 * 550, 372, 54, 54, heavy), Blocks { threads: 64 });
+            assert_eq!(side_sum(1200 * 180, 1200, 27, 27, heavy), Blocks { threads: 64 });
+            assert_eq!(side_sum(24 * 650, 24, 54, 54, heavy), Blocks { threads: 64 });
+            assert_eq!(side_sum(23 * 650, 23, 54, 54, heavy), Blocks { threads: 128 });
+            assert_eq!(side_sum(12 * 650, 12, 54, 54, heavy), Blocks { threads: 128 });
+            assert_eq!(side_sum(11 * 650, 11, 54, 54, heavy), Blocks { threads: 256 });
+            // below HEAVY_SIDE, and where warps pay, as on every device
+            assert_eq!(side_sum(96 * 63, 96, 54, 54, heavy), Threads);
+            assert_eq!(side_sum(16 * 4096, 16, 152, 5, heavy), Split { parts: 16 });
+            assert_eq!(side_sum(6 * 400, 6, 152, 5, heavy), Warps);
+        }
+        // the thread form: under THREADED_SIDE instances a slot, at least
+        // 8 x 6 x 64 = 3072 threads (slots x live entries)
+        assert_eq!(side_sum(96 * 96, 96, 54, 54, wide), Threads);
+        assert_eq!(side_sum(96 * 96, 96, 54, 54, narrow), Blocks { threads: 64 });
+        assert_eq!(side_sum(96 * 127, 96, 54, 54, wide), Threads);
+        assert_eq!(side_sum(96 * 128, 96, 54, 54, wide), Blocks { threads: 64 });
+        assert_eq!(side_sum(57 * 96, 57, 54, 54, wide), Threads);
+        assert_eq!(side_sum(56 * 96, 56, 54, 54, wide), Blocks { threads: 64 });
+        // fewer live entries take more slots for as many threads
+        assert_eq!(side_sum(113 * 96, 113, 54, 27, wide), Blocks { threads: 64 });
+        assert_eq!(side_sum(114 * 96, 114, 54, 27, wide), Threads);
+    }
+
+    /// AMD takes the sized blocks, 8-byte values (f64 or df32) the thread
+    /// form too; other vendors, and a device of unknown compute units, 256
+    /// threads a block.
+    #[test]
+    fn heavy_sums_follow_the_vendor() {
+        let amd = arael_gpu::Arch {
+            name: String::new(),
+            vendor: arael_gpu::Vendor::Amd,
+            target: "gfx90c".into(),
+            warp: 64,
+            shared_bytes: 65536,
+            multiprocessors: 6,
+            has_f64: true,
+            flushes_subnormals: false,
+            integrated: true,
+        };
+        assert_eq!(heavy_sums_on(&amd, Values::from(Wide::F64)), HeavySums::Sized { cus: 6, wide_values: true });
+        assert_eq!(heavy_sums_on(&amd, Values::from(Wide::Df32)), HeavySums::Sized { cus: 6, wide_values: true });
+        assert_eq!(heavy_sums_on(&amd, Values::f32(Wide::F64)), HeavySums::Sized { cus: 6, wide_values: false });
+        assert_eq!(heavy_sums_on(&arael_gpu::Arch { multiprocessors: 0, ..amd.clone() }, Values::from(Wide::F64)), HeavySums::Blocks(256));
+        for vendor in [arael_gpu::Vendor::Nvidia, arael_gpu::Vendor::Apple, arael_gpu::Vendor::Cpu] {
+            let arch = arael_gpu::Arch { vendor, ..amd.clone() };
+            for values in [Values::from(Wide::F64), Values::f32(Wide::Df32)] {
+                assert_eq!(heavy_sums_on(&arch, values), HeavySums::Blocks(256));
+            }
+        }
     }
 
     /// A pair's live entries leave out the parameters fixed in every entity

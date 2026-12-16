@@ -1970,6 +1970,80 @@ fn shared_cameras<T: Float>() -> Parts<T> {
     (cameras, points, observations)
 }
 
+/// The cameras' sums of [`consistent_scene_of`] scenes timed in each form
+/// on `device()` (`side_sum_timing`), to measure a device's heavy-side sums
+/// (`heavy_sums_on`). A line per scene: each form's side sums, ms a call
+/// (its assembly less the assembly without them), the device's form and
+/// the fastest. Run on the device alone:
+///
+/// ```text
+/// RUST_TEST_THREADS=1 cargo test --release --features gpu-hip,threads --test device_assembly -- --ignored side_sum_sweep --nocapture
+/// ```
+///
+/// `SWEEP_MODELS`: `f64,f32` (the default; f64 only on a device with f64);
+/// `SWEEP_IPS`: the observations a camera (default `96,192,384,768,1536`);
+/// `SWEEP_MAX`: the most observations a scene holds (default 300000);
+/// `SWEEP_MIN_IPS`: also time sides of at least this many observations a
+/// camera that take a thread per entry on the device.
+#[test]
+#[ignore]
+fn side_sum_sweep() {
+    use arael::__gpu::{Device, Wide};
+    let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let models = var("SWEEP_MODELS", "f64,f32");
+    let ipss: Vec<usize> = var("SWEEP_IPS", "96,192,384,768,1536").split(',').map(|v| v.parse().expect("SWEEP_IPS")).collect();
+    let max: usize = var("SWEEP_MAX", "300000").parse().expect("SWEEP_MAX");
+    let min_ips: Option<usize> = std::env::var("SWEEP_MIN_IPS").ok().map(|v| v.parse().expect("SWEEP_MIN_IPS"));
+    let dev = device();
+    let wide = if dev.arch().has_f64 { Wide::F64 } else { Wide::Df32 };
+    println!("side sums, ms a call, on {} ({}, {} multiprocessors, warp {})", dev.arch().name, dev.arch().target, dev.arch().multiprocessors, dev.arch().warp);
+    for model in models.split(',') {
+        if model == "f64" && !checks_f64("side_sum_sweep") {
+            continue;
+        }
+        for &ips in &ipss {
+            for nc in [12usize, 24, 48, 96, 192, 384, 768, 1536] {
+                if nc * ips > max {
+                    continue;
+                }
+                let np = ((nc * ips) as f64 / 3.5).round() as usize;
+                let ((times, sides), obs) = match model {
+                    "f64" => {
+                        let (cameras, points, observations) = consistent_scene_of::<f64>(nc, np, 17);
+                        let obs = observations.len();
+                        let mut s = Scene { cameras, points, observations };
+                        let mut x = Vec::new();
+                        s.serialize(&mut x);
+                        (arael::__gpu::side_sum_timing(&mut s, &x, &dev, wide, min_ips, 10, 5), obs)
+                    }
+                    "f32" => {
+                        let (cameras, points, observations) = consistent_scene_of::<f32>(nc, np, 17);
+                        let obs = observations.len();
+                        let mut s = SceneF { cameras, points, observations };
+                        let mut x = Vec::new();
+                        s.serialize(&mut x);
+                        (arael::__gpu::side_sum_timing(&mut s, &x, &dev, wide, min_ips, 10, 5), obs)
+                    }
+                    other => panic!("SWEEP_MODELS: f64 or f32, not {other}"),
+                };
+                let skip = times.iter().find(|(n, _)| n == "skip").expect("the skipped form").1;
+                let sums: Vec<(&str, f64)> = times.iter().filter(|(n, _)| n != "skip").map(|(n, ms)| (n.as_str(), ms - skip)).collect();
+                let best = sums.iter().skip(1).min_by(|a, b| a.1.total_cmp(&b.1)).expect("a form");
+                let auto = sums[0].1;
+                let row: Vec<String> = sums.iter().map(|(n, ms)| format!("{n} {ms:.4}")).collect();
+                println!(
+                    "{model} cameras {nc} observations {obs} ({} a camera): {} | fastest {} (the device's x{:.2}) | {}",
+                    obs / nc,
+                    row.join(" "),
+                    best.0,
+                    auto / best.1,
+                    sides.join("; ")
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn shared_camera_stripes_assemble_like_the_host() {
     cameras_of_many_observations_assemble(shared_cameras::<f32>, shared_cameras::<f64>, "striped camera sums");
