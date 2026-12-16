@@ -34,9 +34,10 @@ struct Sensor<T: Float> {
 }
 
 #[arael::model]
-#[arael(constraint(hb, { [gain.factor - 1.0] }))]
+#[arael(constraint(hb, { [branch(gain.limit - gain.factor, gain.factor - 1.0, 0.0)] }))]
 struct Gain<T: Float> {
     factor: Param<T>,
+    limit: T,
     hb: SelfBlock<Gain<T>, T>,
 }
 
@@ -51,8 +52,9 @@ struct Channel<T: Float> {
 #[arael::model]
 #[arael(constraint([left, right, parent.joint],
     parent = channel, parent.parent = sensor, guard = self.enabled, {
-    [level.value.x * channel.gain.factor + sensor.offset + sensor.coefficients[0] - reading.y,
-     channel.gain.factor * level.value.y - sensor.drift * reading.y]
+    let factor = branch(channel.gain.limit - channel.gain.factor, channel.gain.factor, 1.0);
+    [level.value.x * factor + sensor.offset + sensor.coefficients[0] - reading.y,
+     factor * level.value.y - sensor.drift * reading.y]
 }))]
 struct Reading<T: Float> {
     #[arael(ref = root.levels)]
@@ -96,10 +98,12 @@ fn tables<T: Float>() -> Tables<T> {
     }
     let a = gains.push(Gain {
         factor: Param::new(f(1.2)),
+        limit: f(10.0),
         hb: SelfBlock::new(),
     });
     let b = gains.push(Gain {
         factor: Param::new(f(0.9)),
+        limit: f(10.0),
         hb: SelfBlock::new(),
     });
     for (i, gain) in [b, a].into_iter().enumerate() {
@@ -378,8 +382,8 @@ fn diagonal_fault(device: Option<GpuDevice>, opts: Opts) {
     use arael::simple_lm::{DiagonalFault, SolveFailureKind};
 
     let mut m = build();
-    // The drift is public scalar 8 but physical scalar 0. Its prior
-    // and all its measurements have zero derivative in this instance.
+    // The initial host check sees zero derivatives in the drift's
+    // prior and all its measurements.
     m.sensors[0].weight = 0.0;
     for r in &mut m.sensors[0].channels[0].readings {
         r.y = 0.0;
@@ -482,6 +486,39 @@ fn gpus() -> Vec<GpuDevice> {
         #[cfg(gpu_metal)]
         GpuDevice::metal(0),
     ]
+}
+
+/// The gains are public scalars 11 and 12, but grouping puts 12 first.
+/// With zero initial levels only the priors drive the gains' first step.
+/// They cross their limits after that step, when the device checks the
+/// diagonal itself.
+#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
+#[test]
+fn the_first_bad_diagonal_is_chosen_in_public_order() {
+    use arael::simple_lm::{DiagonalFault, GpuWork, SolveFailureKind};
+
+    for gpu in std::iter::once(None).chain(gpus().into_iter().map(Some)) {
+        for grouping in [SchurGrouping::Off, SchurGrouping::Auto] {
+            for (limits, param) in [([0.95, 10.0], 11), ([10.0, 0.95], 12), ([0.95, 0.95], 11)] {
+                let mut m = build_f32();
+                for level in m.levels.iter_mut() {
+                    level.value.value = vect2::new(0.0, 0.0);
+                }
+                for (gain, limit) in m.gains.iter_mut().zip(limits) {
+                    gain.factor.value = 0.9;
+                    gain.limit = limit;
+                }
+                let mut solver = SparseFaer::from_options(&options(grouping).with_gpu(gpu.clone()));
+                let error = m.solve_with(&mut solver, &LmConfig::default()).unwrap_err();
+                let state = error.partial.unwrap();
+                assert_eq!(state.gpu.as_ref().map(|g| &g.work), gpu.as_ref().map(|_| &GpuWork::Loop));
+                assert_eq!(solver.plan().unwrap().grouped_pairs, if grouping == SchurGrouping::Auto { 2 } else { 0 });
+                assert_eq!((state.iterations, state.accepted_iterations), (1, 1));
+                assert_eq!(error.kind, SolveFailureKind::DegenerateDiagonal { param, fault: DiagonalFault::Zero },
+                    "{gpu:?} {grouping:?} {limits:?}");
+            }
+        }
+    }
 }
 
 /// The f32 twin on each device, assembled there: grouped solves, with and

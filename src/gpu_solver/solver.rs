@@ -13,7 +13,7 @@ use arael_gpu::{Arch, Device, GpuCg, GpuCgParams, GpuError, GpuFactor, GpuPrecis
 use super::{GpuSolver, Method, SolveStats, narrow, resident_attempt};
 use crate::device::DeviceRoot;
 use crate::device::DeviceAssembly;
-use crate::simple_lm::{DeviceFailure, GpuSolve, LmProblemInternals, ResidentAttempt};
+use crate::simple_lm::{DeviceFailure, DiagonalFault, GpuSolve, LmProblemInternals, ResidentAttempt};
 
 /// What solves the system, the reduction and the route on one [`Device`].
 /// In the order they are dropped: a graph before the blocks it records (the
@@ -205,6 +205,30 @@ fn read_values<D: Device>(
         (b, h) = (bt, ht);
     }
     Ok(())
+}
+
+/// The device found the first fault in solver order. Only later entries
+/// with a smaller public index can precede it in the model. Read the
+/// span containing those entries once, only on a failed linearization.
+#[cold]
+fn first_public_fault<'a>(
+    to_public: &[u32],
+    (index, fault): (usize, DiagonalFault),
+    has_floor: bool,
+    read: impl FnOnce(std::ops::Range<usize>) -> Result<&'a [f64], DeviceFailure>,
+) -> Result<(usize, DiagonalFault), DeviceFailure> {
+    let mut first = (to_public[index], fault);
+    let mut candidates = (index + 1..to_public.len()).filter(|&j| to_public[j] < first.0);
+    if let Some(lo) = candidates.next() {
+        let hi = candidates.next_back().unwrap_or(lo) + 1;
+        let diagonal = read(lo..hi)?;
+        for (&p, &d) in to_public[lo..hi].iter().zip(diagonal) {
+            if p < first.0 && let Some(f) = DiagonalFault::check(d, has_floor) {
+                first = (p, f);
+            }
+        }
+    }
+    Ok((first.0 as usize, first.1))
 }
 
 /// An accepted trial point becomes the parameters: the reference rotations
@@ -483,7 +507,9 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             pack(&mut r.host, damp, r.grouping.as_deref());
             on_device(r.vec.write_damping(&r.host[..n], &r.host[n..]), "upload of the diagonal and the damping scale")?;
         }
-        let (stats, _) = self.attempt(lambda)?;
+        // The caller supplied the diagonal. No device linearization
+        // populated the fault slot for this attempt.
+        let (stats, _) = self.attempt(lambda, false)?;
         if stats.is_some() {
             let values = self.values();
             let gs = self.schur.as_ref().expect("a device route has its reduction");
@@ -551,8 +577,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
     /// With a factor, one captured graph and one wait. With conjugate
     /// gradients, a graph up to the iterations' start, the iterations (a
     /// wait a round, [`GpuCg::run`]), a graph after them, and the wait for
-    /// the result.
-    fn attempt(&mut self, lambda: f64) -> Result<(Option<SolveStats>, ResidentAttempt), DeviceFailure> {
+    /// the result. A grouped diagonal fault can require one extra read.
+    fn attempt(&mut self, lambda: f64, resident: bool) -> Result<(Option<SolveStats>, ResidentAttempt), DeviceFailure> {
         let dev = self.dev.clone();
         let _scope = Scope::new(&*dev, "attempt");
         let timed = self.timed;
@@ -615,8 +641,15 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         // the read above waited for the attempt, and for the linearization
         // queued before it
         let mut attempt = resident_attempt(solved.is_some(), &Scalars::from_values(&values));
-        if let (Some(layout), Some((i, _))) = (&r.grouping, &mut attempt.fault) {
-            *i = layout.to_public()[*i] as usize;
+        if let (Some(layout), Some(fault)) = (&r.grouping, &mut attempt.fault) && resident {
+            *fault = first_public_fault(layout.to_public(), *fault, r.floor.is_some(), |range| {
+                let (block, offset) = vec.diag();
+                let values = vec.values();
+                let at = offset + range.start * values.bytes();
+                let read = read_values(&*dev, &[(block, at, range.len(), values)], &mut r.bytes, &mut r.host);
+                on_device(read, "read of the undamped diagonal")?;
+                Ok(&r.host)
+            })?;
         }
         self.collect(true)?;
         Ok((solved, attempt))
@@ -680,6 +713,41 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
 mod tests {
     use super::*;
     use arael_faer::schur::schur_symbolic;
+
+    #[test]
+    fn a_fault_already_first_in_public_order_needs_no_read() {
+        let fault = first_public_fault(&[1, 0, 2, 3], (1, DiagonalFault::Nan), false, |_| panic!("unexpected read"));
+        assert_eq!(fault.unwrap(), (0, DiagonalFault::Nan));
+    }
+
+    #[test]
+    fn a_grouped_fault_reads_only_the_candidate_span_and_keeps_the_winning_kind() {
+        use DiagonalFault::*;
+        // The device found public scalar 5 first. The span of possible
+        // earlier faults also contains scalar 7, which cannot win.
+        let order = [0, 5, 6, 3, 7, 1, 2, 4, 8];
+        let scan = |diagonal: &[f64], floor| {
+            first_public_fault(&order, (1, Negative), floor, |range| {
+                assert_eq!(range, 3..8);
+                Ok(diagonal)
+            }).unwrap()
+        };
+        let diagonal = [f64::NAN, 1.0, 0.0, -1.0, 2.0];
+        assert_eq!(scan(&diagonal, false), (1, Zero));
+        assert_eq!(scan(&diagonal, true), (2, Negative));
+        assert_eq!(scan(&[f64::NAN, 1.0, 0.0, 1.0, 2.0], true), (3, Nan));
+        assert_eq!(scan(&[1.0, f64::NAN, 0.0, 1.0, 2.0], true), (5, Negative));
+    }
+
+    #[test]
+    fn a_failed_diagonal_read_is_reported() {
+        let error = DeviceFailure { operation: "read", message: "failed".into() };
+        let fault = first_public_fault(&[1, 0], (0, DiagonalFault::Zero), false, |range| {
+            assert_eq!(range, 1..2);
+            Err(error.clone())
+        });
+        assert_eq!(fault, Err(error));
+    }
 
     fn discrete() -> Arch {
         Arch {

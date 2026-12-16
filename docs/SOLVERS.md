@@ -531,9 +531,8 @@ With all four counts 0 the matrix is finite and not positive definite
 at this damping; the next attempt damps more. A non-zero count means
 the model produces non-finite values: fix the model.
 
-A zero, negative or NaN diagonal is not logged here: it fails the solve
-with `SolveFailureKind::DegenerateDiagonal { param, fault }`, which
-names the parameter.
+A negative or NaN diagonal, or a zero without a damping floor, ends
+the solve with `SolveFailureKind::DegenerateDiagonal { param, fault }`.
 
 `cargo run --release --example slam_demo` prints a trace of a solve
 that converges: the cost drops on most iterations, lambda rises on an
@@ -709,12 +708,13 @@ factorization, an illegal marginalization, or a backend compiled out
 (`SolverUnavailable`). When it strikes on the first assembly nothing ran:
 `partial` is `None` and the model's parameters are untouched.
 
-`DegenerateDiagonal` means a parameter's Gauss-Newton Hessian diagonal
-went bad at the current iterate: `Nan` and `Negative` mean the assembly
-is poisoned (the diagonal is a sum of squares, so neither can happen in
-healthy arithmetic); `Zero` means no constraint curvature reaches the
-parameter -- see `LmConfig::min_diagonal` for damping through the
-transient case.
+`DegenerateDiagonal` reports the first bad Gauss-Newton Hessian
+diagonal in the model's parameter order. If several entries fail,
+`param` is the lowest failing scalar index and `fault` describes
+that entry, including when Schur grouping reorders the system.
+`Nan` and `Negative` indicate invalid assembly because the diagonal
+is a sum of squares. `Zero` means no constraint curvature reaches the
+parameter. Setting `LmConfig::min_diagonal` permits zero entries.
 
 `NanCost` means the cost was NaN while every diagonal entry was good: a
 residual or its loss evaluated to NaN. No step can be compared with it,
