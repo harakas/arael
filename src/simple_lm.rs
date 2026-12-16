@@ -9082,7 +9082,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             grouping_report = report;
             if let Some(layout) = layout {
                 partition = pattern.col_part().iter().map(|&p| p as usize).collect();
-                eliminated = (layout.groups()..pattern.nblk_cols()).collect();
+                eliminated = (0..pattern.nblk_cols() - layout.groups()).collect();
                 self.grouping = Some(Arc::new(layout));
             }
             pattern
