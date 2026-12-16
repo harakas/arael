@@ -146,8 +146,9 @@ couple to the same nonempty set of eliminated blocks. The solver
 checks the actual Hessian before combining any pair.
 
 Grouping requires forced Schur, automatic ordering and direct
-factorization without mixed precision. With `SchurPolicy::Auto`,
-the solver skips the search even if it later chooses Schur.
+factorization, with or without [mixed precision](#mixed-precision).
+With `SchurPolicy::Auto`, the solver skips the search even if it later
+chooses Schur.
 
 - `schur_grouping_max_width` limits the sum of the two live widths.
   The default is 8. One oversized pair keeps the whole layout

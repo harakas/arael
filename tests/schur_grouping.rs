@@ -9,13 +9,14 @@ use arael::simple_lm::{
     SchurGrouping, SchurPolicy, SolveOrdering, SolverReport, SparseFaer, SparseFaerOptions,
 };
 use arael::simple_lm::{SchurGroupingStatus, SchurPlan};
-use arael::vect::{vect2d, vectd};
+use arael::utils::Float;
+use arael::vect::{vect, vect2};
 
 #[arael::model]
 #[arael(constraint(hb, { [level.value.x - 1.0, level.value.y + 0.4] }))]
-struct Level {
-    value: Param<vect2d>,
-    hb: SelfBlock<Level>,
+struct Level<T: Float> {
+    value: Param<vect2<T>>,
+    hb: SelfBlock<Level<T>, T>,
 }
 
 #[arael::model]
@@ -23,28 +24,28 @@ struct Level {
     let c = sensor.coefficients;
     [sensor.offset - 0.3, (sensor.drift - 0.1) * sensor.weight, c[0], c[1], c[2], c[3], c[4], c[5]]
 }))]
-struct Sensor {
-    offset: Param<f64>,
-    drift: Param<f64>,
-    coefficients: Param<vectd<6>>,
-    weight: f64,
-    channels: Vec<Channel>,
-    hb: VarSelfBlock<Sensor>,
+struct Sensor<T: Float> {
+    offset: Param<T>,
+    drift: Param<T>,
+    coefficients: Param<vect<T, 6>>,
+    weight: T,
+    channels: Vec<Channel<T>>,
+    hb: VarSelfBlock<Sensor<T>, T>,
 }
 
 #[arael::model]
 #[arael(constraint(hb, { [gain.factor - 1.0] }))]
-struct Gain {
-    factor: Param<f64>,
-    hb: SelfBlock<Gain>,
+struct Gain<T: Float> {
+    factor: Param<T>,
+    hb: SelfBlock<Gain<T>, T>,
 }
 
 #[arael::model]
-struct Channel {
+struct Channel<T: Float> {
     #[arael(ref = root.gains)]
-    gain: Ref<Gain>,
-    readings: Vec<Reading>,
-    joint: VarCrossBlock<Gain, Sensor>,
+    gain: Ref<Gain<T>>,
+    readings: Vec<Reading<T>>,
+    joint: VarCrossBlock<Gain<T>, Sensor<T>, T>,
 }
 
 #[arael::model]
@@ -53,55 +54,65 @@ struct Channel {
     [level.value.x * channel.gain.factor + sensor.offset + sensor.coefficients[0] - reading.y,
      channel.gain.factor * level.value.y - sensor.drift * reading.y]
 }))]
-struct Reading {
+struct Reading<T: Float> {
     #[arael(ref = root.levels)]
-    level: Ref<Level>,
-    y: f64,
+    level: Ref<Level<T>>,
+    y: T,
     enabled: bool,
-    left: VarCrossBlock<Level, Sensor>,
-    right: CrossBlock<Gain, Level>,
+    left: VarCrossBlock<Level<T>, Sensor<T>, T>,
+    right: CrossBlock<Gain<T>, Level<T>, T>,
 }
 
 #[arael::model]
 #[arael(root, marginalize(levels))]
 struct Calibration {
-    levels: refs::Vec<Level>,
-    sensors: refs::Vec<Sensor>,
-    gains: refs::Vec<Gain>,
+    levels: refs::Vec<Level<f64>>,
+    sensors: refs::Vec<Sensor<f64>>,
+    gains: refs::Vec<Gain<f64>>,
 }
 
-fn build() -> Calibration {
-    let mut m = Calibration {
-        levels: refs::Vec::new(),
-        sensors: refs::Vec::new(),
-        gains: refs::Vec::new(),
-    };
+/// [`Calibration`] in f32: on a GPU it assembles on the device, Metal's
+/// included.
+#[arael::model]
+#[arael(root, f32, marginalize(levels))]
+struct CalibrationF {
+    levels: refs::Vec<Level<f32>>,
+    sensors: refs::Vec<Sensor<f32>>,
+    gains: refs::Vec<Gain<f32>>,
+}
+
+/// The calibration's tables: four levels, two gains, two sensors of one
+/// and two channels, each channel reading every level.
+type Tables<T> = (refs::Vec<Level<T>>, refs::Vec<Sensor<T>>, refs::Vec<Gain<T>>);
+
+fn tables<T: Float>() -> Tables<T> {
+    let f = |v: f64| T::from(v).unwrap();
+    let (mut levels, mut sensors, mut gains) = (refs::Vec::new(), refs::Vec::new(), refs::Vec::new());
     for i in 0..4 {
-        m.levels.push(Level {
-            value: Param::new(vect2d::new(1.0 + i as f64, 0.2 * i as f64)),
+        levels.push(Level {
+            value: Param::new(vect2::new(f(1.0 + i as f64), f(0.2 * i as f64))),
             hb: SelfBlock::new(),
         });
     }
-    let a = m.gains.push(Gain {
-        factor: Param::new(1.2),
+    let a = gains.push(Gain {
+        factor: Param::new(f(1.2)),
         hb: SelfBlock::new(),
     });
-    let b = m.gains.push(Gain {
-        factor: Param::new(0.9),
+    let b = gains.push(Gain {
+        factor: Param::new(f(0.9)),
         hb: SelfBlock::new(),
     });
     for (i, gain) in [b, a].into_iter().enumerate() {
-        let mut offset = Param::new(0.1);
+        let mut offset = Param::new(f(0.1));
         offset.optimize = i != 0;
         let mut channels = Vec::new();
         for j in 0..=i {
-            let readings = m
-                .levels
+            let readings = levels
                 .iter_refs()
                 .enumerate()
                 .map(|(k, (level, _))| Reading {
                     level,
-                    y: (i + j + k) as f64 + 0.1,
+                    y: f((i + j + k) as f64 + 0.1),
                     enabled: true,
                     left: VarCrossBlock::new(),
                     right: CrossBlock::new(),
@@ -113,18 +124,29 @@ fn build() -> Calibration {
                 joint: VarCrossBlock::new(),
             });
         }
-        let mut coefficients = Param::new(vectd::new([0.0; 6]));
+        let mut coefficients = Param::new(vect::new([f(0.0); 6]));
         coefficients.optimize = false;
-        m.sensors.push(Sensor {
+        sensors.push(Sensor {
             offset,
-            drift: Param::new(0.4),
+            drift: Param::new(f(0.4)),
             coefficients,
-            weight: 1.0,
+            weight: f(1.0),
             channels,
             hb: VarSelfBlock::new(),
         });
     }
-    m
+    (levels, sensors, gains)
+}
+
+fn build() -> Calibration {
+    let (levels, sensors, gains) = tables();
+    Calibration { levels, sensors, gains }
+}
+
+#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
+fn build_f32() -> CalibrationF {
+    let (levels, sensors, gains) = tables();
+    CalibrationF { levels, sensors, gains }
 }
 
 fn options(grouping: SchurGrouping) -> SparseFaerOptions {
@@ -133,6 +155,15 @@ fn options(grouping: SchurGrouping) -> SparseFaerOptions {
         .with_envelope_schur(EnvelopeMode::Never)
         .with_schur_grouping(grouping)
 }
+
+/// [`options`] under mixed precision: an f32 factor whose steps are
+/// refined, the only direct route of an f64 model on Metal.
+fn mixed(grouping: SchurGrouping) -> SparseFaerOptions {
+    options(grouping).with_mixed_precision(Some(Default::default()))
+}
+
+/// [`options`] or [`mixed`].
+type Opts = fn(SchurGrouping) -> SparseFaerOptions;
 
 fn close(a: &[f64], b: &[f64]) {
     assert_eq!(a.len(), b.len());
@@ -199,11 +230,7 @@ fn the_report_distinguishes_skipped_search_and_rejection() {
         (options(SchurGrouping::Off), true, Off),
         (auto().with_policy(SchurPolicy::default()), true, AutomaticPolicy),
         (auto().with_policy(SchurPolicy::Never), false, NoReduction),
-        (
-            auto().with_mixed_precision(Some(Default::default())),
-            true,
-            MixedPrecision,
-        ),
+        (mixed(SchurGrouping::Auto), true, Grouped),
         (auto().with_ordering(SolveOrdering::Natural), true, ExplicitOrdering),
         (auto().with_iterative_schur(Default::default()), true, Iterative),
         (auto().with_schur_grouping_max_width(2), true, WidthLimit),
@@ -282,7 +309,7 @@ fn original_marginalization_errors_survive_a_candidate() {
     assert_eq!(error(SchurGrouping::Auto), original);
 }
 
-fn diagonal_fault(device: Option<GpuDevice>) {
+fn diagonal_fault(device: Option<GpuDevice>, opts: Opts) {
     use arael::simple_lm::{DiagonalFault, SolveFailureKind};
 
     let mut m = build();
@@ -294,7 +321,7 @@ fn diagonal_fault(device: Option<GpuDevice>) {
     }
     let mut x = Vec::new();
     m.serialize(&mut x);
-    let opts = options(SchurGrouping::Auto).with_gpu(device);
+    let opts = opts(SchurGrouping::Auto).with_gpu(device);
     let mut solver = SparseFaer::from_options(&opts);
     let e = arael::simple_lm::lm_solve(&x, &mut solver, &mut m, &LmConfig::default()).unwrap_err();
     assert_eq!(solver.plan().unwrap().grouped_pairs, 2);
@@ -307,8 +334,9 @@ fn diagonal_fault(device: Option<GpuDevice>) {
     );
 }
 
-fn session(device: Option<GpuDevice>) {
-    let opts = options(SchurGrouping::Auto).with_gpu(device.clone());
+fn session(device: Option<GpuDevice>, opts: Opts) {
+    let reference_opts = opts(SchurGrouping::Off);
+    let opts = opts(SchurGrouping::Auto).with_gpu(device.clone());
     let mut session = LmSession::new(SparseFaer::from_options(&opts));
     let cfg = LmConfig::well_conditioned().with_max_iters(5).with_num_threads(3);
     for pass in 0..4 {
@@ -328,9 +356,7 @@ fn session(device: Option<GpuDevice>) {
         if pass >= 2 {
             session.invalidate();
         }
-        let expected = reference
-            .solve_with(&mut SparseFaer::from_options(&options(SchurGrouping::Off)), &cfg)
-            .unwrap();
+        let expected = reference.solve_with(&mut SparseFaer::from_options(&reference_opts), &cfg).unwrap();
         let r = session.solve(&mut m, &cfg).unwrap();
         let Some(SolverReport::Schur(plan)) = r.solver else {
             panic!("no Schur report")
@@ -344,8 +370,15 @@ fn session(device: Option<GpuDevice>) {
                 _ => SchurGroupingStatus::Grouped,
             }
         );
-        if device.is_some() {
-            assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Loop);
+        // the loop on a device of f64; on Metal the f64 model assembles on
+        // the host and the device takes the damped solves
+        if let Some(d) = &device {
+            let work = r.gpu.unwrap().work;
+            if d.has_f64() {
+                assert_eq!(work, arael::simple_lm::GpuWork::Loop);
+            } else {
+                assert!(matches!(work, arael::simple_lm::GpuWork::Solves(_)), "{work:?}");
+            }
         }
         close(&expected.x, &r.x);
         close(&[expected.end_cost], &[r.end_cost]);
@@ -354,40 +387,87 @@ fn session(device: Option<GpuDevice>) {
 
 #[test]
 fn session_reuses_pairs_and_rechecks_after_invalidation() {
-    session(None);
-    diagonal_fault(None);
+    session(None, options);
+    diagonal_fault(None, options);
 }
 
-#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip"))]
+/// Grouping under mixed precision ([`mixed`]): the f32 factor's refined
+/// steps under damping retries, a warm session across invalidations and a
+/// diagonal fault in public order match the ungrouped solve's.
 #[test]
-fn device_assembly_and_host_assembly_use_the_same_pairs() {
-    let expected = linearizations(&options(SchurGrouping::Off), 0);
-    for device in [
+fn grouped_pairs_refine_as_ungrouped_ones_under_mixed_precision() {
+    close(&linearizations(&mixed(SchurGrouping::Off), 0), &linearizations(&mixed(SchurGrouping::Auto), 2));
+    let (plan, step) = wide_solve(true, &mixed(SchurGrouping::Auto).with_schur_grouping_max_width(9));
+    assert_eq!(plan.grouped_pairs, 2);
+    close(&step, &wide_solve(true, &mixed(SchurGrouping::Off)).1);
+    session(None, mixed);
+    diagonal_fault(None, mixed);
+}
+
+/// Every device compiled in.
+#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
+fn gpus() -> Vec<GpuDevice> {
+    vec![
         #[cfg(feature = "gpu-cpu")]
         GpuDevice::cpu(),
         #[cfg(feature = "gpu-cuda")]
         GpuDevice::cuda(0),
         #[cfg(feature = "gpu-hip")]
         GpuDevice::hip(0),
-    ] {
-        let wide = options(SchurGrouping::Auto)
-            .with_schur_grouping_max_width(9)
-            .with_schur_grouping_l2_factor(0.0)
-            .with_gpu(Some(device.clone()));
-        let (plan, step) = wide_solve(true, &wide);
-        assert_eq!(plan.grouped_pairs, 2);
-        close(&step, &wide_solve(true, &options(SchurGrouping::Off)).1);
-        if device.backend() == arael::simple_lm::GpuBackend::Cuda {
-            let (declined, _) = wide_solve(true, &wide.with_schur_grouping_l2_factor(1.0));
-            assert_eq!(declined.grouping.status, SchurGroupingStatus::Cache);
+        #[cfg(gpu_metal)]
+        GpuDevice::metal(0),
+    ]
+}
+
+/// The f32 twin on each device, assembled there: grouped solves, with and
+/// without mixed precision, end where the ungrouped ones do.
+#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
+#[test]
+fn f32_grouped_solves_on_each_device_end_where_ungrouped_ones_do() {
+    for device in gpus() {
+        for opts in [options as Opts, mixed] {
+            let solve = |grouping| {
+                let mut solver = SparseFaer::<f32>::from_options(&opts(grouping).with_gpu(Some(device.clone())));
+                let r = build_f32().solve_with(&mut solver, &LmConfig::well_conditioned().with_max_iters(5)).unwrap();
+                assert_eq!(r.gpu.as_ref().unwrap().work, arael::simple_lm::GpuWork::Loop, "{:?}", device.backend());
+                (solver.plan().unwrap().grouped_pairs, r)
+            };
+            let ((off, a), (on, b)) = (solve(SchurGrouping::Off), solve(SchurGrouping::Auto));
+            assert_eq!((off, on), (0, 2), "{:?}", device.backend());
+            for (k, (&x, &y)) in a.x.iter().zip(&b.x).enumerate() {
+                assert!((x - y).abs() <= 1e-4 * (1.0 + x.abs()), "{:?} index {k}: {x} vs {y}", device.backend());
+            }
+            assert!((a.end_cost - b.end_cost).abs() <= 1e-4 * (1.0 + a.end_cost.abs()), "{:?}", device.backend());
         }
-        for assembly in [false, true] {
-            let opts = options(SchurGrouping::Auto)
-                .with_gpu(Some(device.clone()))
-                .with_gpu_assembly(assembly);
-            close(&expected, &linearizations(&opts, 2));
+    }
+}
+
+/// Each device with and without mixed precision: Metal factors in f32, so
+/// an f64 solve on it takes [`mixed`] only.
+#[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
+#[test]
+fn device_assembly_and_host_assembly_use_the_same_pairs() {
+    for device in gpus() {
+        let modes: &[Opts] = if device.has_f64() { &[options, mixed] } else { &[mixed] };
+        for &opts in modes {
+            let expected = linearizations(&opts(SchurGrouping::Off), 0);
+            let wide = opts(SchurGrouping::Auto)
+                .with_schur_grouping_max_width(9)
+                .with_schur_grouping_l2_factor(0.0)
+                .with_gpu(Some(device.clone()));
+            let (plan, step) = wide_solve(true, &wide);
+            assert_eq!(plan.grouped_pairs, 2);
+            close(&step, &wide_solve(true, &opts(SchurGrouping::Off)).1);
+            if device.backend() == arael::simple_lm::GpuBackend::Cuda {
+                let (declined, _) = wide_solve(true, &wide.with_schur_grouping_l2_factor(1.0));
+                assert_eq!(declined.grouping.status, SchurGroupingStatus::Cache);
+            }
+            for assembly in [false, true] {
+                let o = opts(SchurGrouping::Auto).with_gpu(Some(device.clone())).with_gpu_assembly(assembly);
+                close(&expected, &linearizations(&o, 2));
+            }
+            diagonal_fault(Some(device.clone()), opts);
+            session(Some(device.clone()), opts);
         }
-        diagonal_fault(Some(device.clone()));
-        session(Some(device));
     }
 }

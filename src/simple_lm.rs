@@ -7800,8 +7800,6 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             Some(Reason::Iterative)
         } else if !matches!(self.ordering, SolveOrdering::Auto) {
             Some(Reason::ExplicitOrdering)
-        } else if self.sn_num.mixed.is_some() {
-            Some(Reason::MixedPrecision)
         } else {
             None
         }

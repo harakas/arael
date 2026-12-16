@@ -33,7 +33,8 @@ pub enum SchurGroupingStatus {
     Iterative = 4,
     /// Explicit ordering.
     ExplicitOrdering = 5,
-    /// Mixed precision requested.
+    /// Not reported: grouping runs under mixed precision. The code stays
+    /// so that the C, C++, Python and WebAssembly values keep their numbers.
     MixedPrecision = 6,
     /// Fewer than two kept blocks.
     TooFewKept = 7,
