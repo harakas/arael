@@ -1,7 +1,18 @@
-//! The striped CUDA reduction against the one-thread-per-entry reduction.
-#![cfg(feature = "cuda")]
+//! The striped reduction of long entity lists against the
+//! one-thread-per-entry reduction. On CUDA (feature `cuda`), else on HIP
+//! (`hip`), else on Metal (`metal`), else on the CPU device (`cpu`).
+#![cfg(any(feature = "cuda", feature = "hip", feature = "cpu", all(feature = "metal", target_vendor = "apple")))]
 
-use arael_gpu::{ASSEMBLY, Arg, Device, ENTRY_CHUNK, FIXED, Launch, TILE_STORE, Values, WIDE, Wide, cuda::CudaDevice};
+use arael_gpu::{ASSEMBLY, Arg, Device, ENTRY_CHUNK, FIXED, Launch, TILE_STORE, Values, WIDE, Wide};
+
+#[cfg(feature = "cuda")]
+type Dev = arael_gpu::cuda::CudaDevice;
+#[cfg(all(feature = "hip", not(feature = "cuda")))]
+type Dev = arael_gpu::hip::HipDevice;
+#[cfg(all(feature = "metal", target_vendor = "apple", not(any(feature = "cuda", feature = "hip"))))]
+type Dev = arael_gpu::metal::MetalDevice;
+#[cfg(all(feature = "cpu", not(any(feature = "cuda", feature = "hip", all(feature = "metal", target_vendor = "apple")))))]
+type Dev = arael_gpu::cpu::CpuDevice;
 
 const REFERENCE: &str = r#"
 KERNEL_THREADS(256) void k_reference(GLOBAL const F* rec, GLOBAL const u32* off, GLOBAL const u32* inst,
@@ -13,7 +24,7 @@ KERNEL_THREADS(256) void k_reference(GLOBAL const F* rec, GLOBAL const u32* off,
 
 #[test]
 fn striped_sums_preserve_empty_slots_fixed_entries_and_other_writers() {
-    let dev = CudaDevice::new(0).unwrap();
+    let dev = Dev::new(0).unwrap();
     let source = format!("{WIDE}\n{ASSEMBLY}\n{REFERENCE}");
     let upload = |bytes: &[u8]| {
         let mut block = dev.alloc(bytes.len()).unwrap();
@@ -34,7 +45,13 @@ fn striped_sums_preserve_empty_slots_fixed_entries_and_other_writers() {
     let slots = 3;
     let width = 3;
     let parts = 37;
-    for (scalar, v) in [("float", Values::f32(Wide::F64)), ("double", Wide::F64.into())] {
+    // without f64 (Metal) the f32 values with df32, its wide scalar
+    let routes: Vec<(&str, Values)> = if dev.arch().has_f64 {
+        vec![("float", Values::f32(Wide::F64)), ("double", Wide::F64.into())]
+    } else {
+        vec![("float", Values::f32(Wide::Df32))]
+    };
+    for (scalar, v) in routes {
         let defines = format!("{}#define SCALAR {scalar}\n", v.defines());
         let kernels = dev.compile_many(&source, &defines, &["k_reference", "k_entity_parts", "k_entity_finish"]).unwrap();
         let rec = upload(&v.encode(&records));

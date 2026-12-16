@@ -1031,7 +1031,6 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
     }
 }
 
-#if ARAEL_CUDA
 // Split long lists on a side with too few warps. Each stripe takes every
 // parts-th group of 32 instances. One pair of kernels serves the whole
 // model, with the geometry and stripe count passed at launch.
@@ -1089,7 +1088,6 @@ KERNEL_THREADS(256) void k_entity_finish(GLOBAL const V* RESTRICT partial, GLOBA
     if (gj == FIXED) return;
     entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum + sum);
 }
-#endif
 
 // Entry (i, j)'s products in a record row, A's derivatives at da and B's at
 // db, added to acc: dA_i dB_j; of an instance reversed (its A the slot's B)

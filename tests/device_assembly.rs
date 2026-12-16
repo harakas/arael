@@ -1959,8 +1959,7 @@ fn cameras_of_many_observations_and_live_rotations_only_assemble_on_the_device_a
 }
 
 /// Nine live entries, a fixed camera and enough repeated observations
-/// to require several warps per chunk on CUDA.
-#[cfg(feature = "gpu-cuda")]
+/// to require several warps per chunk.
 fn shared_cameras<T: Float>() -> Parts<T> {
     let (cameras, points, mut observations) = many_observations_rotations_scene::<T>();
     let n = observations.len();
@@ -1971,7 +1970,6 @@ fn shared_cameras<T: Float>() -> Parts<T> {
     (cameras, points, observations)
 }
 
-#[cfg(feature = "gpu-cuda")]
 #[test]
 fn shared_camera_stripes_assemble_like_the_host() {
     cameras_of_many_observations_assemble(shared_cameras::<f32>, shared_cameras::<f64>, "striped camera sums");
@@ -1979,23 +1977,48 @@ fn shared_camera_stripes_assemble_like_the_host() {
 
 /// Rebuilding the same model on either side of the split threshold
 /// must not replay a graph referencing a previous layout's partials.
-#[cfg(feature = "gpu-cuda")]
 #[test]
 fn shared_camera_graphs_survive_changes_to_the_observation_lists() {
     use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
-    let opts = options(Some(&GpuDevice::cuda(0)), true);
-    let mut session = LmSession::new(SparseFaer::<f64>::from_options(&opts));
-    let cfg = LmConfig::<f64> { max_iters: 4, ..Default::default() };
-    for split in [true, false, true] {
-        let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
-        let mut scene = Scene { cameras, points, observations };
-        let mut cpu = scene.clone();
-        let host = cpu.solve_with(&mut SparseFaer::from_options(&options(None, true)), &cfg).unwrap();
-        session.invalidate();
-        let result = session.solve(&mut scene, &cfg).unwrap();
-        assert!(looped(session.solver().gpu_report()));
-        assert!(result.accepted_iterations >= 2);
-        assert!((result.end_cost - host.end_cost).abs() <= 1e-8 * host.end_cost);
+    for d in devices() {
+        let mut session = LmSession::new(SparseFaer::<f64>::from_options(&options(Some(&d), true)));
+        let cfg = LmConfig::<f64> { max_iters: 4, ..Default::default() };
+        for split in [true, false, true] {
+            let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
+            let mut scene = Scene { cameras, points, observations };
+            let mut cpu = scene.clone();
+            let host = cpu.solve_with(&mut SparseFaer::from_options(&options(None, true)), &cfg).unwrap();
+            session.invalidate();
+            let result = session.solve(&mut scene, &cfg).unwrap();
+            assert!(looped(session.solver().gpu_report()));
+            assert!(result.accepted_iterations >= 2);
+            assert!((result.end_cost - host.end_cost).abs() <= 1e-8 * host.end_cost);
+        }
+    }
+}
+
+/// [`shared_camera_graphs_survive_changes_to_the_observation_lists`] of
+/// the f32 scene, on every device, Metal's included: the session ends where
+/// a fresh solver on the same device does (the f32 routes of the device and
+/// the CPU part by about 1e-4 in four steps).
+#[test]
+fn f32_shared_camera_graphs_survive_changes_to_the_observation_lists() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    for d in f32_devices() {
+        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&options(Some(&d), true)));
+        let cfg = LmConfig::<f32> { max_iters: 4, ..Default::default() };
+        for split in [true, false, true] {
+            let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
+            let mut scene = SceneF { cameras, points, observations };
+            let mut fresh = scene.clone();
+            let reference = fresh.solve_with(&mut SparseFaer::from_options(&options(Some(&d), true)), &cfg).unwrap();
+            session.invalidate();
+            let result = session.solve(&mut scene, &cfg).unwrap();
+            assert!(looped(session.solver().gpu_report()), "{}", label(&d));
+            assert!(result.accepted_iterations >= 2, "{}", label(&d));
+            let (a, b) = (result.end_cost, reference.end_cost);
+            assert!((a - b).abs() <= 1e-5 * b, "{} split {split}: {a} vs {b}", label(&d));
+        }
     }
 }
 
