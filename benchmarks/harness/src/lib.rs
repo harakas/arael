@@ -1,4 +1,6 @@
-// The benchmark harness: what every arael benchmark does the same way.
+//! Shared benchmark configuration, timing and result reporting.
+//! [`arael::sparse_options`] reads the grouping mode and limits.
+//! [`arael::print_timing`] reports the actual grouping decision.
 //
 // pgo, slam, loc and bal all measure the same thing -- what one iteration of a
 // nonlinear solver costs on an identical problem -- and each of them had grown

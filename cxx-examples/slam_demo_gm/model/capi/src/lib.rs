@@ -516,6 +516,8 @@ pub struct CSparseOptions {
     pub gpu_staging: u32,
     /// Pairing of kept blocks. Zero is Off and one is Auto.
     pub schur_grouping: u32,
+    pub schur_grouping_max_width: u32,
+    pub schur_grouping_l2_factor: f64,
 }
 
 impl CSparseOptions {
@@ -559,6 +561,8 @@ impl CSparseOptions {
         let width = self.envelope_panel_width;
         let opts = SparseFaerOptions::auto()
             .with_policy(policy)
+            .with_schur_grouping_max_width(self.schur_grouping_max_width as usize)
+            .with_schur_grouping_l2_factor(self.schur_grouping_l2_factor)
             .with_schur_grouping(match self.schur_grouping {
                 0 => arael::simple_lm::SchurGrouping::Off,
                 1 => arael::simple_lm::SchurGrouping::Auto,
@@ -683,6 +687,8 @@ pub unsafe extern "C" fn path_sparse_options(out: *mut CSparseOptions) {
             arael::simple_lm::SchurGrouping::Off => 0,
             arael::simple_lm::SchurGrouping::Auto => 1,
         },
+        schur_grouping_max_width: d.schur_grouping_max_width as u32,
+        schur_grouping_l2_factor: d.schur_grouping_l2_factor,
     };
 }
 
@@ -1080,6 +1086,9 @@ pub struct CSchurPlan {
     /// mixed_precision.
     pub refinement_shortfalls: COptU32,
     pub grouped_pairs: u32,
+    pub grouping_status: u32,
+    pub grouping_candidates: u32,
+    pub grouping_width: u32,
 }
 
 /// Mirror of arael's GpuReport: what a solve did on the GPU it was given.
@@ -1163,6 +1172,9 @@ unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {
         eliminated_params: p.eliminated_params as u32,
         kept_params: p.kept_params as u32,
         grouped_pairs: p.grouped_pairs as u32,
+        grouping_status: p.grouping.status as u32,
+        grouping_candidates: p.grouping.candidates as u32,
+        grouping_width: p.grouping.width as u32,
         fill_ratio: od(p.fill_ratio),
         route_flops: match p.route_flops {
             Some((reduced, full)) => COptRouteFlops {

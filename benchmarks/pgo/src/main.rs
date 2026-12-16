@@ -397,6 +397,7 @@ fn print_header(rounds: usize, only: &Option<String>) {
             bench_harness::arael::schur_policy_name(&arael_runner::schur_policy())))
         .line("arael termination", format!("abs {:e}, rel {:e}, patience {}, min_iters {}",
             c64.abs_precision, c64.rel_precision, c64.patience, c64.min_iters))
+        .line("arael grouping", bench_harness::arael::grouping_value())
         .gpu()
         .verbose()
         .memory()

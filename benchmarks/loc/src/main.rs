@@ -42,6 +42,9 @@ fn ceres_label(solver: &str) -> String {
 const NOT_READ: &[&str] = &[
     "ARAEL_ORDERING",
     "ARAEL_SCHUR",
+    "ARAEL_SCHUR_GROUPING",
+    "ARAEL_SCHUR_GROUPING_MAX_WIDTH",
+    "ARAEL_SCHUR_GROUPING_L2_FACTOR",
     "ARAEL_ENVELOPE",
     "ARAEL_CG_TOL",
     "ARAEL_CG_MAXITER",

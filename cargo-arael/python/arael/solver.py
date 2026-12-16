@@ -250,6 +250,33 @@ class SchurGrouping(enum.IntEnum):
     AUTO = 1
 
 
+class SchurGroupingStatus(enum.IntEnum):
+    """Outcome of the grouping check, including the first rejection reason."""
+    OFF = 0
+    GROUPED = 1
+    NO_REDUCTION = 2
+    AUTOMATIC_POLICY = 3
+    ITERATIVE = 4
+    EXPLICIT_ORDERING = 5
+    MIXED_PRECISION = 6
+    TOO_FEW_KEPT = 7
+    ODD_KEPT_COUNT = 8
+    NO_CANDIDATES = 9
+    INCOMPLETE = 10
+    SHARED_BLOCK = 11
+    INVALID_ENDPOINT = 12
+    WIDTH_LIMIT = 13
+    CACHE = 14
+    DEVICE_LIMIT = 15
+    EXTRA_EDGE = 16
+    MISSING_EDGE = 17
+    DIFFERENT_NEIGHBORS = 18
+    NO_NEIGHBORS = 19
+    INDEX_OVERFLOW = 20
+    INVALID_STRUCTURE = 21
+    DECLINED = 22
+
+
 class SchurMethod(enum.IntEnum):
     """How the reduced Schur system is solved (arael's SchurMethod).
     The iterative routes need a reduction: pair them with
@@ -365,6 +392,9 @@ class SparseOptions(ctypes.Structure):
         schur: SchurPolicy, whether and when to marginalize.
         schur_grouping: SchurGrouping, pairing of compatible kept blocks
             with forced Schur and automatic ordering. Off by default.
+        schur_grouping_max_width: maximum combined live width, eight by default.
+        schur_grouping_l2_factor: GPU L2 threshold multiplier, 1.0 by default.
+            Zero skips just the cache check.
         ordering: SolveOrdering, the elimination ordering of the
             factorized system.
         envelope: EnvelopeMode, whether the reduced system is factored
@@ -437,6 +467,8 @@ class SparseOptions(ctypes.Structure):
         ("_gpu_wide", ctypes.c_uint32),
         ("_gpu_staging", ctypes.c_uint32),
         ("_schur_grouping", ctypes.c_uint32),
+        ("schur_grouping_max_width", ctypes.c_uint32),
+        ("schur_grouping_l2_factor", ctypes.c_double),
     ]
 
     schur = _enum_property("_schur", SchurPolicy)
@@ -500,6 +532,9 @@ class SchurPlan(ctypes.Structure):
         eliminated_params: the parameters marginalized.
         kept_params: the parameters left in the reduced system.
         grouped_pairs: pairs of kept blocks combined for the reduction.
+        grouping_status: SchurGroupingStatus, the outcome or reason for skipping.
+        grouping_candidates: distinct live candidate pairs.
+        grouping_width: widest proposal, zero without a complete matching.
         fill_ratio: fill(L_S) / fill(L_H), when the exact route
             comparison ran.
         route_flops: (reduced, full) flops per iteration down the two
@@ -538,8 +573,12 @@ class SchurPlan(ctypes.Structure):
         ("_refinements", _OptU32),
         ("_refinement_shortfalls", _OptU32),
         ("grouped_pairs", ctypes.c_uint32),
+        ("_grouping_status", ctypes.c_uint32),
+        ("grouping_candidates", ctypes.c_uint32),
+        ("grouping_width", ctypes.c_uint32),
     ]
 
+    grouping_status = _enum_property("_grouping_status", SchurGroupingStatus)
     fill_ratio = _plan_opt("_fill_ratio", float)
     route_flops = _plan_opt("_route_flops", lambda v: (v.reduced, v.full))
     cg_iterations = _plan_opt("_cg_iterations", int)

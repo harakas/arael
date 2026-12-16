@@ -1009,6 +1009,7 @@ using arael::EnvelopeMode;
 using arael::BlockSupernodalMode;
 using arael::SchurMethod;
 using arael::SchurGrouping;
+using arael::SchurGroupingStatus;
 using SchurSolve [[deprecated(\"renamed to SchurMethod\")]] = arael::SchurMethod;
 using arael::GpuBackend;
 using arael::GpuWide;

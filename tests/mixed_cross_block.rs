@@ -319,6 +319,61 @@ fn build_images() -> ImgWorld {
 }
 
 #[test]
+fn only_the_image_owned_block_proposes_the_two_refs() {
+    let mut flat = build_flat();
+    let mut images = build_images();
+    let mut links = Vec::new();
+    flat.serialize(&mut Vec::new());
+    flat.schur_grouping_candidates(&mut links);
+    assert!(links.is_empty());
+
+    // Both roots have the same three types. Only the second stores
+    // a tile on the image. Camera 1 is fixed.
+    images.serialize(&mut Vec::new());
+    images.schur_grouping_candidates(&mut links);
+    assert_eq!(links, [(0, 6), (2, 6), (4, 6)]);
+}
+
+#[test]
+fn an_extra_point_seen_only_by_the_camera_blocks_an_otherwise_valid_pair() {
+    use arael::simple_lm::{SchurGrouping, SchurGroupingStatus, SchurPolicy, SparseFaer, SparseFaerOptions};
+    let mut m = build_images();
+    m.cams[1].f.optimize = true;
+    m.poses[2].t.optimize = false;
+    // Keep pose 0 with camera 1 and pose 1 with camera 0. Pose 2
+    // also uses camera 0 but cannot contribute a pose-camera tile.
+    let fixed = m.images.remove(4);
+    m.images = m.images.drain(1..3).collect();
+    m.images.push(fixed);
+    for image in &mut m.images {
+        for obs in &mut image.obs { obs.on = true; }
+    }
+    m.images[1].obs[3].on = false;
+    for extra in [false, true] {
+        m.images[2].obs[3].on = extra;
+        let mut x = Vec::new();
+        m.serialize(&mut x);
+        let mut links = Vec::new();
+        m.schur_grouping_candidates(&mut links);
+        assert_eq!(links, [(0, 5), (2, 4)]);
+        let opts = SparseFaerOptions::default()
+            .with_policy(SchurPolicy::Force)
+            .with_marginalize(6..x.len())
+            .with_schur_grouping(SchurGrouping::Auto);
+        let mut solver = SparseFaer::from_options(&opts);
+        m.solve_with(&mut solver, &LmConfig::well_conditioned().with_max_iters(1)).unwrap();
+        let plan = solver.plan().unwrap();
+        assert_eq!(plan.grouping.candidates, 2);
+        assert_eq!(plan.grouped_pairs, if extra { 0 } else { 2 });
+        assert_eq!(plan.grouping.status, if extra {
+            SchurGroupingStatus::DifferentNeighbors
+        } else {
+            SchurGroupingStatus::Grouped
+        });
+    }
+}
+
+#[test]
 fn image_owned_tile_matches_the_flat_form() {
     let manual = manual_cost();
     let mut a = build_flat();

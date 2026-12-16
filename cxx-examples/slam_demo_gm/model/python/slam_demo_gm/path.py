@@ -18,7 +18,8 @@ from .arael.solver import (AraelError, BlockSupernodalMode, CovMode,
                            GpuReport, GpuReportRaw,
                            GpuSolve, GpuStaging, GpuTiming, GpuWide, GpuWork, LmPreset, LmStatus, LmStep,
                            LmTiming, LogLevel, ReducedOrdering, SchurPlan,
-                           SchurPolicy, SchurMethod, SchurGrouping, SetupTiming, SolveFailure,
+                           SchurPolicy, SchurMethod, SchurGrouping, SchurGroupingStatus,
+                           SetupTiming, SolveFailure,
                            SolveFailureKind, StoreFootprint, ThreadReport,
                            AraelVersion)
 from .arael import solver as _solver

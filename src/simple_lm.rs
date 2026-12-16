@@ -39,7 +39,7 @@ use crate::store::PositionStream;
 use crate::utils::Float;
 use arael_faer::{value_index, SparseIndex, ValueIndex};
 use arael_faer::schur::GroupedLayout;
-pub use arael_faer::schur::SchurGrouping;
+pub use arael_faer::schur::{SchurGrouping, SchurGroupingReport, SchurGroupingStatus};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2249,10 +2249,11 @@ fn render_gpu(g: &GpuReport, style: Style) -> String {
 }
 
 fn render_plan(plan: &SchurPlan, style: Style) -> String {
+    let grouping = plan.grouping_summary();
     if !plan.reduced {
         let precision = render_precision(plan);
         return format!(
-            "  backend   {} (the whole system factorized{}{}{})\n",
+            "  backend   {} (the whole system factorized{}{}{})\n  grouping  {grouping}\n",
             style.paint("2", "no Schur reduction"),
             // Without a reduction the envelope is the whole Hessian's, which
             // is the with_narrow_band route.
@@ -2270,9 +2271,6 @@ fn render_plan(plan: &SchurPlan, style: Style) -> String {
         plan.eliminated_blocks, plan.eliminated_params, plan.kept_params
     );
     let mut why = std::vec::Vec::new();
-    if plan.grouped_pairs != 0 {
-        why.push(format!("{} kept pairs grouped", plan.grouped_pairs));
-    }
     if let Some((red, full)) = plan.route_flops {
         why.push(format!("route flops {red:.2e} vs {full:.2e}"));
     }
@@ -2298,6 +2296,7 @@ fn render_plan(plan: &SchurPlan, style: Style) -> String {
     if !why.is_empty() {
         out.push_str(&format!("            {}\n", style.paint("2", &why.join(", "))));
     }
+    out.push_str(&format!("  grouping  {grouping}\n"));
     out
 }
 
@@ -5527,6 +5526,8 @@ struct DeviceLayout {
     integrated: bool,
     warp: usize,
     l2_bytes: usize,
+    #[cfg(feature = "gpu")]
+    shared_bytes: u32,
 }
 
 impl DeviceLayout {
@@ -5536,16 +5537,27 @@ impl DeviceLayout {
             integrated: dev.arch().integrated,
             warp: dev.arch().warp as usize,
             l2_bytes: dev.l2_cache_bytes(),
+            shared_bytes: dev.arch().shared_bytes,
         }
     }
 
-    fn accepts(self, cost: arael_faer::schur::GroupingCost, scalar_bytes: usize) -> bool {
+    fn check_grouping(self, cost: arael_faer::schur::GroupingCost, scalar_bytes: usize, l2_factor: f64)
+        -> Result<(), SchurGroupingStatus>
+    {
+        #[cfg(feature = "gpu")]
+        if !arael_gpu::schur::tiles_fit(cost.width, cost.eliminated_width, self.warp as u32, scalar_bytes, self.shared_bytes) {
+            return Err(SchurGroupingStatus::DeviceLimit);
+        }
         // A wide product takes multiple rounds even with a full warp.
         // Keep the smaller tiles if the entire transformed coupling
         // buffer fits in L2. A zero capacity means unknown.
-        self.l2_bytes == 0 || self.warp == 0
-            || cost.width * cost.width <= self.warp
-            || cost.coupling_values > self.l2_bytes / scalar_bytes
+        if self.l2_bytes != 0 && self.warp != 0 && l2_factor > 0.0
+            && cost.width.saturating_mul(cost.width) > self.warp
+            && cost.coupling_values as f64 * scalar_bytes as f64 <= self.l2_bytes as f64 * l2_factor
+        {
+            return Err(SchurGroupingStatus::Cache);
+        }
+        Ok(())
     }
 }
 
@@ -6094,6 +6106,10 @@ pub struct SparseFaerOptions {
     pub schur_solve: SchurMethod,
     /// Layout of the kept blocks. See [`Self::with_schur_grouping`].
     pub schur_grouping: SchurGrouping,
+    /// Maximum combined live width of a kept pair, eight by default.
+    pub schur_grouping_max_width: usize,
+    /// Multiplier for the GPU L2 cache threshold, one by default.
+    pub schur_grouping_l2_factor: f64,
     /// Elimination ordering of the factorized system -- see [`SolveOrdering`].
     pub ordering: SolveOrdering,
     /// Factorize supernodally (dense panels, BLAS3) in faer's scalar
@@ -6131,6 +6147,9 @@ pub struct SparseFaerOptions {
     pub marginalize: Vec<std::ops::Range<usize>>,
 }
 
+const DEFAULT_GROUPING_MAX_WIDTH: usize = 8;
+const DEFAULT_GROUPING_L2_FACTOR: f64 = 1.0;
+
 impl Default for SparseFaerOptions {
     fn default() -> Self {
         Self::auto()
@@ -6144,6 +6163,8 @@ impl SparseFaerOptions {
             policy: SchurPolicy::default(),
             schur_solve: SchurMethod::default(),
             schur_grouping: SchurGrouping::Off,
+            schur_grouping_max_width: DEFAULT_GROUPING_MAX_WIDTH,
+            schur_grouping_l2_factor: DEFAULT_GROUPING_L2_FACTOR,
             ordering: SolveOrdering::default(),
             scalar_supernodal: true,
             narrow_band: false,
@@ -6186,6 +6207,21 @@ impl SparseFaerOptions {
     /// ```
     pub fn with_schur_grouping(mut self, grouping: SchurGrouping) -> Self {
         self.schur_grouping = grouping;
+        self
+    }
+
+    /// Set the maximum combined number of active scalars per pair.
+    /// The default is eight. Device kernel limits still apply.
+    pub fn with_schur_grouping_max_width(mut self, width: usize) -> Self {
+        self.schur_grouping_max_width = width;
+        self
+    }
+
+    /// Scale the GPU L2 threshold for wide products. The default is 1.0.
+    /// A larger factor keeps more pairs separate. Zero disables only
+    /// the cache check. The factor must be finite and nonnegative.
+    pub fn with_schur_grouping_l2_factor(mut self, factor: f64) -> Self {
+        self.schur_grouping_l2_factor = factor;
         self
     }
 
@@ -6686,6 +6722,26 @@ pub struct SchurPlan {
     pub refinement_shortfalls: Option<usize>,
     /// Number of pairs of kept blocks combined for the reduction.
     pub grouped_pairs: usize,
+    /// Outcome, distinct candidates and widest proposal for this solve.
+    pub grouping: SchurGroupingReport,
+}
+
+impl SchurPlan {
+    /// How grouping was selected or why the original layout was retained.
+    pub fn grouping_summary(&self) -> String {
+        let SchurGroupingReport { status, candidates, width } = self.grouping;
+        use SchurGroupingStatus::*;
+        match status {
+            Off => "off".into(),
+            NoReduction | AutomaticPolicy | Iterative | ExplicitOrdering | MixedPrecision
+                | TooFewKept | OddKeptCount => format!("auto skipped ({status})"),
+            Grouped => format!("auto grouped {} of {candidates} candidate pairs, max live width {width}", self.grouped_pairs),
+            _ => {
+                let width = if width == 0 { String::new() } else { format!(", max live width {width}") };
+                format!("auto rejected ({status}), {candidates} candidate pairs{width}")
+            }
+        }
+    }
 }
 
 /// The supernodal route's numeric state on the host: the factor, in the
@@ -7358,6 +7414,8 @@ pub struct SparseFaer<T = f64> {
     model_hint: Vec<std::ops::Range<usize>>,
     policy: SchurPolicy,
     schur_grouping: SchurGrouping,
+    schur_grouping_max_width: usize,
+    schur_grouping_l2_factor: f64,
     grouping: Option<Arc<GroupedLayout>>,
     grouped_step: Vec<T>,
     ordering: SolveOrdering,
@@ -7515,6 +7573,8 @@ impl<T> SparseFaer<T> {
             model_hint: Vec::new(),
             policy: SchurPolicy::default(),
             schur_grouping: SchurGrouping::Off,
+            schur_grouping_max_width: DEFAULT_GROUPING_MAX_WIDTH,
+            schur_grouping_l2_factor: DEFAULT_GROUPING_L2_FACTOR,
             grouping: None,
             grouped_step: Vec::new(),
             ordering: SolveOrdering::default(),
@@ -7686,9 +7746,13 @@ impl<T> SparseFaer<T> {
 
     /// A solver configured by a [`SparseFaerOptions`], every field applied.
     pub fn from_options(opts: &SparseFaerOptions) -> Self {
+        assert!(opts.schur_grouping_l2_factor.is_finite() && opts.schur_grouping_l2_factor >= 0.0,
+            "schur_grouping_l2_factor must be finite and nonnegative");
         let mut solver = SparseFaer::new();
         solver.policy = opts.policy;
         solver.schur_grouping = opts.schur_grouping;
+        solver.schur_grouping_max_width = opts.schur_grouping_max_width;
+        solver.schur_grouping_l2_factor = opts.schur_grouping_l2_factor;
         solver.ordering = opts.ordering;
         solver.supernodal = opts.scalar_supernodal;
         solver.narrow_band_enabled = opts.narrow_band;
@@ -7718,6 +7782,28 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             self.model_hint.clone()
         } else {
             self.marginalize.clone()
+        }
+    }
+
+    fn ungrouped(&self, reason: SchurGroupingStatus) -> SchurGroupingReport {
+        let status = if self.schur_grouping == SchurGrouping::Off { SchurGroupingStatus::Off } else { reason };
+        SchurGroupingReport { status, ..Default::default() }
+    }
+
+    fn grouping_skip(&self) -> Option<SchurGroupingStatus> {
+        use SchurGroupingStatus as Reason;
+        if self.schur_grouping == SchurGrouping::Off {
+            Some(Reason::Off)
+        } else if !matches!(self.policy, SchurPolicy::Force) {
+            Some(Reason::AutomaticPolicy)
+        } else if !matches!(self.schur_solve, SchurMethod::Factorize) {
+            Some(Reason::Iterative)
+        } else if !matches!(self.ordering, SolveOrdering::Auto) {
+            Some(Reason::ExplicitOrdering)
+        } else if self.sn_num.mixed.is_some() {
+            Some(Reason::MixedPrecision)
+        } else {
+            None
         }
     }
 
@@ -8094,6 +8180,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             eliminated_params: 0,
             kept_params: n,
             grouped_pairs: 0,
+            grouping: self.ungrouped(SchurGroupingStatus::NoReduction),
             fill_ratio: None,
             route_flops: None,
             cg_iterations: None,
@@ -8344,6 +8431,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             eliminated_params: 0,
             kept_params: n,
             grouped_pairs: 0,
+            grouping: self.ungrouped(SchurGroupingStatus::NoReduction),
             fill_ratio: None,
             route_flops: None,
             cg_iterations: None,
@@ -8816,6 +8904,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 eliminated_params: 0,
                 kept_params: n,
                 grouped_pairs: 0,
+                grouping: self.ungrouped(SchurGroupingStatus::NoReduction),
                 fill_ratio: None,
                 route_flops: None,
                 cg_iterations: None,
@@ -8940,6 +9029,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 eliminated_params: 0,
                 kept_params: n,
                 grouped_pairs: 0,
+                grouping: self.ungrouped(SchurGroupingStatus::NoReduction),
                 fill_ratio: None,
                 route_flops: None,
                 cg_iterations: None,
@@ -8967,38 +9057,42 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         // route has committed to reducing before this point.
         let mut partition = partition;
         let mut opened = None;
-        let hsym = if self.schur_grouping == SchurGrouping::Auto
-            && matches!(self.policy, SchurPolicy::Force)
-            && matches!(self.schur_solve, SchurMethod::Factorize)
-            && matches!(self.ordering, SolveOrdering::Auto)
-            && self.sn_num.mixed.is_none()
-        {
+        let grouping_report;
+        let hsym = if let Some(reason) = self.grouping_skip() {
+            grouping_report = self.ungrouped(reason);
+            arael_faer::bsc::SymbolicSparseBlockColMat::covering_threaded(
+                partition_idx(&partition), partition_idx(&partition), cells.len(),
+                |k| (cells[k].0 as usize, cells[k].1 as usize), self.ctx.threads(),
+            )
+        } else {
             if self.sn_take() {
                 opened = self.open_gpu();
             }
-            let (pattern, layout) = self.schur_grouping.pattern(
+            let (pattern, layout, report) = self.schur_grouping.pattern_with_report(
                 partition_idx(&partition), &eliminated, &cells, self.ctx.threads(),
                 |cost| {
-                    // Bound the initial scope to the tested kernel widths.
-                    cost.width <= 8 && opened.flatten().is_none_or(|gpu| gpu.accepts(cost, size_of::<T>()))
+                    if cost.width > self.schur_grouping_max_width {
+                        return Err(SchurGroupingStatus::WidthLimit);
+                    }
+                    if let Some(gpu) = opened.flatten() {
+                        gpu.check_grouping(cost, size_of::<T>(), self.schur_grouping_l2_factor)?;
+                    }
+                    Ok(())
                 },
                 |links| problem.schur_grouping_candidates(links),
             );
+            grouping_report = report;
             if let Some(layout) = layout {
-                if vb {
-                    info!("schur: grouping {} kept pairs", layout.groups());
-                }
                 partition = pattern.col_part().iter().map(|&p| p as usize).collect();
                 eliminated = (layout.groups()..pattern.nblk_cols()).collect();
                 self.grouping = Some(Arc::new(layout));
             }
             pattern
-        } else {
-            arael_faer::bsc::SymbolicSparseBlockColMat::covering_threaded(
-                partition_idx(&partition), partition_idx(&partition), cells.len(),
-                |k| (cells[k].0 as usize, cells[k].1 as usize), self.ctx.threads(),
-            )
         };
+        if vb && self.schur_grouping == SchurGrouping::Auto {
+            info!("schur: grouping {}, {} candidate pairs, max live width {}",
+                grouping_report.status, grouping_report.candidates, grouping_report.width);
+        }
         let nblk = partition.len() - 1;
         self.bdiag_pos.clear();
         self.bdiag_pos.resize(n, ValueIndex::MAX);
@@ -9428,6 +9522,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             // the reduction we did NOT take, so its size is not the answer.
             kept_params: if reduced { schur.s.nrows() } else { n },
             grouped_pairs: self.grouping.as_ref().map_or(0, |layout| layout.groups()),
+            grouping: if reduced { grouping_report } else { self.ungrouped(SchurGroupingStatus::NoReduction) },
             fill_ratio,
             route_flops,
             cg_iterations: None,
@@ -10841,15 +10936,25 @@ mod tests {
     #[test]
     fn wide_grouping_checks_cache_capacity_in_the_reduction_precision() {
         use arael_faer::schur::GroupingCost;
-        let gpu = super::DeviceLayout { integrated: false, warp: 32, l2_bytes: 4096 };
-        let wide = GroupingCost { width: 8, coupling_values: 512 };
-        assert!(!gpu.accepts(wide, 8));
+        let gpu = super::DeviceLayout {
+            integrated: false, warp: 32, l2_bytes: 4096,
+            #[cfg(feature = "gpu")]
+            shared_bytes: 65536,
+        };
+        let wide = GroupingCost { width: 8, eliminated_width: 3, coupling_values: 512 };
+        let cache = Err(super::SchurGroupingStatus::Cache);
+        assert_eq!(gpu.check_grouping(wide, 8, 1.0), cache);
+        assert!(gpu.check_grouping(wide, 8, 0.0).is_ok());
+        assert!(gpu.check_grouping(wide, 8, 0.5).is_ok());
         let larger = GroupingCost { coupling_values: 513, ..wide };
-        assert!(gpu.accepts(larger, 8));
-        assert!(!gpu.accepts(larger, 4));
-        assert!(gpu.accepts(GroupingCost { width: 5, ..wide }, 8));
-        assert!(super::DeviceLayout { warp: 64, ..gpu }.accepts(wide, 8));
-        assert!(super::DeviceLayout { l2_bytes: 0, ..gpu }.accepts(wide, 8));
+        assert!(gpu.check_grouping(larger, 8, 1.0).is_ok());
+        assert_eq!(gpu.check_grouping(larger, 8, 2.0), cache);
+        assert_eq!(gpu.check_grouping(larger, 4, 1.0), cache);
+        assert!(gpu.check_grouping(GroupingCost { width: 5, ..wide }, 8, 1.0).is_ok());
+        assert!(super::DeviceLayout { warp: 64, ..gpu }.check_grouping(wide, 8, 1.0).is_ok());
+        assert!(super::DeviceLayout { l2_bytes: 0, ..gpu }.check_grouping(wide, 8, 1.0).is_ok());
+        #[cfg(feature = "gpu")]
+        assert_eq!(gpu.check_grouping(GroupingCost { width: 65, ..wide }, 8, 0.0), Err(super::SchurGroupingStatus::DeviceLimit));
     }
 
     /// GPUs are preferred discrete before integrated, then CUDA, HIP,

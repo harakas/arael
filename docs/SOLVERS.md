@@ -134,7 +134,9 @@ pairs of kept blocks. The default is `Off`.
 ```rust,ignore
 let opts = SparseFaerOptions::default()
     .with_policy(SchurPolicy::Force)
-    .with_schur_grouping(SchurGrouping::Auto);
+    .with_schur_grouping(SchurGrouping::Auto)
+    .with_schur_grouping_max_width(12)
+    .with_schur_grouping_l2_factor(0.5);
 ```
 
 The model proposes pairs from parent-owned cross blocks. For example,
@@ -143,14 +145,26 @@ kept block must have exactly one kept neighbor. Both members must
 couple to the same nonempty set of eliminated blocks. The solver
 checks the actual Hessian before combining any pair.
 
-Grouping requires forced Schur, automatic ordering, direct factorization
-without mixed precision and a combined width of at most eight per pair.
-On a GPU with known L2 cache capacity, a grouped product wider
-than one warp stays split if the transformed coupling tiles fit
-in that cache. `SchurPlan::grouped_pairs`
-reports how many pairs were combined. Parameter indices and the
-elimination set stay the same. On small problems the extra setup and
-wider products can cost more than grouping saves.
+Grouping requires forced Schur, automatic ordering and direct
+factorization without mixed precision. With `SchurPolicy::Auto`,
+the solver skips the search even if it later chooses Schur.
+
+- `schur_grouping_max_width` limits the sum of the two live widths.
+  The default is 8. One oversized pair keeps the whole layout
+  separate. GPU kernel width and shared memory limits still apply.
+- `schur_grouping_l2_factor` scales the GPU L2 cache threshold.
+  The default is 1.0. If the widest square product has more entries
+  than a warp has lanes, grouping requires the estimated transformed
+  coupling bytes to exceed `factor * L2 bytes`. A higher factor
+  is more conservative. Zero disables this check. The CPU solver
+  and devices with unknown L2 capacity skip it.
+
+`SchurPlan::grouped_pairs` reports the number combined.
+`plan.grouping.status` gives the outcome or the first failed check.
+`plan.grouping.candidates` counts distinct proposals and
+`plan.grouping.width` gives the widest pair, zero without a complete
+matching. `plan.grouping_summary()` returns the text shown in the solve
+report. Parameter indices and the elimination set stay the same.
 
 ### The block supernodal Cholesky
 

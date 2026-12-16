@@ -406,7 +406,10 @@ describes each field:
 - `schur_grouping` defaults to `SchurGrouping.OFF`. With
   `schur = SchurPolicy.FORCE`, set it to `SchurGrouping.AUTO` to
   [group compatible kept blocks](SOLVERS.md#grouping-kept-blocks).
-  The plan reports `grouped_pairs`.
+  `schur_grouping_max_width` defaults to 8. The GPU cache multiplier
+  `schur_grouping_l2_factor` defaults to 1.0. Zero skips the cache check.
+  The plan reports `grouped_pairs`, `grouping_candidates`, `grouping_width`
+  and `grouping_status` (`SchurGroupingStatus`).
 - `schur_solve` (`SchurMethod`: Cholesky, or preconditioned conjugate
   gradients on the formed or the implicit reduced system; the
   iterative ones need `schur = SchurPolicy.FORCE`), with `cg_tol`,

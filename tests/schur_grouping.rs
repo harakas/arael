@@ -8,7 +8,8 @@ use arael::simple_lm::{
     EnvelopeMode, GpuDevice, LmConfig, LmProblem, LmProblemInternals, LmSession, LmSolver, RootProblem,
     SchurGrouping, SchurPolicy, SolveOrdering, SolverReport, SparseFaer, SparseFaerOptions,
 };
-use arael::vect::vect2d;
+use arael::simple_lm::{SchurGroupingStatus, SchurPlan};
+use arael::vect::{vect2d, vectd};
 
 #[arael::model]
 #[arael(constraint(hb, { [level.value.x - 1.0, level.value.y + 0.4] }))]
@@ -18,10 +19,14 @@ struct Level {
 }
 
 #[arael::model]
-#[arael(constraint(hb, { [sensor.offset - 0.3, (sensor.drift - 0.1) * sensor.weight] }))]
+#[arael(constraint(hb, {
+    let c = sensor.coefficients;
+    [sensor.offset - 0.3, (sensor.drift - 0.1) * sensor.weight, c[0], c[1], c[2], c[3], c[4], c[5]]
+}))]
 struct Sensor {
     offset: Param<f64>,
     drift: Param<f64>,
+    coefficients: Param<vectd<6>>,
     weight: f64,
     channels: Vec<Channel>,
     hb: VarSelfBlock<Sensor>,
@@ -45,7 +50,7 @@ struct Channel {
 #[arael::model]
 #[arael(constraint([left, right, parent.joint],
     parent = channel, parent.parent = sensor, guard = self.enabled, {
-    [level.value.x * channel.gain.factor + sensor.offset - reading.y,
+    [level.value.x * channel.gain.factor + sensor.offset + sensor.coefficients[0] - reading.y,
      channel.gain.factor * level.value.y - sensor.drift * reading.y]
 }))]
 struct Reading {
@@ -108,9 +113,12 @@ fn build() -> Calibration {
                 joint: VarCrossBlock::new(),
             });
         }
+        let mut coefficients = Param::new(vectd::new([0.0; 6]));
+        coefficients.optimize = false;
         m.sensors.push(Sensor {
             offset,
             drift: Param::new(0.4),
+            coefficients,
             weight: 1.0,
             channels,
             hb: VarSelfBlock::new(),
@@ -181,6 +189,78 @@ fn public_order_survives_reversed_tiles_and_damping_retries() {
     close(&expected, &linearizations(&options(SchurGrouping::Auto), 2));
     let natural = options(SchurGrouping::Auto).with_ordering(SolveOrdering::Natural);
     close(&expected, &linearizations(&natural, 0));
+}
+
+#[test]
+fn the_report_distinguishes_skipped_search_and_rejection() {
+    use SchurGroupingStatus::*;
+    let auto = || options(SchurGrouping::Auto);
+    for (opts, reduced, status) in [
+        (options(SchurGrouping::Off), true, Off),
+        (auto().with_policy(SchurPolicy::default()), true, AutomaticPolicy),
+        (auto().with_policy(SchurPolicy::Never), false, NoReduction),
+        (
+            auto().with_mixed_precision(Some(Default::default())),
+            true,
+            MixedPrecision,
+        ),
+        (auto().with_ordering(SolveOrdering::Natural), true, ExplicitOrdering),
+        (auto().with_iterative_schur(Default::default()), true, Iterative),
+        (auto().with_schur_grouping_max_width(2), true, WidthLimit),
+        (auto(), true, Grouped),
+    ] {
+        let mut solver = SparseFaer::from_options(&opts);
+        let result = build()
+            .solve_with(&mut solver, &LmConfig::well_conditioned().with_max_iters(2))
+            .unwrap();
+        let plan = solver.plan().unwrap();
+        assert_eq!(plan.reduced, reduced, "{status}");
+        assert_eq!(plan.grouping.status, status);
+        assert_eq!(plan.grouped_pairs, if status == Grouped { 2 } else { 0 });
+        if matches!(status, Grouped | WidthLimit) {
+            assert_eq!(plan.grouping.candidates, 2);
+            assert_eq!(plan.grouping.width, 3);
+        } else {
+            assert_eq!(plan.grouping.candidates, 0);
+        }
+        assert!(result.report().contains(&plan.grouping_summary()));
+        assert!(plan.grouping_summary().contains(&status.to_string()));
+    }
+}
+
+fn wide_solve(nine: bool, opts: &SparseFaerOptions) -> (SchurPlan, Vec<f64>) {
+    let mut m = build();
+    m.sensors[0].coefficients.optimize = true;
+    m.sensors[0].offset.optimize = nine;
+    let mut solver = SparseFaer::from_options(opts);
+    let result = m
+        .solve_with(&mut solver, &LmConfig::well_conditioned().with_max_iters(3))
+        .unwrap();
+    (solver.plan().unwrap(), result.x)
+}
+
+#[test]
+fn invalid_cache_factors_are_rejected_when_the_solver_is_configured() {
+    for factor in [f64::NAN, f64::INFINITY, -1.0] {
+        let opts = options(SchurGrouping::Auto).with_schur_grouping_l2_factor(factor);
+        assert!(std::panic::catch_unwind(|| SparseFaer::<f64>::from_options(&opts)).is_err());
+    }
+}
+
+#[test]
+fn a_single_wide_pair_is_gated_by_live_width() {
+    let auto = options(SchurGrouping::Auto);
+    assert_eq!(auto.schur_grouping_max_width, 8);
+    assert_eq!(auto.schur_grouping_l2_factor, 1.0);
+    let (eight, a) = wide_solve(false, &auto);
+    assert_eq!((eight.grouped_pairs, eight.grouping.width), (2, 8));
+    close(&a, &wide_solve(false, &options(SchurGrouping::Off)).1);
+    let (nine, b) = wide_solve(true, &auto);
+    assert_eq!(nine.grouping.status, SchurGroupingStatus::WidthLimit);
+    assert_eq!((nine.grouped_pairs, nine.grouping.width), (0, 9));
+    let (allowed, c) = wide_solve(true, &auto.with_schur_grouping_max_width(9));
+    assert_eq!((allowed.grouped_pairs, allowed.grouping.width), (2, 9));
+    close(&b, &c);
 }
 
 #[test]
@@ -256,6 +336,14 @@ fn session(device: Option<GpuDevice>) {
             panic!("no Schur report")
         };
         assert_eq!(plan.grouped_pairs, if pass < 2 { 2 } else { 0 });
+        assert_eq!(
+            plan.grouping.status,
+            match pass {
+                2 => SchurGroupingStatus::SharedBlock,
+                3 => SchurGroupingStatus::MissingEdge,
+                _ => SchurGroupingStatus::Grouped,
+            }
+        );
         if device.is_some() {
             assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Loop);
         }
@@ -282,6 +370,17 @@ fn device_assembly_and_host_assembly_use_the_same_pairs() {
         #[cfg(feature = "gpu-hip")]
         GpuDevice::hip(0),
     ] {
+        let wide = options(SchurGrouping::Auto)
+            .with_schur_grouping_max_width(9)
+            .with_schur_grouping_l2_factor(0.0)
+            .with_gpu(Some(device.clone()));
+        let (plan, step) = wide_solve(true, &wide);
+        assert_eq!(plan.grouped_pairs, 2);
+        close(&step, &wide_solve(true, &options(SchurGrouping::Off)).1);
+        if device.backend() == arael::simple_lm::GpuBackend::Cuda {
+            let (declined, _) = wide_solve(true, &wide.with_schur_grouping_l2_factor(1.0));
+            assert_eq!(declined.grouping.status, SchurGroupingStatus::Cache);
+        }
         for assembly in [false, true] {
             let opts = options(SchurGrouping::Auto)
                 .with_gpu(Some(device.clone()))

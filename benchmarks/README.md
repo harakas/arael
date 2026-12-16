@@ -69,6 +69,9 @@ message names the one to use; the list is `RENAMED` in
 | `ARAEL_REFINE_TOL` | the relative residual the refinement stops at; needs `ARAEL_F32_FACTOR` | arael's |
 | `ARAEL_ORDERING` | `auto`, `amd`, `nd` (nested dissection), `natural` or `marginalize-first`: the elimination ordering of the rows that set one (not plane, loc) | per benchmark |
 | `ARAEL_SCHUR` | `auto`, `force` or `never`: whether the rows that may marginalize do (not loc) | per benchmark |
+| `ARAEL_SCHUR_GROUPING` | `off` or `auto` for [pairing kept blocks](../docs/SOLVERS.md#grouping-kept-blocks) in bal, pgo, plane and slam | off |
+| `ARAEL_SCHUR_GROUPING_MAX_WIDTH` | Maximum combined live width of a candidate pair | 8 |
+| `ARAEL_SCHUR_GROUPING_L2_FACTOR` | GPU L2 threshold multiplier. Zero skips the cache check | 1.0 |
 | `ARAEL_ENVELOPE` | `auto`, `always` or `never`: how a reduced system is factored (slam, plane) | auto |
 | `ARAEL_CG_TOL`, `ARAEL_CG_MAXITER`, `ARAEL_CG_RESTART` | the conjugate gradient rows' tolerance, iteration cap and true-residual interval (bal, slam) | per benchmark, arael's, arael's |
 | `ARAEL_COV_ORDERING` | `auto`, `amd`, `nd` or `natural`: the covariance factorization's ordering (bal, slam) | per benchmark |
@@ -88,6 +91,24 @@ included): `[timing]` -- total, assembly, analysis, linear solve and cost
 evaluation; `[setup]` -- the parts of the first solve's setup; `[gpu]` -- the
 device time of the assemblies, the attempts and the conjugate gradients; and
 `[par]` -- the threaded sweeps.
+
+### Checking Schur grouping
+
+The header shows the requested settings. `TIMING=1` prints a
+`[grouping]` line per sparse solve and `REPORT=1` includes the
+decision in the solver report. Run from `benchmarks/bal`.
+
+```sh
+ARAEL_SCHUR=force ARAEL_ORDERING=auto ARAEL_SCHUR_GROUPING=auto \
+ARAEL_SCHUR_GROUPING_MAX_WIDTH=12 ARAEL_SCHUR_GROUPING_L2_FACTOR=0.5 \
+BAL_ONLY=138 BENCH_SYSTEMS='arael LM f64 schur$' TIMING=1 cargo run --release
+```
+
+The standard BAL model already combines camera parameters in one
+block. Expect no candidates. Its usual explicit ordering skips
+discovery, hence the ordering override. Grouping also skips automatic
+Schur policy, iterative solves and mixed precision. The grouping
+settings never force elimination.
 
 ## On a GPU
 

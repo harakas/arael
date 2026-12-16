@@ -1103,6 +1103,33 @@ pub enum JsSchurMethod { Factorize = 0, Iterative = 1, IterativeImplicit = 2 }
 #[wasm_bindgen(js_name = "SchurGrouping")]
 pub enum JsSchurGrouping { Off = 0, Auto = 1 }
 
+#[wasm_bindgen(js_name = "SchurGroupingStatus")]
+pub enum JsSchurGroupingStatus {
+    Off = 0,
+    Grouped = 1,
+    NoReduction = 2,
+    AutomaticPolicy = 3,
+    Iterative = 4,
+    ExplicitOrdering = 5,
+    MixedPrecision = 6,
+    TooFewKept = 7,
+    OddKeptCount = 8,
+    NoCandidates = 9,
+    Incomplete = 10,
+    SharedBlock = 11,
+    InvalidEndpoint = 12,
+    WidthLimit = 13,
+    Cache = 14,
+    DeviceLimit = 15,
+    ExtraEdge = 16,
+    MissingEdge = 17,
+    DifferentNeighbors = 18,
+    NoNeighbors = 19,
+    IndexOverflow = 20,
+    InvalidStructure = 21,
+    Declined = 22,
+}
+
 /// The block supernodal Cholesky (the `blockSupernodal` tag).
 #[wasm_bindgen(js_name = "BlockSupernodalMode")]
 pub enum JsBlockSupernodalMode { Auto = 0, Always = 1, Never = 2 }
@@ -1169,6 +1196,10 @@ pub struct DecaySparseOptions {
     pub schur_solve: u32,
     #[wasm_bindgen(js_name = "schurGrouping")]
     pub schur_grouping: u32,
+    #[wasm_bindgen(js_name = "schurGroupingMaxWidth")]
+    pub schur_grouping_max_width: u32,
+    #[wasm_bindgen(js_name = "schurGroupingL2Factor")]
+    pub schur_grouping_l2_factor: f64,
     #[wasm_bindgen(js_name = "cgMaxIters")]
     pub cg_max_iters: u32,
     #[wasm_bindgen(js_name = "cgRestartEvery")]
@@ -1231,6 +1262,8 @@ impl DecaySparseOptions {
                 arael::simple_lm::SchurGrouping::Off => 0,
                 arael::simple_lm::SchurGrouping::Auto => 1,
             },
+            schur_grouping_max_width: d.schur_grouping_max_width as u32,
+            schur_grouping_l2_factor: d.schur_grouping_l2_factor,
             cg_max_iters: 0,
             cg_restart_every: 0,
             block_supernodal: match d.block_supernodal {
@@ -1275,8 +1308,13 @@ impl DecaySparseOptions {
         };
         let batch = self.block_supernodal_batch;
         let width = self.envelope_panel_width;
+        if !self.schur_grouping_l2_factor.is_finite() || self.schur_grouping_l2_factor < 0.0 {
+            return Err(js_err("schurGroupingL2Factor must be finite and nonnegative"));
+        }
         let o = SparseFaerOptions::auto()
             .with_policy(policy)
+            .with_schur_grouping_max_width(self.schur_grouping_max_width as usize)
+            .with_schur_grouping_l2_factor(self.schur_grouping_l2_factor)
             .with_schur_grouping(match self.schur_grouping {
                 0 => arael::simple_lm::SchurGrouping::Off,
                 1 => arael::simple_lm::SchurGrouping::Auto,
@@ -1485,6 +1523,9 @@ impl DecayLmResult {
         js_set(&o, "eliminatedParams", &JsValue::from_f64(p.eliminated_params as f64));
         js_set(&o, "keptParams", &JsValue::from_f64(p.kept_params as f64));
         js_set(&o, "groupedPairs", &JsValue::from_f64(p.grouped_pairs as f64));
+        js_set(&o, "groupingStatus", &JsValue::from_f64(p.grouping.status as u32 as f64));
+        js_set(&o, "groupingCandidates", &JsValue::from_f64(p.grouping.candidates as f64));
+        js_set(&o, "groupingWidth", &JsValue::from_f64(p.grouping.width as f64));
         js_set(&o, "fillRatio", &js_opt(p.fill_ratio));
         js_set(&o, "routeFlops", &match p.route_flops {
             Some((reduced, full)) => js_obj(&[("reduced", reduced), ("full", full)]),
@@ -2078,6 +2119,33 @@ pub enum JsSchurMethod { Factorize = 0, Iterative = 1, IterativeImplicit = 2 }
 #[wasm_bindgen(js_name = "SchurGrouping")]
 pub enum JsSchurGrouping { Off = 0, Auto = 1 }
 
+#[wasm_bindgen(js_name = "SchurGroupingStatus")]
+pub enum JsSchurGroupingStatus {
+    Off = 0,
+    Grouped = 1,
+    NoReduction = 2,
+    AutomaticPolicy = 3,
+    Iterative = 4,
+    ExplicitOrdering = 5,
+    MixedPrecision = 6,
+    TooFewKept = 7,
+    OddKeptCount = 8,
+    NoCandidates = 9,
+    Incomplete = 10,
+    SharedBlock = 11,
+    InvalidEndpoint = 12,
+    WidthLimit = 13,
+    Cache = 14,
+    DeviceLimit = 15,
+    ExtraEdge = 16,
+    MissingEdge = 17,
+    DifferentNeighbors = 18,
+    NoNeighbors = 19,
+    IndexOverflow = 20,
+    InvalidStructure = 21,
+    Declined = 22,
+}
+
 /// The block supernodal Cholesky (the `blockSupernodal` tag).
 #[wasm_bindgen(js_name = "BlockSupernodalMode")]
 pub enum JsBlockSupernodalMode { Auto = 0, Always = 1, Never = 2 }
@@ -2144,6 +2212,10 @@ pub struct LineSparseOptions {
     pub schur_solve: u32,
     #[wasm_bindgen(js_name = "schurGrouping")]
     pub schur_grouping: u32,
+    #[wasm_bindgen(js_name = "schurGroupingMaxWidth")]
+    pub schur_grouping_max_width: u32,
+    #[wasm_bindgen(js_name = "schurGroupingL2Factor")]
+    pub schur_grouping_l2_factor: f64,
     #[wasm_bindgen(js_name = "cgMaxIters")]
     pub cg_max_iters: u32,
     #[wasm_bindgen(js_name = "cgRestartEvery")]
@@ -2206,6 +2278,8 @@ impl LineSparseOptions {
                 arael::simple_lm::SchurGrouping::Off => 0,
                 arael::simple_lm::SchurGrouping::Auto => 1,
             },
+            schur_grouping_max_width: d.schur_grouping_max_width as u32,
+            schur_grouping_l2_factor: d.schur_grouping_l2_factor,
             cg_max_iters: 0,
             cg_restart_every: 0,
             block_supernodal: match d.block_supernodal {
@@ -2250,8 +2324,13 @@ impl LineSparseOptions {
         };
         let batch = self.block_supernodal_batch;
         let width = self.envelope_panel_width;
+        if !self.schur_grouping_l2_factor.is_finite() || self.schur_grouping_l2_factor < 0.0 {
+            return Err(js_err("schurGroupingL2Factor must be finite and nonnegative"));
+        }
         let o = SparseFaerOptions::auto()
             .with_policy(policy)
+            .with_schur_grouping_max_width(self.schur_grouping_max_width as usize)
+            .with_schur_grouping_l2_factor(self.schur_grouping_l2_factor)
             .with_schur_grouping(match self.schur_grouping {
                 0 => arael::simple_lm::SchurGrouping::Off,
                 1 => arael::simple_lm::SchurGrouping::Auto,
@@ -2460,6 +2539,9 @@ impl LineLmResult {
         js_set(&o, "eliminatedParams", &JsValue::from_f64(p.eliminated_params as f64));
         js_set(&o, "keptParams", &JsValue::from_f64(p.kept_params as f64));
         js_set(&o, "groupedPairs", &JsValue::from_f64(p.grouped_pairs as f64));
+        js_set(&o, "groupingStatus", &JsValue::from_f64(p.grouping.status as u32 as f64));
+        js_set(&o, "groupingCandidates", &JsValue::from_f64(p.grouping.candidates as f64));
+        js_set(&o, "groupingWidth", &JsValue::from_f64(p.grouping.width as f64));
         js_set(&o, "fillRatio", &js_opt(p.fill_ratio));
         js_set(&o, "routeFlops", &match p.route_flops {
             Some((reduced, full)) => js_obj(&[("reduced", reduced), ("full", full)]),

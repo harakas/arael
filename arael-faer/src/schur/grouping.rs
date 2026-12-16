@@ -15,11 +15,110 @@ pub enum SchurGrouping {
     Auto,
 }
 
+/// Outcome of pairing kept blocks. Values are also used by the exported interfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u32)]
+pub enum SchurGroupingStatus {
+    /// Off.
+    #[default]
+    Off = 0,
+    /// Grouped.
+    Grouped = 1,
+    /// No Schur reduction.
+    NoReduction = 2,
+    /// Schur policy is Auto, grouping requires Force.
+    AutomaticPolicy = 3,
+    /// Iterative Schur method.
+    Iterative = 4,
+    /// Explicit ordering.
+    ExplicitOrdering = 5,
+    /// Mixed precision requested.
+    MixedPrecision = 6,
+    /// Fewer than two kept blocks.
+    TooFewKept = 7,
+    /// Odd number of kept blocks.
+    OddKeptCount = 8,
+    /// Model supplied no candidate pairs.
+    NoCandidates = 9,
+    /// Candidate pairs leave kept blocks unmatched.
+    Incomplete = 10,
+    /// A kept block has multiple partners.
+    SharedBlock = 11,
+    /// Pair does not name two distinct kept blocks.
+    InvalidEndpoint = 12,
+    /// Combined width exceeds the configured limit.
+    WidthLimit = 13,
+    /// Wide products with couplings that fit the L2 threshold.
+    Cache = 14,
+    /// Grouped tile exceeds device limits.
+    DeviceLimit = 15,
+    /// Extra edge between kept blocks.
+    ExtraEdge = 16,
+    /// Missing edge within a proposed pair.
+    MissingEdge = 17,
+    /// Partners have different eliminated neighbors.
+    DifferentNeighbors = 18,
+    /// A pair has no eliminated neighbors.
+    NoNeighbors = 19,
+    /// Grouped indices exceed storage limits.
+    IndexOverflow = 20,
+    /// Invalid partition, diagonal or elimination set.
+    InvalidStructure = 21,
+    /// Layout declined by cost policy.
+    Declined = 22,
+}
+
+impl core::fmt::Display for SchurGroupingStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Grouped => "grouped",
+            Self::NoReduction => "no Schur reduction",
+            Self::AutomaticPolicy => "Schur policy is Auto, grouping requires Force",
+            Self::Iterative => "iterative Schur method",
+            Self::ExplicitOrdering => "explicit ordering",
+            Self::MixedPrecision => "mixed precision requested",
+            Self::TooFewKept => "fewer than two kept blocks",
+            Self::OddKeptCount => "odd number of kept blocks",
+            Self::NoCandidates => "model supplied no candidate pairs",
+            Self::Incomplete => "candidate pairs leave kept blocks unmatched",
+            Self::SharedBlock => "a kept block has multiple partners",
+            Self::InvalidEndpoint => "pair does not name two distinct kept blocks",
+            Self::WidthLimit => "combined width exceeds the configured limit",
+            Self::Cache => "wide products with couplings that fit the L2 threshold",
+            Self::DeviceLimit => "grouped tile exceeds device limits",
+            Self::ExtraEdge => "extra edge between kept blocks",
+            Self::MissingEdge => "missing edge within a proposed pair",
+            Self::DifferentNeighbors => "partners have different eliminated neighbors",
+            Self::NoNeighbors => "a pair has no eliminated neighbors",
+            Self::IndexOverflow => "grouped indices exceed storage limits",
+            Self::InvalidStructure => "invalid partition, diagonal or elimination set",
+            Self::Declined => "layout declined by cost policy",
+        })
+    }
+}
+
+/// What the grouping check saw on the original blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchurGroupingReport {
+    /// Whether grouping ran and the first reason it stopped.
+    pub status: SchurGroupingStatus,
+    /// Distinct live candidate pairs, zero if discovery was skipped.
+    pub candidates: usize,
+    /// Widest combined live span, zero without a complete matching.
+    pub width: usize,
+}
+
+use SchurGroupingStatus as Status;
+
 /// Work bounds for a proposed layout before checking its full graph.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupingCost {
     /// Width of the widest proposed pair in live scalars.
     pub width: usize,
+    /// Width of the widest eliminated block.
+    pub eliminated_width: usize,
     /// Upper bound on scalar entries in the coupling tiles if the
     /// matching is valid. Exact for uniform kept and eliminated widths.
     pub coupling_values: usize,
@@ -87,9 +186,32 @@ impl SchurGrouping {
         accept: impl FnOnce(GroupingCost) -> bool,
         propose: impl FnOnce(&mut Vec<(u32, u32)>),
     ) -> (Pattern, Option<GroupedLayout>) {
+        let (pattern, layout, _) = self.pattern_with_report(
+            part,
+            eliminated,
+            cells,
+            threads,
+            |cost| accept(cost).then_some(()).ok_or(Status::Declined),
+            propose,
+        );
+        (pattern, layout)
+    }
+
+    /// Build the same pattern as [`Self::pattern`] and retain the first
+    /// failed check. The cost policy supplies its own rejection reason.
+    pub fn pattern_with_report(
+        self,
+        part: Vec<SparseIndex>,
+        eliminated: &[usize],
+        cells: &[(u32, u32)],
+        threads: usize,
+        accept: impl FnOnce(GroupingCost) -> Result<(), SchurGroupingStatus>,
+        propose: impl FnOnce(&mut Vec<(u32, u32)>),
+    ) -> (Pattern, Option<GroupedLayout>, SchurGroupingReport) {
+        let mut report = SchurGroupingReport::default();
         let pairs = match self {
-            Self::Off => None,
-            Self::Auto => match_pairs(&part, eliminated, propose),
+            Self::Off => Err(Status::Off),
+            Self::Auto => match_pairs(&part, eliminated, propose, &mut report.candidates),
         };
         let keys = Pattern::sorted_cell_keys(
             &part,
@@ -101,13 +223,22 @@ impl SchurGrouping {
             },
             threads,
         );
-        if let Some(pairs) = pairs
-            && accept(bounds(&part, eliminated, &pairs, keys.len()))
-            && let Some((pattern, layout)) = grouped(&part, eliminated, &pairs, &keys)
-        {
-            return (pattern, Some(layout));
+        let result = pairs.and_then(|pairs| {
+            let cost = bounds(&part, eliminated, &pairs, keys.len());
+            report.width = cost.width;
+            accept(cost)?;
+            grouped(&part, eliminated, &pairs, &keys)
+        });
+        match result {
+            Ok((pattern, layout)) => {
+                report.status = Status::Grouped;
+                (pattern, Some(layout), report)
+            }
+            Err(reason) => {
+                report.status = reason;
+                (Pattern::from_sorted_keys(part.clone(), part, &keys), None, report)
+            }
         }
-        (Pattern::from_sorted_keys(part.clone(), part, &keys), None)
     }
 }
 
@@ -117,16 +248,23 @@ fn match_pairs(
     part: &[SparseIndex],
     eliminated: &[usize],
     propose: impl FnOnce(&mut Vec<(u32, u32)>),
-) -> Option<Vec<(usize, usize)>> {
-    let n = part.len().checked_sub(1)?;
-    let kept = n.checked_sub(eliminated.len())?;
-    if eliminated.is_empty() || kept < 2 || kept % 2 != 0 {
-        return None;
+    candidates: &mut usize,
+) -> Result<Vec<(usize, usize)>, Status> {
+    let n = part.len().checked_sub(1).ok_or(Status::InvalidStructure)?;
+    let kept = n.checked_sub(eliminated.len()).ok_or(Status::InvalidStructure)?;
+    if eliminated.is_empty() {
+        return Err(Status::NoReduction);
+    }
+    if kept < 2 {
+        return Err(Status::TooFewKept);
+    }
+    if kept % 2 != 0 {
+        return Err(Status::OddKeptCount);
     }
     let mut links = Vec::new();
     propose(&mut links);
-    if links.len() < kept / 2 {
-        return None;
+    if links.is_empty() {
+        return Err(Status::NoCandidates);
     }
     for (a, b) in &mut links {
         if *a > *b {
@@ -135,26 +273,36 @@ fn match_pairs(
     }
     links.sort_unstable();
     links.dedup();
-    if links.len() != kept / 2
-        || eliminated.iter().any(|&i| i >= n)
+    *candidates = links.len();
+    if links.len() < kept / 2 {
+        return Err(Status::Incomplete);
+    }
+    if eliminated.iter().any(|&i| i >= n)
         || eliminated.windows(2).any(|p| p[0] >= p[1])
         || part.windows(2).any(|p| p[0] >= p[1])
     {
-        return None;
+        return Err(Status::InvalidStructure);
     }
     let mut members = Vec::with_capacity(kept);
     let mut pairs = Vec::with_capacity(kept / 2);
     for (a, b) in links {
-        let a = part.binary_search(&(a as SparseIndex)).ok()?;
-        let b = part.binary_search(&(b as SparseIndex)).ok()?;
+        let a = part
+            .binary_search(&(a as SparseIndex))
+            .map_err(|_| Status::InvalidEndpoint)?;
+        let b = part
+            .binary_search(&(b as SparseIndex))
+            .map_err(|_| Status::InvalidEndpoint)?;
         if a == b || b >= n || eliminated.binary_search(&a).is_ok() || eliminated.binary_search(&b).is_ok() {
-            return None;
+            return Err(Status::InvalidEndpoint);
         }
         members.extend([a, b]);
         pairs.push((a, b));
     }
     members.sort_unstable();
-    members.windows(2).all(|p| p[0] != p[1]).then_some(pairs)
+    if members.windows(2).any(|p| p[0] == p[1]) {
+        return Err(Status::SharedBlock);
+    }
+    Ok(pairs)
 }
 
 fn bounds(part: &[SparseIndex], eliminated: &[usize], pairs: &[(usize, usize)], cells: usize) -> GroupingCost {
@@ -165,7 +313,11 @@ fn bounds(part: &[SparseIndex], eliminated: &[usize], pairs: &[(usize, usize)], 
     // each two distinct cells must form one coupling to a pair.
     let external = cells.saturating_sub(part.len() - 1).saturating_sub(pairs.len());
     let coupling_values = (external / 2).saturating_mul(width).saturating_mul(widest_eliminated);
-    GroupingCost { width, coupling_values }
+    GroupingCost {
+        width,
+        eliminated_width: widest_eliminated,
+        coupling_values,
+    }
 }
 
 fn grouped(
@@ -173,7 +325,7 @@ fn grouped(
     eliminated: &[usize],
     pairs: &[(usize, usize)],
     keys: &[u64],
-) -> Option<(Pattern, GroupedLayout)> {
+) -> Result<(Pattern, GroupedLayout), Status> {
     let groups = pairs.len();
     let kept = 2 * groups;
     let n = part.len() - 1;
@@ -188,7 +340,7 @@ fn grouped(
     let mut end = 0;
     cuts.push(end);
     for (i, b) in order().enumerate() {
-        label[b] = u32::try_from(i).ok()?;
+        label[b] = u32::try_from(i).map_err(|_| Status::IndexOverflow)?;
         end += part[b + 1] - part[b];
         if i >= kept || i % 2 != 0 {
             cuts.push(end);
@@ -211,22 +363,25 @@ fn grouped(
             diag += 1;
         } else if b < kept {
             if a / 2 != b / 2 {
-                return None;
+                return Err(Status::ExtraEdge);
             }
             internal += 1;
         } else if a < kept {
             offsets[b - kept + 1] += 1;
         } else {
-            return None;
+            return Err(Status::InvalidStructure);
         }
     }
-    if diag != n || internal != groups {
-        return None;
+    if diag != n {
+        return Err(Status::InvalidStructure);
+    }
+    if internal != groups {
+        return Err(Status::MissingEdge);
     }
     let mut len = 0;
     for offset in &mut offsets[1..] {
         if *offset % 2 != 0 {
-            return None;
+            return Err(Status::DifferentNeighbors);
         }
         len += *offset;
         *offset = len;
@@ -267,23 +422,23 @@ fn grouped(
                     // occurrences are already in block row order.
                     seen[g] = e;
                     rows.push(g as SparseIndex);
-                    push_offset(&mut values, width, cuts[g + 1] - cuts[g])?;
+                    push_offset(&mut values, width, cuts[g + 1] - cuts[g]).ok_or(Status::IndexOverflow)?;
                 } else if seen[g] != e {
-                    return None;
+                    return Err(Status::DifferentNeighbors);
                 }
             }
             // Every second member had a first. Equal counts prove the
             // converse, including when a pair's members are far apart.
             if rows.len() - before != (end - start) / 2 {
-                return None;
+                return Err(Status::DifferentNeighbors);
             }
         }
         rows.push(col as SparseIndex);
-        push_offset(&mut values, width, width)?;
-        ptr.push(SparseIndex::try_from(rows.len()).ok()?);
+        push_offset(&mut values, width, width).ok_or(Status::IndexOverflow)?;
+        ptr.push(SparseIndex::try_from(rows.len()).map_err(|_| Status::IndexOverflow)?);
     }
     if seen.contains(&usize::MAX) {
-        return None;
+        return Err(Status::NoNeighbors);
     }
     drop(neighbors);
     let pattern = Pattern::new_built(cuts.clone(), cuts, ptr, rows, values);
@@ -295,7 +450,7 @@ fn grouped(
             to_public.push(s as u32);
         }
     }
-    Some((
+    Ok((
         pattern,
         GroupedLayout {
             to_solver,
@@ -362,7 +517,8 @@ mod tests {
         let part = [0, 2, 4, 5, 7, 9];
         let pairs = [(5, 0), (2, 7)];
         let ok = |elim: &[usize], entries: &[(u32, u32)]| {
-            match_pairs(&part, elim, |out| out.extend_from_slice(entries)).is_some()
+            let mut candidates = 0;
+            match_pairs(&part, elim, |out| out.extend_from_slice(entries), &mut candidates).is_ok()
         };
         assert!(ok(&[2], &pairs));
         assert!(!ok(&[5], &pairs));
@@ -370,6 +526,45 @@ mod tests {
         assert!(!ok(&[2], &pairs[..1]));
         for bad in [0, 1, 2, 4, 5, 9, u32::MAX] {
             assert!(!ok(&[2], &[(0, 5), (2, bad)]));
+        }
+    }
+
+    #[test]
+    fn a_rejected_search_reports_the_first_failing_check() {
+        let part = [0, 1, 2, 3, 4, 5];
+        let links = [(0, 1), (2, 3)];
+        let cells = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (0, 1), (2, 3), (0, 4), (1, 4)];
+        let inspect = |links: &[(u32, u32)], extra: &[(u32, u32)]| {
+            let all = [&cells[..], extra].concat();
+            let (h, layout, report) = SchurGrouping::Auto.pattern_with_report(
+                part.to_vec(),
+                &[4],
+                &all,
+                1,
+                |_| Ok(()),
+                |out| out.extend_from_slice(links),
+            );
+            assert!(layout.is_none());
+            assert_eq!(h.parts(), ordinary(&part, &all).parts());
+            report.status
+        };
+        assert_eq!(inspect(&[], &[]), Status::NoCandidates);
+        assert_eq!(inspect(&links[..1], &[]), Status::Incomplete);
+        assert_eq!(inspect(&[(0, 1), (0, 2)], &[]), Status::SharedBlock);
+        assert_eq!(inspect(&[(0, 1), (2, 4)], &[]), Status::InvalidEndpoint);
+        assert_eq!(inspect(&links, &[(1, 2)]), Status::ExtraEdge);
+        assert_eq!(inspect(&links, &[(3, 4)]), Status::DifferentNeighbors);
+        assert_eq!(inspect(&links, &[]), Status::NoNeighbors);
+        for (elim, expected) in [(&[3, 4][..], Status::OddKeptCount), (&[0, 1, 2, 3], Status::TooFewKept)] {
+            let (_, _, report) = SchurGrouping::Auto.pattern_with_report(
+                part.to_vec(),
+                elim,
+                &cells,
+                1,
+                |_| panic!("unexpected pricing"),
+                |_| panic!("unexpected discovery"),
+            );
+            assert_eq!(report.status, expected);
         }
     }
 
