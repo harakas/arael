@@ -7021,13 +7021,12 @@ fn bind_layout_positions<T: crate::utils::Float, P: LmProblemInternals<T> + ?Siz
     grouping: Option<Arc<GroupedLayout>>,
 ) -> PositionStream {
     let mut resolver = arael_faer::bsc::PositionResolver::new(hsym);
+    let mut bind = |i: u32, j: u32| resolver.resolve_tile(i as usize, j as usize);
     let mut positions = PositionStream::new();
     positions.grouping = grouping;
-    problem.bind_hessian_positions(
-        &mut crate::store::HessianBinder::Tiled(&mut |i, j| resolver.resolve_tile(i as usize, j as usize)),
-        &mut positions,
-        ctx,
-    );
+    // the pairs' lower rectangles first: the problem's binding closes the stream
+    positions.bind_pair_lower(&mut bind);
+    problem.bind_hessian_positions(&mut crate::store::HessianBinder::Tiled(&mut bind), &mut positions, ctx);
     positions.grouping = None;
     positions
 }
@@ -8082,11 +8081,12 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         let positions = bind_layout_positions(problem, &hsym, ctx, self.grouping.clone());
         if vb {
             info!(
-                "assembly: {} tiles and {} scatter positions ({:.1} MB), against {} Hessian values",
+                "assembly: {} tiles and {} scatter positions ({:.1} MB), against {} Hessian values, {}",
                 positions.tiles(),
                 positions.positions().len(),
                 positions.bytes() as f64 / 1e6,
                 hsym.val_count(),
+                if positions.covers(hsym.val_count()) { "the tiles cover them" } else { "zeroed before each scatter" },
             );
         }
         let mut h = arael_faer::bsc::SparseBlockColMat::zeroed(hsym);

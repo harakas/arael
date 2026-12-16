@@ -29,7 +29,7 @@ use faer::Index;
 use faer::traits::ComplexField;
 
 mod grouping;
-pub use grouping::{GroupedLayout, GroupingCost, SchurGrouping, SchurGroupingReport, SchurGroupingStatus};
+pub use grouping::{GroupedLayout, GroupingCost, PairSpan, SchurGrouping, SchurGroupingReport, SchurGroupingStatus};
 
 mod sealed {
     pub trait Sealed {}

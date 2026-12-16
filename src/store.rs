@@ -563,12 +563,16 @@ struct TileEntry {
     stride: ValueIndex,
     /// The block's index in its array.
     index: u32,
-    /// The store the block is in, and the array of that store.
+    /// The store the block is in, and the array of that store;
+    /// [`ZERO_TILE`] for a tile no block writes, which the scatter zeros.
     store: u8,
     array: u8,
     rows: u8,
     cols: u8,
 }
+
+/// The store number of a zero tile ([`PositionStream::bind_pair_lower`]).
+const ZERO_TILE: u8 = u8::MAX;
 
 /// The scatter targets of a bound pattern: what every assembly of a
 /// solve replays. Built by binding the root's block stores against the
@@ -674,18 +678,42 @@ impl PositionStream {
         (base, stride, panel)
     }
 
+    /// Bind the lower rectangle of each grouped pair's diagonal tile.
+    /// Every block binds above the diagonal, so no block writes there;
+    /// the scatter writes it as zeros, as a self block writes its lower
+    /// triangle, and the tiles still cover every cell of the buffer they
+    /// reach. Call while the stream holds the layout, before
+    /// [`finish`](Self::finish).
+    pub(crate) fn bind_pair_lower(&mut self, bind: &mut dyn FnMut(u32, u32) -> (usize, usize, usize)) {
+        let Some(layout) = self.grouping.clone() else { return };
+        for p in layout.pair_spans() {
+            let (base, stride, panel) = bind((p.start + p.first) as u32, p.start as u32);
+            assert!(stride < TRANSPOSE as usize, "tile stride exceeds the Hessian index range");
+            self.push_entry(base, stride, panel, ZERO_TILE, 0, 0, p.second, p.first);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_tile(
         &mut self, base: usize, stride: usize, panel: usize,
         store: usize, array: usize, index: usize, rows: usize, cols: usize,
     ) {
-        assert!(store <= u8::MAX as usize && array <= u8::MAX as usize,
-            "the position stream holds up to {} stores of {} arrays", u8::MAX, u8::MAX);
+        // the last store number marks a zero tile
+        assert!(store < ZERO_TILE as usize && array <= u8::MAX as usize,
+            "the position stream holds up to {} stores of {} arrays", ZERO_TILE, u8::MAX as usize + 1);
+        self.push_entry(base, stride, panel, store as u8, array as u8, index as u32, rows, cols);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_entry(
+        &mut self, base: usize, stride: usize, panel: usize,
+        store: u8, array: u8, index: u32, rows: usize, cols: usize,
+    ) {
         assert!(rows <= u8::MAX as usize && cols <= u8::MAX as usize,
             "a tile of {} by {}: an entity's block spans up to {} parameters", rows, cols, u8::MAX);
         self.tiles.push(TileEntry {
-            base: value_index(base), stride: value_index(stride), index: index as u32,
-            store: store as u8, array: array as u8, rows: rows as u8, cols: cols as u8,
+            base: value_index(base), stride: value_index(stride), index,
+            store, array, rows: rows as u8, cols: cols as u8,
         });
         self.panels.push(value_index(panel));
     }
@@ -824,10 +852,16 @@ fn scatter_chunk<S: TileSource, F: crate::utils::Float>(stores: &[S], chunk: &mu
     let vals = &mut *chunk.vals;
     let mut tile = usize::MAX;
     for e in chunk.tiles {
-        let store = &stores[e.store as usize];
         let (base, stride) = (e.base as usize - chunk.start, (e.stride & !TRANSPOSE) as usize);
         let assign = e.base as usize != tile;
         tile = e.base as usize;
+        if e.store == ZERO_TILE {
+            for c in 0..e.cols as usize {
+                vals[base + c * stride..][..e.rows as usize].fill(F::zero());
+            }
+            continue;
+        }
+        let store = &stores[e.store as usize];
         if e.stride & TRANSPOSE != 0 {
             store.transposed_block(e.array, e.index, vals, base, stride, assign);
         } else if assign {
@@ -4074,6 +4108,71 @@ mod tests {
         expected[3 * N6 + 2] = v[1] + v[2];
         expected[2 * N6 + 3] = 0.0;
         expected[3 * N6 + 3] = v[3] + v[3];
+        assert_tiles(&vals, &expected);
+    }
+
+    /// Entities 1 and 2 paired, 0 eliminated: the pair's diagonal tile
+    /// holds both self blocks and their cross block above the diagonal,
+    /// and nothing binds below it. The zero tile completes the coverage,
+    /// so the scatter writes every cell of a buffer that held NaN.
+    #[test]
+    fn a_pairs_lower_rectangle_is_written_as_zeros() {
+        let mut s = TwoArrays::default();
+        for (e, idx) in [[0u32, 1], [2, 3], [4, 5]].into_iter().enumerate() {
+            s.selfs.push(e as u32, &idx);
+        }
+        s.selfs.finish();
+        for (k, d) in [[1.0, -0.25], [0.2, 1.5], [-1.0, 0.3]].iter().enumerate() {
+            s.selfs.add_residual(false, k, 0.5, d);
+        }
+        for (a, b) in [([0, 1], [2, 3]), ([0, 1], [4, 5]), ([2, 3], [4, 5])] {
+            s.cross.push(&a, &b);
+        }
+        s.cross.finish();
+        for (k, (a, b)) in [([1.0, -0.5], [0.25, 2.0]), ([0.3, 0.7], [-0.6, 0.1]), ([-0.2, 0.9], [1.1, 0.4])].iter().enumerate() {
+            s.cross.block_mut(false, k).add_residual_cross(a, b);
+        }
+        let stores = vec![s];
+        let cells = [(0, 0), (2, 2), (4, 4), (0, 2), (0, 4), (2, 4)];
+        let (pattern, layout) = arael_faer::schur::SchurGrouping::Auto.pattern(
+            vec![0, 2, 4, 6], &[0], &cells, 1, |_| true, |out| out.push((2, 4)));
+        let layout = std::sync::Arc::new(layout.expect("the pair groups"));
+        assert_eq!(layout.to_public(), &[0, 1, 2, 3, 4, 5]);
+        let len = pattern.val_count();
+        assert_eq!(len, 4 + 8 + 16);
+        let mut resolver = arael_faer::bsc::PositionResolver::new(&pattern);
+        let mut bind = |i: u32, j: u32| resolver.resolve_tile(i as usize, j as usize);
+        let mut bound = |lower: bool| {
+            let mut stream = PositionStream::new();
+            stream.grouping = Some(layout.clone());
+            if lower {
+                stream.bind_pair_lower(&mut bind);
+            }
+            stores[0].selfs.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 0);
+            stores[0].cross.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 1);
+            stream.finish(1);
+            stream
+        };
+        assert!(!bound(false).covers(len), "the blocks leave the 2 by 2 lower rectangle");
+        let stream = bound(true);
+        assert_eq!(stream.tiles(), 7);
+        assert!(stream.covers(len));
+        let mut vals = vec![f64::NAN; len];
+        scatter_tiles(&stores, &stream, &mut vals);
+        let mut dense = vec![0.0; N6 * N6];
+        stores[0].selfs.accumulate_hessian(&mut dense);
+        stores[0].cross.accumulate_hessian(&mut dense);
+        let mut expected = vec![f64::NAN; len];
+        let mut resolver = arael_faer::bsc::PositionResolver::new(&pattern);
+        // tiles (E0, E0), (E0, pair), (pair, pair) by their scalar ranges:
+        // the dense sum above the diagonal, zero below it
+        for (rows, cols) in [(0..2, 0..2), (0..2, 2..6), (2..6, 2..6)] {
+            for i in rows.clone() {
+                for j in cols.clone() {
+                    expected[resolver.resolve(i, j)] = if i <= j { dense[i * N6 + j] } else { 0.0 };
+                }
+            }
+        }
         assert_tiles(&vals, &expected);
     }
 
