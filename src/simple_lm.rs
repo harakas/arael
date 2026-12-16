@@ -5502,14 +5502,18 @@ pub struct GpuDevice {
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
 type DeviceSlot<D> = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<D>>>>;
 
-/// The device in `slot`, made by `make` on first use.
+/// The device in `slot`, made by `make` on first use, which logs what the
+/// device could not find out ([`arael_gpu::Device::open_warnings`]).
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
-fn device_in<D>(slot: &DeviceSlot<D>, make: impl FnOnce() -> Result<D, arael_gpu::GpuError>) -> Result<std::sync::Arc<D>, arael_gpu::GpuError> {
+fn device_in<D: arael_gpu::Device>(slot: &DeviceSlot<D>, make: impl FnOnce() -> Result<D, arael_gpu::GpuError>) -> Result<std::sync::Arc<D>, arael_gpu::GpuError> {
     let mut shared = slot.lock().unwrap();
     if let Some(d) = shared.as_ref() {
         return Ok(d.clone());
     }
     let d = std::sync::Arc::new(make()?);
+    for w in d.open_warnings() {
+        warn!("{w}");
+    }
     *shared = Some(d.clone());
     Ok(d)
 }

@@ -457,6 +457,10 @@ impl<D: Device> Device for Traced<D> {
         self.inner.l2_cache_bytes()
     }
 
+    fn open_warnings(&self) -> &[String] {
+        self.inner.open_warnings()
+    }
+
     fn alloc(&self, bytes: usize) -> Result<Self::Block, GpuError> {
         let inner = self.inner.alloc(bytes)?;
         let id = next();
