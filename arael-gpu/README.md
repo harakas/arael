@@ -128,7 +128,9 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 With `tile_groups` unset, `GpuSchur` estimates the number of products.
 For direct f64 solves on discrete CUDA devices, arael can request one
 group based on the coupling widths, their layout and the device's L2
-cache size. `Device::l2_cache_bytes()` returns zero if unknown.
+cache size. `Device::l2_cache_bytes()` returns zero where none is
+reported: on Metal by choice, as Schur grouping's cache check, which a zero
+skips, is not wanted on Apple GPUs.
 
 `GpuCgParams` (conjugate gradients):
 

@@ -819,6 +819,13 @@ impl Device for MetalDevice {
         &self.arch
     }
 
+    /// Zero by choice, not for lack of a number ([`Device::l2_cache_bytes`]):
+    /// Schur grouping's cache check, which a zero skips, is not wanted on
+    /// Apple GPUs.
+    fn l2_cache_bytes(&self) -> usize {
+        0
+    }
+
     fn allocations(&self) -> usize {
         self.pool.allocations()
     }
@@ -1162,6 +1169,8 @@ mod tests {
         assert!(!a.has_f64);
         assert!(a.multiprocessors >= 7, "{a:?}");
         assert!(a.shared_bytes >= 32 * 1024, "{a:?}");
+        // no L2 size, so Schur grouping applies whatever the problem's size
+        assert_eq!(dev.l2_cache_bytes(), 0);
         assert!(matches!(MetalDevice::new(99), Err(GpuError::Unavailable(_))));
     }
 

@@ -839,7 +839,12 @@ pub trait Device: Send + Sync {
     /// What this device's kernels are specialised on.
     fn arch(&self) -> &Arch;
 
-    /// The device's L2 cache capacity in bytes, or zero when unknown.
+    /// The device's L2 cache capacity in bytes, or zero for none reported.
+    /// CUDA and HIP report theirs. Metal reports zero by choice: its API has
+    /// no cache size query, and on Apple GPUs Schur grouping is never slower
+    /// than separate blocks, also where the couplings fit in the GPU's cache,
+    /// so the grouping's cache check, which a zero skips, is not wanted
+    /// there. The CPU device reports zero.
     fn l2_cache_bytes(&self) -> usize {
         0
     }
