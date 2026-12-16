@@ -139,6 +139,8 @@ fn wasm_interface_matches_rust_exactly() {
     assert_eq!(g("th_fell_back"), r.threads.fell_back() as u8 as f64);
     assert_eq!(g("th_has_sweeps"), r.threads.sweeps.is_some() as u8 as f64);
     assert_eq!(g("enum_schur_force"), 1.0);
+    assert_eq!(g("schur_grouping_default"), 0.0);
+    assert_eq!(g("schur_grouping_auto"), 1.0);
     assert_eq!(g("iterations"), r.iterations as f64);
     assert_eq!(g("start_cost"), r.start_cost);
     assert_eq!(g("end_cost"), r.end_cost);

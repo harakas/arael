@@ -1008,6 +1008,7 @@ using FaerOrdering [[deprecated(\"renamed to SolveOrdering\")]] = arael::SolveOr
 using arael::EnvelopeMode;
 using arael::BlockSupernodalMode;
 using arael::SchurMethod;
+using arael::SchurGrouping;
 using SchurSolve [[deprecated(\"renamed to SchurMethod\")]] = arael::SchurMethod;
 using arael::GpuBackend;
 using arael::GpuWide;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arael_faer::bsc::SymbolicSparseBlockColMat;
 use arael_faer::cg::CgParams;
-use arael_faer::schur::{SchurReal, SchurSymbolic};
+use arael_faer::schur::{GroupedLayout, SchurReal, SchurSymbolic};
 use arael_faer::{SparseIndex, ValueIndex};
 use arael_gpu::lm::{N_SCALARS, S_COST_TRY, S_COST_X, Scalars};
 use arael_gpu::schur::STATUS_BYTES;
@@ -121,6 +121,7 @@ struct Route<T, D: Device> {
     attempt_graph: Option<(u64, D::Graph)>,
     tail_graph: Option<(u64, D::Graph)>,
     step_graph: Option<((u64, u64), D::Graph)>,
+    grouping: Option<Arc<GroupedLayout>>,
     asm: DeviceAssembly<T, D>,
     vec: LmVectors<D>,
     /// The undamped diagonal of the last compute that read it back.
@@ -166,6 +167,15 @@ impl<T, D: Device> DeviceSolver<T, D> {
     /// host keeps them.
     fn values(&self) -> Values {
         Values::of(core::mem::size_of::<T>(), self.wide)
+    }
+}
+
+/// Append a model vector in device order to the upload buffer.
+fn pack<T: SchurReal>(host: &mut Vec<f64>, src: &[T], grouping: Option<&GroupedLayout>) {
+    if let Some(layout) = grouping {
+        host.extend(layout.to_public().iter().map(|&i| SchurReal::to_f64(src[i as usize])));
+    } else {
+        host.extend(src.iter().map(|&v| SchurReal::to_f64(v)));
     }
 }
 
@@ -363,15 +373,31 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         Ok(solved)
     }
 
-    fn build_route(&mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, bdiag_pos: &[ValueIndex], threads: usize, structure: Option<crate::device::DeviceStructure>) -> Result<(), GpuError> {
+    fn build_route(
+        &mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>,
+        bdiag_pos: &[ValueIndex], threads: usize, mut structure: Option<crate::device::DeviceStructure>,
+        grouping: Option<Arc<GroupedLayout>>,
+    ) -> Result<(), GpuError> {
         self.route = None;
         if self.schur.is_none() {
             return Ok(());
         }
         let dev = &self.dev;
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "route"));
-        let asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, None)?;
+        if let Some(layout) = &grouping {
+            let st = structure.get_or_insert_with(|| crate::device::structure_of(root));
+            for i in st.idx.iter_mut().flatten() {
+                if *i != arael_gpu::FIXED {
+                    *i = layout.to_solver()[*i as usize];
+                }
+            }
+        }
+        let mut asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, None)?;
+        if let Some(layout) = &grouping {
+            asm.restore_public_indices(layout);
+        }
         self.route = Some(Route {
+            grouping,
             attempt_graph: None,
             tail_graph: None,
             step_graph: None,
@@ -420,7 +446,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         }
         let n = grad.len();
         r.host.clear();
-        r.host.extend(params.iter().map(|&v| SchurReal::to_f64(v)));
+        pack(&mut r.host, params, r.grouping.as_deref());
         on_device(r.vec.write_x(&r.host), "upload of the parameters")?;
         let (g, h, cost) = (gs.rhs_target(), gs.h_target(), r.vec.slot(S_COST_X));
         stamp(&*dev, timed, LIN.0)?;
@@ -430,8 +456,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         let diag = r.vec.diag();
         let read = read_values(&**r.asm.device(), &[(g.0, g.1, n, values), (diag.0, diag.1, n, values), (cost.0, cost.1, 1, wide)], &mut r.bytes, &mut r.host);
         on_device(read, "read of the gradient")?;
-        narrow(grad, &r.host[..n]);
-        narrow(&mut r.diag_host, &r.host[n..2 * n]);
+        narrow(grad, &r.host[..n], r.grouping.as_deref());
+        narrow(&mut r.diag_host, &r.host[n..2 * n], r.grouping.as_deref());
         r.live = true;
         let cost = T::from(r.host[2 * n]).unwrap();
         self.linearized = timed;
@@ -453,7 +479,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             assert!(r.live, "a damped solve on the device follows a compute there");
             let n = diagonal.len();
             r.host.clear();
-            r.host.extend(diagonal.iter().chain(damp).map(|&v| SchurReal::to_f64(v)));
+            pack(&mut r.host, diagonal, r.grouping.as_deref());
+            pack(&mut r.host, damp, r.grouping.as_deref());
             on_device(r.vec.write_damping(&r.host[..n], &r.host[n..]), "upload of the diagonal and the damping scale")?;
         }
         let (stats, _) = self.attempt(lambda)?;
@@ -463,7 +490,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             let r = self.route.as_mut().expect("a device route");
             let s = gs.step_view();
             on_device(read_values(&**r.asm.device(), &[(s.0, s.1, delta.len(), values)], &mut r.bytes, &mut r.host), "read of the step")?;
-            narrow(delta, &r.host);
+            narrow(delta, &r.host, r.grouping.as_deref());
         }
         Ok(stats)
     }
@@ -475,7 +502,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         r.floor = floor;
         r.accept_due = false;
         r.host.clear();
-        r.host.extend(x.iter().map(|&v| SchurReal::to_f64(v)));
+        pack(&mut r.host, x, r.grouping.as_deref());
         on_device(r.vec.write_x(&r.host), "upload of the parameters")?;
         if r.live {
             // this linearization was assembled there: its diagonal pass only
@@ -587,8 +614,12 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.wide.decode(&scalars, &mut values);
         // the read above waited for the attempt, and for the linearization
         // queued before it
+        let mut attempt = resident_attempt(solved.is_some(), &Scalars::from_values(&values));
+        if let (Some(layout), Some((i, _))) = (&r.grouping, &mut attempt.fault) {
+            *i = layout.to_public()[*i] as usize;
+        }
         self.collect(true)?;
-        Ok((solved, resident_attempt(solved.is_some(), &Scalars::from_values(&values))))
+        Ok((solved, attempt))
     }
 
     fn accept(&mut self) {
@@ -602,7 +633,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         let r = self.route.as_mut().expect("a resident solve has its device route");
         let at = r.vec.x();
         on_device(read_values(&**r.asm.device(), &[(at.0, at.1, x.len(), values)], &mut r.bytes, &mut r.host), "read of the parameters")?;
-        narrow(x, &r.host);
+        narrow(x, &r.host, r.grouping.as_deref());
         Ok(())
     }
 
@@ -614,9 +645,9 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         let (g, d, s) = (gs.rhs_target(), r.vec.diag(), gs.step_view());
         let read = read_values(&**r.asm.device(), &[(g.0, g.1, n, values), (d.0, d.1, n, values), (s.0, s.1, n, values)], &mut r.bytes, &mut r.host);
         on_device(read, "read of the vectors")?;
-        narrow(grad, &r.host[..n]);
-        narrow(diagonal, &r.host[n..2 * n]);
-        narrow(step, &r.host[2 * n..]);
+        narrow(grad, &r.host[..n], r.grouping.as_deref());
+        narrow(diagonal, &r.host[n..2 * n], r.grouping.as_deref());
+        narrow(step, &r.host[2 * n..], r.grouping.as_deref());
         Ok(())
     }
 

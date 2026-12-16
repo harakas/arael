@@ -161,6 +161,11 @@ exported enums (`SchurPolicy`, `SolveOrdering`, `EnvelopeMode`,
 `LmStatus`, `ReducedOrdering`, `CovMode` and `CovOrdering` name the
 other tags.
 
+With `opts.schur = SchurPolicy.Force`, set
+`opts.schurGrouping = SchurGrouping.Auto` to
+[group compatible kept blocks](SOLVERS.md#grouping-kept-blocks).
+The default is `SchurGrouping.Off`. The plan reports `groupedPairs`.
+
 ```js
 const r = g.solveSparse(LmConfig.wellConditioned());
 r.startCost; r.endCost; r.iterations; r.acceptedIterations;

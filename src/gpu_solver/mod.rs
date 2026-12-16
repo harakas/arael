@@ -96,7 +96,11 @@ pub(crate) trait GpuSolver<T>: Send {
     /// values; the model's working copies are current. `structure` is the
     /// root's structure when the caller walked it already. Nothing without
     /// a reduction.
-    fn build_route(&mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, bdiag_pos: &[ValueIndex], threads: usize, structure: Option<crate::device::DeviceStructure>) -> Result<(), GpuError>;
+    fn build_route(
+        &mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>,
+        bdiag_pos: &[ValueIndex], threads: usize, structure: Option<crate::device::DeviceStructure>,
+        grouping: Option<std::sync::Arc<arael_faer::schur::GroupedLayout>>,
+    ) -> Result<(), GpuError>;
     /// Whether the route is built.
     fn has_route(&self) -> bool;
     /// Whether the device holds the last compute's H and gradient.
@@ -162,9 +166,15 @@ fn resident_attempt(solved: bool, s: &arael_gpu::lm::Scalars) -> ResidentAttempt
     }
 }
 
-/// `src`, f64 on the device, into `dst` in the solver's scalar.
-fn narrow<T: crate::utils::Float>(dst: &mut [T], src: &[f64]) {
-    for (d, &v) in dst.iter_mut().zip(src) {
-        *d = T::from(v).unwrap();
+/// Convert a device vector back into the model's scalar and parameter order.
+fn narrow<T: crate::utils::Float>(dst: &mut [T], src: &[f64], grouping: Option<&arael_faer::schur::GroupedLayout>) {
+    if let Some(layout) = grouping {
+        for (d, &i) in dst.iter_mut().zip(layout.to_solver()) {
+            *d = T::from(src[i as usize]).unwrap();
+        }
+    } else {
+        for (d, &v) in dst.iter_mut().zip(src) {
+            *d = T::from(v).unwrap();
+        }
     }
 }

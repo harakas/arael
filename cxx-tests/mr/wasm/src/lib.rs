@@ -1100,6 +1100,9 @@ pub enum JsEnvelopeMode { Auto = 0, Always = 1, Never = 2 }
 #[wasm_bindgen(js_name = "SchurMethod")]
 pub enum JsSchurMethod { Factorize = 0, Iterative = 1, IterativeImplicit = 2 }
 
+#[wasm_bindgen(js_name = "SchurGrouping")]
+pub enum JsSchurGrouping { Off = 0, Auto = 1 }
+
 /// The block supernodal Cholesky (the `blockSupernodal` tag).
 #[wasm_bindgen(js_name = "BlockSupernodalMode")]
 pub enum JsBlockSupernodalMode { Auto = 0, Always = 1, Never = 2 }
@@ -1164,6 +1167,8 @@ pub struct DecaySparseOptions {
     pub cg_tol: f64,
     #[wasm_bindgen(js_name = "schurSolve")]
     pub schur_solve: u32,
+    #[wasm_bindgen(js_name = "schurGrouping")]
+    pub schur_grouping: u32,
     #[wasm_bindgen(js_name = "cgMaxIters")]
     pub cg_max_iters: u32,
     #[wasm_bindgen(js_name = "cgRestartEvery")]
@@ -1222,6 +1227,10 @@ impl DecaySparseOptions {
             obvious_flop_ratio,
             cg_tol: arael::simple_lm::CgParams::default().tol,
             schur_solve: 0,
+            schur_grouping: match d.schur_grouping {
+                arael::simple_lm::SchurGrouping::Off => 0,
+                arael::simple_lm::SchurGrouping::Auto => 1,
+            },
             cg_max_iters: 0,
             cg_restart_every: 0,
             block_supernodal: match d.block_supernodal {
@@ -1268,6 +1277,11 @@ impl DecaySparseOptions {
         let width = self.envelope_panel_width;
         let o = SparseFaerOptions::auto()
             .with_policy(policy)
+            .with_schur_grouping(match self.schur_grouping {
+                0 => arael::simple_lm::SchurGrouping::Off,
+                1 => arael::simple_lm::SchurGrouping::Auto,
+                t => return Err(js_err(&format!("unknown schur grouping tag {t}"))),
+            })
             .with_ordering(ordering)
             .with_envelope_schur(envelope)
             .with_envelope_panel_width((width > 0).then_some(width as usize))
@@ -1470,6 +1484,7 @@ impl DecayLmResult {
         js_set(&o, "eliminatedBlocks", &JsValue::from_f64(p.eliminated_blocks as f64));
         js_set(&o, "eliminatedParams", &JsValue::from_f64(p.eliminated_params as f64));
         js_set(&o, "keptParams", &JsValue::from_f64(p.kept_params as f64));
+        js_set(&o, "groupedPairs", &JsValue::from_f64(p.grouped_pairs as f64));
         js_set(&o, "fillRatio", &js_opt(p.fill_ratio));
         js_set(&o, "routeFlops", &match p.route_flops {
             Some((reduced, full)) => js_obj(&[("reduced", reduced), ("full", full)]),
@@ -2060,6 +2075,9 @@ pub enum JsEnvelopeMode { Auto = 0, Always = 1, Never = 2 }
 #[wasm_bindgen(js_name = "SchurMethod")]
 pub enum JsSchurMethod { Factorize = 0, Iterative = 1, IterativeImplicit = 2 }
 
+#[wasm_bindgen(js_name = "SchurGrouping")]
+pub enum JsSchurGrouping { Off = 0, Auto = 1 }
+
 /// The block supernodal Cholesky (the `blockSupernodal` tag).
 #[wasm_bindgen(js_name = "BlockSupernodalMode")]
 pub enum JsBlockSupernodalMode { Auto = 0, Always = 1, Never = 2 }
@@ -2124,6 +2142,8 @@ pub struct LineSparseOptions {
     pub cg_tol: f64,
     #[wasm_bindgen(js_name = "schurSolve")]
     pub schur_solve: u32,
+    #[wasm_bindgen(js_name = "schurGrouping")]
+    pub schur_grouping: u32,
     #[wasm_bindgen(js_name = "cgMaxIters")]
     pub cg_max_iters: u32,
     #[wasm_bindgen(js_name = "cgRestartEvery")]
@@ -2182,6 +2202,10 @@ impl LineSparseOptions {
             obvious_flop_ratio,
             cg_tol: arael::simple_lm::CgParams::default().tol,
             schur_solve: 0,
+            schur_grouping: match d.schur_grouping {
+                arael::simple_lm::SchurGrouping::Off => 0,
+                arael::simple_lm::SchurGrouping::Auto => 1,
+            },
             cg_max_iters: 0,
             cg_restart_every: 0,
             block_supernodal: match d.block_supernodal {
@@ -2228,6 +2252,11 @@ impl LineSparseOptions {
         let width = self.envelope_panel_width;
         let o = SparseFaerOptions::auto()
             .with_policy(policy)
+            .with_schur_grouping(match self.schur_grouping {
+                0 => arael::simple_lm::SchurGrouping::Off,
+                1 => arael::simple_lm::SchurGrouping::Auto,
+                t => return Err(js_err(&format!("unknown schur grouping tag {t}"))),
+            })
             .with_ordering(ordering)
             .with_envelope_schur(envelope)
             .with_envelope_panel_width((width > 0).then_some(width as usize))
@@ -2430,6 +2459,7 @@ impl LineLmResult {
         js_set(&o, "eliminatedBlocks", &JsValue::from_f64(p.eliminated_blocks as f64));
         js_set(&o, "eliminatedParams", &JsValue::from_f64(p.eliminated_params as f64));
         js_set(&o, "keptParams", &JsValue::from_f64(p.kept_params as f64));
+        js_set(&o, "groupedPairs", &JsValue::from_f64(p.grouped_pairs as f64));
         js_set(&o, "fillRatio", &js_opt(p.fill_ratio));
         js_set(&o, "routeFlops", &match p.route_flops {
             Some((reduced, full)) => js_obj(&[("reduced", reduced), ("full", full)]),

@@ -4401,6 +4401,34 @@ fn pose_world_f32() -> PoseWorldF {
     PoseWorldF { poses, cams, points }
 }
 
+#[test]
+fn grouped_f32_steps_keep_the_model_order() {
+    use arael::simple_lm::{LmConfig, SchurGrouping, SparseFaer};
+    let mut scene = pose_world_f32();
+    scene.poses.truncate(scene.cams.len());
+    for pose in scene.poses.iter_mut() {
+        pose.images.truncate(1);
+    }
+    let start = 2 * scene.poses.len() + scene.cams.len();
+    let end = start + 2 * scene.points.len();
+    let cfg = LmConfig::well_conditioned().with_max_iters(2);
+    let host = options(None, true).with_marginalize(start..end);
+    let reference = scene.clone().solve_with(&mut SparseFaer::from_options(&host), &cfg).unwrap();
+    for gpu in f32_devices() {
+        let opts = options(Some(&gpu), true)
+            .with_marginalize(start..end)
+            .with_schur_grouping(SchurGrouping::Auto);
+        let mut solver = SparseFaer::from_options(&opts);
+        let result = scene.clone().solve_with(&mut solver, &cfg).unwrap();
+        assert!(looped(result.gpu));
+        assert_eq!(solver.plan().unwrap().grouped_pairs, scene.cams.len());
+        assert_eq!(result.accepted_iterations, reference.accepted_iterations);
+        for (&x, &y) in result.x.iter().zip(&reference.x) {
+            assert!((x - y).abs() <= 2e-4 * (1.0 + y.abs()), "{gpu:?}: {x} vs {y}");
+        }
+    }
+}
+
 /// The mixed form: own cross blocks per observation, the image's shared
 /// one, the entities through the instance's ref, the image's refs and the
 /// pose two levels up.

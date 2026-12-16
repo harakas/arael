@@ -126,6 +126,32 @@ Under `Never` a named set becomes the factorization's ordering instead
 inside the factorization. `with_ordering` controls that directly; see
 `SolveOrdering`.
 
+### Grouping kept blocks
+
+`SchurGrouping::Auto` lets the direct Schur solver combine compatible
+pairs of kept blocks. The default is `Off`.
+
+```rust,ignore
+let opts = SparseFaerOptions::default()
+    .with_policy(SchurPolicy::Force)
+    .with_schur_grouping(SchurGrouping::Auto);
+```
+
+The model proposes pairs from parent-owned cross blocks. For example,
+an image can hold the cross block between its pose and camera. Each
+kept block must have exactly one kept neighbor. Both members must
+couple to the same nonempty set of eliminated blocks. The solver
+checks the actual Hessian before combining any pair.
+
+Grouping requires forced Schur, automatic ordering, direct factorization
+without mixed precision and a combined width of at most eight per pair.
+On a GPU with known L2 cache capacity, a grouped product wider
+than one warp stays split if the transformed coupling tiles fit
+in that cache. `SchurPlan::grouped_pairs`
+reports how many pairs were combined. Parameter indices and the
+elimination set stay the same. On small problems the extra setup and
+wider products can cost more than grouping saves.
+
 ### The block supernodal Cholesky
 
 `SparseFaer` factorizes in block form by default: the model's blocks are

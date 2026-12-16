@@ -335,6 +335,19 @@ fn build_nested() -> NestedWorld {
 }
 
 #[test]
+fn only_the_nested_root_proposes_parent_owned_pairs() {
+    let mut flat = build_flat();
+    let mut nested = build_nested();
+    let mut links = Vec::new();
+    flat.serialize(&mut Vec::new());
+    flat.schur_grouping_candidates(&mut links);
+    assert!(links.is_empty());
+    nested.serialize(&mut Vec::new());
+    nested.schur_grouping_candidates(&mut links);
+    assert_eq!(links, [(0, 6), (0, 7), (2, 6), (2, 7), (4, 6), (4, 7)]);
+}
+
+#[test]
 fn ancestor_coupling_matches_the_flat_form() {
     let manual = manual_cost();
     let mut a = build_flat();

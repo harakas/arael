@@ -403,6 +403,10 @@ describes each field:
 - `ordering` (`SolveOrdering`);
 - `envelope` (`EnvelopeMode`) and `envelope_panel_width`;
 - `supernodal`, `narrow_band`;
+- `schur_grouping` defaults to `SchurGrouping.OFF`. With
+  `schur = SchurPolicy.FORCE`, set it to `SchurGrouping.AUTO` to
+  [group compatible kept blocks](SOLVERS.md#grouping-kept-blocks).
+  The plan reports `grouped_pairs`.
 - `schur_solve` (`SchurMethod`: Cholesky, or preconditioned conjugate
   gradients on the formed or the implicit reduced system; the
   iterative ones need `schur = SchurPolicy.FORCE`), with `cg_tol`,

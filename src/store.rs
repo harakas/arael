@@ -590,6 +590,8 @@ struct TileEntry {
 /// to one position per entry, and the stores replay them in walk order.
 #[derive(Clone, Debug, Default)]
 pub struct PositionStream {
+    // Present only while binding into a permuted block matrix.
+    pub(crate) grouping: Option<std::sync::Arc<arael_faer::schur::GroupedLayout>>,
     /// One position per entry for the blocks without a tile and the COO
     /// list, in walk order.
     positions: std::vec::Vec<ValueIndex>,
@@ -654,6 +656,22 @@ impl PositionStream {
     pub(crate) fn reserve_tiles(&mut self, n: usize) {
         self.tiles.reserve(n);
         self.panels.reserve(n);
+    }
+
+    fn resolve(
+        &self,
+        bind: &mut dyn FnMut(u32, u32) -> (usize, usize, usize),
+        row: u32,
+        col: u32,
+    ) -> (usize, usize, usize) {
+        let (row, col) = match &self.grouping {
+            None => (row, col),
+            Some(layout) => (layout.to_solver()[row as usize], layout.to_solver()[col as usize]),
+        };
+        let (base, stride, panel) = bind(row.min(col), row.max(col));
+        assert!(stride < TRANSPOSE as usize, "tile stride exceeds the Hessian index range");
+        let stride = if row > col { stride | TRANSPOSE as usize } else { stride };
+        (base, stride, panel)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -737,6 +755,13 @@ pub trait TileSource: Sync {
     fn assign_block<F: crate::utils::Float>(&self, array: u8, index: u32, vals: &mut [F], base: usize, stride: usize);
     /// Add block `index` of array `array` to what its tile holds.
     fn add_block<F: crate::utils::Float>(&self, array: u8, index: u32, vals: &mut [F], base: usize, stride: usize);
+    /// Scatter a cross block whose public row and column changed order.
+    /// Only stores proposing Schur groups need this operation.
+    fn transposed_block<F: crate::utils::Float>(
+        &self, _array: u8, _index: u32, _vals: &mut [F], _base: usize, _stride: usize, _assign: bool,
+    ) {
+        panic!("this store does not support transposed cross blocks");
+    }
 }
 
 /// One store's share of the tiled scatter: a range of the value buffer
@@ -787,6 +812,10 @@ pub fn scatter_tiles<S: TileSource, F: crate::utils::Float + Send>(
     run_indexed(stores, n > 1, &mut parts, |stores, _, chunk| scatter_chunk(stores, chunk));
 }
 
+// A diagonal tile of stride s contains s*s values, so this bit is free
+// even on the largest addressable Hessian. Keep all bits of the base.
+const TRANSPOSE: ValueIndex = 1 << (ValueIndex::BITS - 1);
+
 /// The scatter of one chunk, straight into its range of the buffer: the
 /// first entry of a tile assigns the tile, the entries after it on the
 /// same tile add. A chunk opens on a panel, so a tile's entries are all
@@ -796,9 +825,12 @@ fn scatter_chunk<S: TileSource, F: crate::utils::Float>(stores: &[S], chunk: &mu
     let mut tile = usize::MAX;
     for e in chunk.tiles {
         let store = &stores[e.store as usize];
-        let (base, stride) = (e.base as usize - chunk.start, e.stride as usize);
-        if e.base as usize != tile {
-            tile = e.base as usize;
+        let (base, stride) = (e.base as usize - chunk.start, (e.stride & !TRANSPOSE) as usize);
+        let assign = e.base as usize != tile;
+        tile = e.base as usize;
+        if e.stride & TRANSPOSE != 0 {
+            store.transposed_block(e.array, e.index, vals, base, stride, assign);
+        } else if assign {
             store.assign_block(e.array, e.index, vals, base, stride);
         } else {
             store.add_block(e.array, e.index, vals, base, stride);
@@ -897,7 +929,7 @@ fn bind_tile(
     // The tile holds the upper block triangle, so the lower-numbered span
     // walks the rows.
     let (r, rows, c, cols) = if r <= c { (r, rows, c, cols) } else { (c, cols, r, rows) };
-    let (base, stride, panel) = bind(r, c);
+    let (base, stride, panel) = out.resolve(bind, r, c);
     out.push_tile(base, stride, panel, store, array, index, rows, cols);
 }
 
@@ -1741,7 +1773,7 @@ fn cross_bind<const NA: usize, const NB: usize>(
 /// `ASSIGN` the whole tile is written; without, the block is added to
 /// what the tile holds.
 #[inline]
-fn cross_tile<const ASSIGN: bool, const NA: usize, const NB: usize, const P: usize, T: crate::utils::Float, F: crate::utils::Float>(
+fn cross_tile<const ASSIGN: bool, const TRANSPOSED: bool, const NA: usize, const NB: usize, const P: usize, T: crate::utils::Float, F: crate::utils::Float>(
     a: &[u32; NA], b: &[u32; NB], values: &[T; P], vals: &mut [F], base: usize, stride: usize,
 ) {
     let (sa, sb) = (tile_start(a) as usize, tile_start(b) as usize);
@@ -1773,7 +1805,7 @@ fn cross_tile<const ASSIGN: bool, const NA: usize, const NB: usize, const P: usi
         }
         return;
     }
-    let (step_a, step_b) = if sa < sb { (1, stride) } else { (stride, 1) };
+    let (step_a, step_b) = if (sa < sb) != TRANSPOSED { (1, stride) } else { (stride, 1) };
     for i in 0..NA {
         let gi = a[i];
         if gi == u32::MAX { continue; }
@@ -2070,13 +2102,23 @@ impl<const NA: usize, const NB: usize, const P: usize, T: crate::utils::Float> C
     /// with its columns `stride` apart (see [`TileSource`]).
     #[inline]
     pub fn assign_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
-        cross_tile::<true, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
+        cross_tile::<true, false, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
     }
 
     /// Add block `k` to what its tile holds.
     #[inline]
     pub fn add_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
-        cross_tile::<false, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
+        cross_tile::<false, false, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
+    }
+
+    /// Write block `k` in the opposite orientation to its public indices.
+    #[inline]
+    pub fn transposed_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize, assign: bool) {
+        if assign {
+            cross_tile::<true, true, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
+        } else {
+            cross_tile::<false, true, NA, NB, P, _, _>(&self.a[k], &self.b[k], self.block(k), vals, base, stride);
+        }
     }
 
     /// Add every tile into the dense symmetric Hessian, at `(A, B)` and
@@ -2476,7 +2518,7 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
                     } else {
                         (m.sb, m.wb, m.sa, m.wa)
                     };
-                    let (base, stride, panel) = bind(r, c);
+                    let (base, stride, panel) = out.resolve(*bind, r, c);
                     out.push_tile(base, stride, panel, store, array, k, rows as usize, cols as usize);
                 }
                 return;
@@ -2495,13 +2537,23 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
     /// with its columns `stride` apart (see [`TileSource`]).
     #[inline]
     pub fn assign_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
-        self.tile::<true, F>(k, vals, base, stride);
+        self.tile::<true, false, F>(k, vals, base, stride);
     }
 
     /// Add block `k` to what its tile holds.
     #[inline]
     pub fn add_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
-        self.tile::<false, F>(k, vals, base, stride);
+        self.tile::<false, false, F>(k, vals, base, stride);
+    }
+
+    /// Write block `k` in the opposite orientation to its public indices.
+    #[inline]
+    pub fn transposed_block<F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize, assign: bool) {
+        if assign {
+            self.tile::<true, true, F>(k, vals, base, stride);
+        } else {
+            self.tile::<false, true, F>(k, vals, base, stride);
+        }
     }
 
     /// Write block `k` into its tile, the cell `(r, c)` of the tile at
@@ -2510,7 +2562,7 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
     /// added to what it holds. The tile is the live rectangle, so every
     /// cell is reached and no index is tested.
     #[inline]
-    fn tile<const ASSIGN: bool, F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
+    fn tile<const ASSIGN: bool, const TRANSPOSED: bool, F: crate::utils::Float>(&self, k: usize, vals: &mut [F], base: usize, stride: usize) {
         let m = &self.meta[k];
         let (wa, wb) = (m.wa as usize, m.wb as usize);
         let v = &self.values[m.off as usize..m.off as usize + wa * wb];
@@ -2535,7 +2587,7 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
             }
             return;
         }
-        let (step_a, step_b) = if m.sa < m.sb { (1, stride) } else { (stride, 1) };
+        let (step_a, step_b) = if (m.sa < m.sb) != TRANSPOSED { (1, stride) } else { (stride, 1) };
         for ci in 0..wa {
             let pa = base + ci * step_a;
             let row = &v[ci * wb..(ci + 1) * wb];
@@ -3099,7 +3151,7 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
                     if m.w == 0 {
                         continue;
                     }
-                    let (base, stride, panel) = bind(m.s, m.s);
+                    let (base, stride, panel) = out.resolve(*bind, m.s, m.s);
                     out.push_tile(base, stride, panel, store, array, k, m.w as usize, m.w as usize);
                 }
                 return;

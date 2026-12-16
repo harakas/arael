@@ -109,6 +109,37 @@ pub struct CalWorld32 {
     pub cals: refs::Vec<Cal<f32>>,
 }
 
+/// A local parent owns a cross block between an imported beacon and a bias.
+#[arael::model]
+pub struct Receiver {
+    #[arael(ref = root.beacons)]
+    pub beacon: Ref<Beacon<f64>>,
+    #[arael(ref = root.biases)]
+    pub bias: Ref<Bias<f64>>,
+    pub samples: std::vec::Vec<Sample>,
+    pub joint: CrossBlock<Beacon<f64>, Bias<f64>>,
+}
+
+#[arael::model]
+#[arael(constraint([left, right, parent.joint], parent = receiver, {
+    [receiver.beacon.pos.x + receiver.bias.v - cal.v[0]]
+}))]
+pub struct Sample {
+    #[arael(ref = root.cals)]
+    pub cal: Ref<Cal<f64>>,
+    pub left: CrossBlock<Beacon<f64>, Cal<f64>>,
+    pub right: CrossBlock<Bias<f64>, Cal<f64>>,
+}
+
+#[arael::model]
+#[arael(root, marginalize(cals))]
+pub struct PairedWorld {
+    pub beacons: refs::Vec<Beacon<f64>>,
+    pub cals: refs::Vec<Cal<f64>>,
+    pub biases: refs::Vec<Bias<f64>>,
+    pub receiver: Option<Receiver>,
+}
+
 /// A local entity whose params couple to the root's through `[hb, coo]`.
 #[arael::model]
 #[arael(constraint([hb, coo], {

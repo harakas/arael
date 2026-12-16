@@ -5304,6 +5304,7 @@ pub fn generate_root_methods(
     // cross blocks (they would sit inert, looking like wired accumulators).
     let mut claimed_parent_blocks: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
+    let mut grouping_fields = std::collections::HashSet::new();
 
     for sc in &stashed {
         // Skip constraints for types not reachable from this root
@@ -7210,6 +7211,15 @@ pub fn generate_root_methods(
                 } else {
                     (quote! { __frine.#block }, sc.struct_name.clone())
                 };
+                // A shared tile linking two sides of a three-way constraint
+                // gives the planner a pair to try without walking the children.
+                if route.parent_owned && !uses_coo {
+                    let a = &triplet_entities[route.a_idx].1;
+                    let b = &triplet_entities[route.b_idx].1;
+                    if a != b && triplet_entities.iter().any(|(_, ty, _, _)| ty != a && ty != b) {
+                        grouping_fields.insert((holder.clone(), block.to_string()));
+                    }
+                }
                 plan.push(BlockWrite::Cross {
                     holder, field: block.to_string(), target,
                     a: (route.a_start, route.a_count), b: (route.b_start, route.b_count),
@@ -9635,6 +9645,7 @@ pub fn generate_root_methods(
     let mut store_var_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut store_var_self_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut build_walks: Vec<TokenStream2> = Vec::new();
+    let mut grouping_walks = Vec::new();
     {
         let mut types: Vec<&String> = reachable.iter().collect();
         types.sort();
@@ -9740,6 +9751,26 @@ pub fn generate_root_methods(
                     let bi = syn::Ident::new("__bi", proc_macro2::Span::call_site());
                     let (_, a_stmts) = store_idx_stmts(a_type, &a_acc, &ai);
                     let (_, b_stmts) = store_idx_stmts(b_type, &b_acc, &bi);
+                    if grouping_fields.contains(&(type_name.clone(), fname.clone())) {
+                        let pair = quote! {
+                            let mut #ai = [u32::MAX; #na];
+                            let mut #bi = [u32::MAX; #nb];
+                            #(#a_stmts)*
+                            #(#b_stmts)*
+                            if let (Some(a), Some(b)) = (
+                                #ai.iter().copied().find(|&i| i != u32::MAX),
+                                #bi.iter().copied().find(|&i| i != u32::MAX),
+                            ) {
+                                __pairs.push((a, b));
+                            }
+                        };
+                        let inner = if guard.is_empty() {
+                            quote! { { #pair } }
+                        } else {
+                            quote! { if #guard { #pair } }
+                        };
+                        grouping_walks.push(wrap_in_prefix_scoped(&path, false, inner, None, false));
+                    }
                     let pcount = na * nb;
                     let name = store_array_ident(type_name, fname);
                     // A guarded pair (the parent-owned form) leaves the
@@ -9975,6 +10006,24 @@ pub fn generate_root_methods(
     }
     let array_ids: Vec<syn::Index> = (0..store_names.len()).map(syn::Index::from).collect();
     let n_arrays = store_names.len();
+    let transpose_dispatch = (!grouping_walks.is_empty()).then(|| {
+        let arms = store_names.iter().zip(&array_ids)
+            .filter(|(name, _)| store_cross_names.contains(name))
+            .map(|(name, id)| quote! {
+                #id => self.#name.transposed_block(index as usize, vals, base, stride, assign),
+            });
+        quote! {
+            #[inline]
+            fn transposed_block<F: arael::utils::Float>(
+                &self, array: u8, index: u32, vals: &mut [F], base: usize, stride: usize, assign: bool,
+            ) {
+                match array {
+                    #(#arms)*
+                    _ => unreachable!("only a cross block can reverse orientation"),
+                }
+            }
+        }
+    });
 
     // Each container's slot count, in the order the ranges are keyed by.
     // Per container, what one of its units is worth: the instances every
@@ -10175,6 +10224,11 @@ pub fn generate_root_methods(
     // pushed at runtime). `extended` alone does NOT force it: whether a
     // hook pushes is observed by the probe below, once per solve.
     let requires_compute = uses_coo;
+    let grouping_fn = (!grouping_walks.is_empty()).then(|| quote! {
+        fn schur_grouping_candidates(&self, __pairs: &mut std::vec::Vec<(u32, u32)>) {
+            #(#grouping_walks)*
+        }
+    });
 
     // An `extended` root's hook is handed the COO list, and only running
     // it says whether it pushes. The probe runs it alone -- no sweeps, no
@@ -10243,6 +10297,7 @@ pub fn generate_root_methods(
         // The arrays by their place in the store, the order the binding
         // names them in.
         impl arael::store::TileSource for #store_ty {
+            #transpose_dispatch
             #[inline]
             fn assign_block<F: arael::utils::Float>(&self, array: u8, index: u32, vals: &mut [F], base: usize, stride: usize) {
                 match array {
@@ -10808,6 +10863,7 @@ pub fn generate_root_methods(
             #extended_probe_fn
             #marginalize_hint_fn
             #marginalize_candidates_fn
+            #grouping_fn
             fn begin_with_context(&mut self, ctx: &mut arael::threads::Context) {
                 #begin_cut
                 // The guards read once, before the stores fill on threads.

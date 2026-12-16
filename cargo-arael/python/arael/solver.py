@@ -244,6 +244,12 @@ class SolveFailure(ctypes.Structure):
     ]
 
 
+class SchurGrouping(enum.IntEnum):
+    """Pairing of kept blocks in a direct Schur solve."""
+    OFF = 0
+    AUTO = 1
+
+
 class SchurMethod(enum.IntEnum):
     """How the reduced Schur system is solved (arael's SchurMethod).
     The iterative routes need a reduction: pair them with
@@ -357,6 +363,8 @@ class SparseOptions(ctypes.Structure):
 
     Attributes:
         schur: SchurPolicy, whether and when to marginalize.
+        schur_grouping: SchurGrouping, pairing of compatible kept blocks
+            with forced Schur and automatic ordering. Off by default.
         ordering: SolveOrdering, the elimination ordering of the
             factorized system.
         envelope: EnvelopeMode, whether the reduced system is factored
@@ -428,12 +436,14 @@ class SparseOptions(ctypes.Structure):
         ("gpu_assembly", ctypes.c_bool),
         ("_gpu_wide", ctypes.c_uint32),
         ("_gpu_staging", ctypes.c_uint32),
+        ("_schur_grouping", ctypes.c_uint32),
     ]
 
     schur = _enum_property("_schur", SchurPolicy)
     ordering = _enum_property("_ordering", SolveOrdering)
     envelope = _enum_property("_envelope", EnvelopeMode)
     schur_solve = _enum_property("_schur_solve", SchurMethod)
+    schur_grouping = _enum_property("_schur_grouping", SchurGrouping)
     block_supernodal = _enum_property("_block_supernodal", BlockSupernodalMode)
     gpu = _enum_property("_gpu", GpuBackend)
     gpu_wide = _enum_property("_gpu_wide", GpuWide)
@@ -489,6 +499,7 @@ class SchurPlan(ctypes.Structure):
         eliminated_blocks: the parameter blocks marginalized.
         eliminated_params: the parameters marginalized.
         kept_params: the parameters left in the reduced system.
+        grouped_pairs: pairs of kept blocks combined for the reduction.
         fill_ratio: fill(L_S) / fill(L_H), when the exact route
             comparison ran.
         route_flops: (reduced, full) flops per iteration down the two
@@ -526,6 +537,7 @@ class SchurPlan(ctypes.Structure):
         ("f32_factor", ctypes.c_bool),
         ("_refinements", _OptU32),
         ("_refinement_shortfalls", _OptU32),
+        ("grouped_pairs", ctypes.c_uint32),
     ]
 
     fill_ratio = _plan_opt("_fill_ratio", float)
