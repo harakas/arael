@@ -462,8 +462,10 @@ pub(crate) fn decode_status(status: &[u8], elim_blk: &[u32], refine: Option<(usi
     Ok(stats)
 }
 
+const WIDTHS: [usize; 5] = [4, 8, 16, 32, 64];
+
 fn round_cap(w: usize) -> usize {
-    [4usize, 8, 16, 32, 64].into_iter().find(|&c| c >= w).unwrap_or_else(|| panic!("a block of {w} columns is wider than the reduction's kernels take (64)"))
+    WIDTHS.into_iter().find(|&c| c >= w).unwrap_or_else(|| panic!("a block of {w} columns is wider than the reduction's kernels take (64)"))
 }
 
 /// The host side of a reduction: the plan words the kernels read (the
@@ -1893,6 +1895,19 @@ fn tiles_shared_bytes(w: &TileWidths, warps: u32, groups: u32) -> usize {
     w.elem * warps as usize * unit
 }
 
+/// Whether one group of one warp can reduce these tiles. The default
+/// schedule can shrink to this size before the layout becomes unusable.
+pub fn tiles_fit(kept: usize, eliminated: usize, warp: u32, elem: usize, shared_bytes: u32) -> bool {
+    if kept.max(eliminated) > WIDTHS[WIDTHS.len() - 1] {
+        return false;
+    }
+    let widths = TileWidths {
+        kw_max: kept, ew_max: eliminated, kw_cap: round_cap(kept),
+        ew_cap: round_cap(eliminated), lanes: warp.max(PLANE), elem,
+    };
+    tiles_shared_bytes(&widths, 1, 1) <= shared_bytes as usize
+}
+
 /// The units per block and lane groups of `k_schur_tiles` that fit
 /// `limit` bytes of shared memory, and its bytes: `want` lowered, the units
 /// first, then the groups (halved, staying 1, 2, 4 or 8), where it is the
@@ -2113,6 +2128,11 @@ mod tests {
     /// or one unit of one group that does not, is a limit error.
     #[test]
     fn the_tiles_fit_the_shared_memory_or_say_why_not() {
+        assert!(tiles_fit(9, 3, 32, 8, 1792));
+        assert!(!tiles_fit(9, 3, 32, 8, 1791));
+        assert!(tiles_fit(64, 3, 32, 8, 65536));
+        assert!(!tiles_fit(65, 3, 32, 8, u32::MAX));
+        assert!(!tiles_fit(8, 65, 32, 8, u32::MAX));
         let ba = TileWidths { kw_cap: 16, ew_cap: 4, kw_max: 9, ew_max: 3, lanes: 32, elem: 8 };
         assert_eq!(tiles_shared_bytes(&ba, 1, 1), 1792);
         // f32 products: half

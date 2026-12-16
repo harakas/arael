@@ -303,6 +303,33 @@ enum class BlockSupernodalMode : uint32_t {
 /// Pairing of kept blocks in a direct Schur solve.
 enum class SchurGrouping : uint32_t { Off = 0, Auto = 1 };
 
+/// Outcome of the grouping check, including the first rejection reason.
+enum class SchurGroupingStatus : uint32_t {
+    Off = 0,
+    Grouped = 1,
+    NoReduction = 2,
+    AutomaticPolicy = 3,
+    Iterative = 4,
+    ExplicitOrdering = 5,
+    MixedPrecision = 6,
+    TooFewKept = 7,
+    OddKeptCount = 8,
+    NoCandidates = 9,
+    Incomplete = 10,
+    SharedBlock = 11,
+    InvalidEndpoint = 12,
+    WidthLimit = 13,
+    Cache = 14,
+    DeviceLimit = 15,
+    ExtraEdge = 16,
+    MissingEdge = 17,
+    DifferentNeighbors = 18,
+    NoNeighbors = 19,
+    IndexOverflow = 20,
+    InvalidStructure = 21,
+    Declined = 22,
+};
+
 /// How the reduced Schur system is solved (mirrors arael's
 /// SchurMethod). The iterative routes need a reduction: pair them with
 /// SchurPolicy::Force, or a solve without one fails.
@@ -433,6 +460,10 @@ struct SparseOptionsT {
     GpuStaging gpu_staging;
     /// Try compatible pairs with forced Schur and automatic ordering.
     SchurGrouping schur_grouping;
+    /// Maximum combined live width of a pair, eight by default.
+    uint32_t schur_grouping_max_width;
+    /// GPU L2 threshold multiplier, 1.0 by default. Zero skips the cache check.
+    double schur_grouping_l2_factor;
 };
 
 /// Where a solve's one-time setup went: the parts of LmTiming::analysis
@@ -645,6 +676,10 @@ struct SchurPlan {
     option<uint32_t> refinement_shortfalls;
     /// Pairs of kept blocks combined for the reduction.
     uint32_t grouped_pairs;
+    SchurGroupingStatus grouping_status;
+    /// Distinct live candidate pairs and widest complete proposal.
+    uint32_t grouping_candidates;
+    uint32_t grouping_width;
 };
 
 /// How the GPU solved the system, the reduced one or the whole one

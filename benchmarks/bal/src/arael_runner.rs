@@ -221,7 +221,7 @@ type Solved<T> = Result<arael::simple_lm::LmResult<T>, arael::simple_lm::SolveFa
 fn solve64(params: &[f64], s: &mut Scene, cfg: &arael::simple_lm::LmConfig<f64>, ctx: &mut arael::threads::Context) -> Solved<f64> {
     // The plain row: the whole system, no reduction. Without the policy the
     // backend would marginalize the points itself -- that is the other row.
-    let mut solver = arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Never)
         .with_block_supernodal(block_supernodal())
         .with_block_supernodal_batching(block_supernodal_batch())
@@ -235,7 +235,7 @@ fn solve64_schur(params: &[f64], s: &mut Scene, cfg: &arael::simple_lm::LmConfig
     // No hint: the eliminable blocks are detected from the model's coupling
     // graph.
     let ordering = schur_ordering();
-    let mut solver = arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
         .with_policy(schur_policy())
         .with_ordering(ordering)
         .with_block_supernodal(block_supernodal())
@@ -268,7 +268,7 @@ fn solve64_schur_cg(params: &[f64], s: &mut Scene, cfg: &arael::simple_lm::LmCon
     // says so rather than falling back, and the benchmark wants the route it
     // asked for.
     let ordering = schur_ordering();
-    let mut solver = arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Force)
         .with_ordering(ordering)
         .with_iterative_schur(cg_options())
@@ -284,7 +284,7 @@ fn solve64_schur_cg(params: &[f64], s: &mut Scene, cfg: &arael::simple_lm::LmCon
 }
 
 fn solve64_schur_cg_implicit(params: &[f64], s: &mut Scene, cfg: &arael::simple_lm::LmConfig<f64>, ctx: &mut arael::threads::Context) -> Solved<f64> {
-    let mut solver = arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Force)
         .with_ordering(schur_ordering())
         .with_implicit_schur(cg_options()));
@@ -298,7 +298,7 @@ fn solve64_schur_cg_implicit(params: &[f64], s: &mut Scene, cfg: &arael::simple_
 }
 
 fn solve32_schur_cg_implicit(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmConfig<f32>, ctx: &mut arael::threads::Context) -> Solved<f32> {
-    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Force)
         .with_ordering(schur_ordering())
         .with_implicit_schur(cg_options()));
@@ -307,7 +307,7 @@ fn solve32_schur_cg_implicit(params: &[f32], s: &mut SceneF, cfg: &arael::simple
 
 fn solve32_schur_cg(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmConfig<f32>, ctx: &mut arael::threads::Context) -> Solved<f32> {
     let ordering = schur_ordering();
-    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Force)
         .with_ordering(ordering)
         .with_iterative_schur(cg_options())
@@ -318,7 +318,7 @@ fn solve32_schur_cg(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmCo
 fn solve32(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmConfig<f32>, ctx: &mut arael::threads::Context) -> Solved<f32> {
     // The plain row: the whole system, no reduction. Without the policy the
     // backend would marginalize the points itself -- that is the other row.
-    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
         .with_policy(arael::simple_lm::SchurPolicy::Never)
         .with_block_supernodal(block_supernodal())
         .with_block_supernodal_batching(block_supernodal_batch())
@@ -330,7 +330,7 @@ fn solve32(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmConfig<f32>
 
 fn solve32_schur(params: &[f32], s: &mut SceneF, cfg: &arael::simple_lm::LmConfig<f32>, ctx: &mut arael::threads::Context) -> Solved<f32> {
     let ordering = schur_ordering();
-    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
         .with_policy(schur_policy())
         .with_ordering(ordering)
         .with_block_supernodal(block_supernodal())

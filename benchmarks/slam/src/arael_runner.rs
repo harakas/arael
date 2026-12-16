@@ -366,7 +366,7 @@ fn solve64(params: &[f64], path: &mut Path, cfg: &arael::simple_lm::LmConfig<f64
             // other row.
             arael::simple_lm::lm_solve_with_context(
                 params,
-                &mut arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+                &mut arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
                     .with_policy(arael::simple_lm::SchurPolicy::Never)
                     .with_block_supernodal(block_supernodal())
                     .with_block_supernodal_batching(block_supernodal_batch())
@@ -384,7 +384,7 @@ fn solve64(params: &[f64], path: &mut Path, cfg: &arael::simple_lm::LmConfig<f64
             // factorizing only the reduced pose system.
             arael::simple_lm::lm_solve_with_context(
                 params,
-                &mut arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default().with_narrow_band(narrow_band_enabled())
+                &mut arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options().with_narrow_band(narrow_band_enabled())
                     .with_policy(schur_policy())
                     .with_ordering(ordering())
                     .with_envelope_schur(envelope_mode())
@@ -464,7 +464,7 @@ fn solve32(params: &[f32], path: &mut PathF, cfg: &arael::simple_lm::LmConfig<f3
     if std::env::var("SLAM_ARAEL_SOLVER").as_deref() == Ok("faer") {
         return arael::simple_lm::lm_solve_with_context(
             params,
-            &mut arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+            &mut arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
                 .with_policy(arael::simple_lm::SchurPolicy::Never)
                 .with_block_supernodal(block_supernodal())
                     .with_block_supernodal_batching(block_supernodal_batch())
@@ -477,7 +477,7 @@ fn solve32(params: &[f32], path: &mut PathF, cfg: &arael::simple_lm::LmConfig<f3
         );
     }
     arael::simple_lm::lm_solve_with_context(
-        params, &mut arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default().with_narrow_band(narrow_band_enabled())
+        params, &mut arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options().with_narrow_band(narrow_band_enabled())
                     .with_policy(schur_policy())
                     .with_ordering(ordering())
                     .with_envelope_schur(envelope_mode())
@@ -567,7 +567,7 @@ impl Route {
             // the benchmark wants the route it asked for.
             Route::Cg => arael::simple_lm::lm_solve_with_context(
                 params,
-                &mut arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+                &mut arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
                     .with_policy(arael::simple_lm::SchurPolicy::Force)
                     .with_iterative_schur(cg_options())
                     .with_gpu(bench_harness::arael::gpu())),
@@ -585,7 +585,7 @@ impl Route {
             Route::Factorize => solve32(params, path, cfg, ctx),
             Route::Cg => arael::simple_lm::lm_solve_with_context(
                 params,
-                &mut arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+                &mut arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
                     .with_policy(arael::simple_lm::SchurPolicy::Force)
                     .with_iterative_schur(cg_options())
                     .with_gpu(bench_harness::arael::gpu())),

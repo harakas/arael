@@ -164,7 +164,10 @@ other tags.
 With `opts.schur = SchurPolicy.Force`, set
 `opts.schurGrouping = SchurGrouping.Auto` to
 [group compatible kept blocks](SOLVERS.md#grouping-kept-blocks).
-The default is `SchurGrouping.Off`. The plan reports `groupedPairs`.
+The default is `SchurGrouping.Off`. `schurGroupingMaxWidth` defaults to 8
+and `schurGroupingL2Factor` to 1.0. Zero skips the GPU cache check.
+The plan reports `groupedPairs`, `groupingCandidates`, `groupingWidth`
+and `groupingStatus` (`SchurGroupingStatus`).
 
 ```js
 const r = g.solveSparse(LmConfig.wellConditioned());

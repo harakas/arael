@@ -315,7 +315,7 @@ impl bench_harness::arael::Model for World {
     fn solve(_: &RawScene, params: &[f64], m: &mut Self, cfg: &LmConfig<f64>,
              ctx: &mut arael::threads::Context)
         -> Result<LmResult<f64>, SolveFailure<f64>> {
-        lm_solve_with_context(params, &mut SparseFaer::<f64>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+        lm_solve_with_context(params, &mut SparseFaer::<f64>::from_options(&bench_harness::arael::sparse_options()
             .with_policy(schur_policy())
             .with_envelope_schur(envelope_mode())
             .with_block_supernodal(block_supernodal())
@@ -344,7 +344,7 @@ pub fn run_capped(raw: &RawScene, max_iters: usize) -> Solution {
     let cfg = bench_harness::arael::config::<World>(raw, max_iters);
     let r = lm_solve(
         &params,
-        &mut SparseFaer::<f64>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+        &mut SparseFaer::<f64>::from_options(&bench_harness::arael::sparse_options()
             .with_block_supernodal(block_supernodal())
             .with_block_supernodal_batching(block_supernodal_batch())
         .with_block_supernodal_memory_lean(block_supernodal_lean())
@@ -365,7 +365,7 @@ pub fn run_f32_capped(raw: &RawScene, max_iters: usize) -> Solution {
     let cfg = bench_harness::arael::config::<WorldF>(raw, max_iters);
     let r = lm_solve(
         &params,
-        &mut SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+        &mut SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
             .with_block_supernodal(block_supernodal())
             .with_block_supernodal_batching(block_supernodal_batch())
         .with_block_supernodal_memory_lean(block_supernodal_lean())
@@ -404,7 +404,7 @@ impl bench_harness::arael::Model for WorldF {
     fn solve(_: &RawScene, params: &[f32], m: &mut Self, cfg: &LmConfig<f32>,
              ctx: &mut arael::threads::Context)
         -> Result<LmResult<f32>, SolveFailure<f32>> {
-        lm_solve_with_context(params, &mut SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+        lm_solve_with_context(params, &mut SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
             .with_policy(schur_policy())
             .with_envelope_schur(envelope_mode())
             .with_block_supernodal(block_supernodal())

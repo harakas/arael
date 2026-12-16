@@ -305,6 +305,40 @@ pub fn ordering_name(ordering: arael::simple_lm::SolveOrdering) -> &'static str 
     }
 }
 
+/// Sparse defaults with the grouping settings used by the benchmark rows.
+pub fn sparse_options() -> arael::simple_lm::SparseFaerOptions {
+    grouping_options(
+        std::env::var("ARAEL_SCHUR_GROUPING").ok().as_deref(),
+        crate::env::parsed("ARAEL_SCHUR_GROUPING_MAX_WIDTH", "a nonnegative integer"),
+        crate::env::parsed("ARAEL_SCHUR_GROUPING_L2_FACTOR", "a finite nonnegative number"),
+    )
+}
+
+fn grouping_options(mode: Option<&str>, width: Option<usize>, factor: Option<f64>) -> arael::simple_lm::SparseFaerOptions {
+    use arael::simple_lm::{SchurGrouping, SparseFaerOptions};
+    let mut opts = SparseFaerOptions::default();
+    opts.schur_grouping = match mode {
+        None | Some("off") => SchurGrouping::Off,
+        Some("auto") => SchurGrouping::Auto,
+        Some(other) => panic!("ARAEL_SCHUR_GROUPING={other}: expected off or auto"),
+    };
+    if let Some(width) = width {
+        opts.schur_grouping_max_width = width;
+    }
+    if let Some(factor) = factor {
+        assert!(factor.is_finite() && factor >= 0.0, "ARAEL_SCHUR_GROUPING_L2_FACTOR must be finite and nonnegative");
+        opts.schur_grouping_l2_factor = factor;
+    }
+    opts
+}
+
+/// Grouping mode and limits for the benchmark header.
+pub fn grouping_value() -> String {
+    let opts = sparse_options();
+    format!("{:?}, max width {}, L2 factor {} [ARAEL_SCHUR_GROUPING, ARAEL_SCHUR_GROUPING_MAX_WIDTH, ARAEL_SCHUR_GROUPING_L2_FACTOR]",
+        opts.schur_grouping, opts.schur_grouping_max_width, opts.schur_grouping_l2_factor)
+}
+
 /// ARAEL_SCHUR, for `SparseFaerOptions::with_policy`: `auto`, `force` or
 /// `never`. `None` when unset: the benchmark's own choice. Any other
 /// value stops the run.
@@ -427,6 +461,9 @@ pub fn config<M: Model>(input: &M::Input, max_iters: usize) -> LmConfig<M::Scala
 pub fn print_timing<T>(r: &LmResult<T>) {
     if !crate::env::timing() {
         return;
+    }
+    if let Some(arael::simple_lm::SolverReport::Schur(plan)) = r.solver {
+        eprintln!("  [grouping] {}", plan.grouping_summary());
     }
     if let Some(t) = &r.timing {
         eprintln!(
@@ -660,6 +697,24 @@ mod tests {
         assert!(std::panic::catch_unwind(|| mixed_precision_from(None, Some("1e-6"))).is_err(), "the tolerance alone was accepted");
         assert!(std::panic::catch_unwind(|| mixed_precision_from(Some("x"), None)).is_err());
         assert!(std::panic::catch_unwind(|| mixed_precision_from(Some("2"), Some("x"))).is_err());
+    }
+
+    #[test]
+    fn grouping_limits_are_independent_of_the_schur_policy() {
+        use arael::simple_lm::{SchurGrouping, SchurPolicy};
+        let defaults = super::grouping_options(None, None, None);
+        assert_eq!(defaults.schur_grouping, SchurGrouping::Off);
+        assert_eq!(defaults.schur_grouping_max_width, 8);
+        assert_eq!(defaults.schur_grouping_l2_factor, 1.0);
+        let opts = super::grouping_options(Some("auto"), Some(12), Some(0.0));
+        assert_eq!(opts.schur_grouping, SchurGrouping::Auto);
+        assert_eq!(opts.schur_grouping_max_width, 12);
+        assert_eq!(opts.schur_grouping_l2_factor, 0.0);
+        assert!(matches!(opts.policy, SchurPolicy::Auto { .. }));
+        assert!(std::panic::catch_unwind(|| super::grouping_options(Some("force"), None, None)).is_err());
+        for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(std::panic::catch_unwind(|| super::grouping_options(None, None, Some(invalid))).is_err());
+        }
     }
 
     /// ARAEL_ORDERING and ARAEL_SCHUR: unset leaves the benchmark its own

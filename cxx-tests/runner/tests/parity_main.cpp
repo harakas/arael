@@ -329,6 +329,8 @@ int main() {
     SparseOptions so;
     pi("so_schur", long(so.schur));
     pi("so_grouping", long(so.schur_grouping));
+    pi("so_grouping_width", so.schur_grouping_max_width);
+    p("so_grouping_l2", so.schur_grouping_l2_factor);
     pi("so_ordering", long(so.ordering));
     pi("so_envelope", long(so.envelope));
     pi("so_panel", so.envelope_panel_width);
@@ -367,6 +369,8 @@ int main() {
     SparseOptions so11;
     so11.schur = SchurPolicy::Force;
     so11.schur_grouping = SchurGrouping::Auto;
+    so11.schur_grouping_max_width = 12;
+    so11.schur_grouping_l2_factor = 0.5;
     pi("so_grouping_auto", long(so11.schur_grouping));
     so11.ordering = SolveOrdering::Natural;
     so11.envelope = EnvelopeMode::Always;
@@ -375,6 +379,9 @@ int main() {
     SchurPlan p11 = r11.plan().value();
     pi("opt_reduced", p11.reduced ? 1 : 0);
     pi("opt_grouped_pairs", p11.grouped_pairs);
+    pi("opt_grouping_status", long(p11.grouping_status));
+    pi("opt_grouping_candidates", p11.grouping_candidates);
+    pi("opt_grouping_width", p11.grouping_width);
     pi("opt_envelope", p11.envelope ? 1 : 0);
     pi("opt_ordering", p11.ordering.has_value() ? long(p11.ordering.value()) : -1);
 

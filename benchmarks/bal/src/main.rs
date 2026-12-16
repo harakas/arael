@@ -164,6 +164,7 @@ fn print_header(rounds: usize, only: &Option<String>, probe: &Problem) {
             bench_harness::arael::schur_policy_name(&arael_runner::schur_policy())))
         .line("arael termination", format!("abs {:e}, rel {:e}, patience {}, min_iters {}",
             cfg.abs_precision, cfg.rel_precision, cfg.patience, cfg.min_iters))
+        .line("arael grouping", bench_harness::arael::grouping_value())
         .gpu()
         .verbose()
         .memory()

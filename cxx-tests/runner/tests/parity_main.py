@@ -222,6 +222,8 @@ pi("th_held", len(r2.threads_held))
 so = fit.SparseOptions()
 pi("so_schur", int(so.schur))
 pi("so_grouping", int(so.schur_grouping))
+pi("so_grouping_width", so.schur_grouping_max_width)
+p("so_grouping_l2", so.schur_grouping_l2_factor)
 pi("so_ordering", int(so.ordering))
 pi("so_envelope", int(so.envelope))
 pi("so_panel", so.envelope_panel_width)
@@ -266,6 +268,8 @@ fill(f11)
 so11 = fit.SparseOptions()
 so11.schur = fit.SchurPolicy.FORCE
 so11.schur_grouping = fit.SchurGrouping.AUTO
+so11.schur_grouping_max_width = 12
+so11.schur_grouping_l2_factor = 0.5
 pi("so_grouping_auto", int(so11.schur_grouping))
 so11.ordering = fit.SolveOrdering.NATURAL
 so11.envelope = fit.EnvelopeMode.ALWAYS
@@ -274,6 +278,10 @@ p("opt_end", r11.end_cost)
 p11 = r11.plan
 pi("opt_reduced", 1 if p11.reduced else 0)
 pi("opt_grouped_pairs", p11.grouped_pairs)
+assert p11.grouping_status == fit.SchurGroupingStatus.EXPLICIT_ORDERING
+pi("opt_grouping_status", int(p11.grouping_status))
+pi("opt_grouping_candidates", p11.grouping_candidates)
+pi("opt_grouping_width", p11.grouping_width)
 pi("opt_envelope", 1 if p11.envelope else 0)
 pi("opt_ordering", int(p11.ordering) if p11.ordering is not None else -1)
 

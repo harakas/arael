@@ -154,7 +154,7 @@ pub fn solve_f64<P: arael::simple_lm::LmProblemInternals<f64>>(
     cfg: &arael::simple_lm::LmConfig<f64>,
     ctx: &mut arael::threads::Context,
 ) -> Solved<f64> {
-    let mut solver = arael::simple_lm::SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::from_options(&bench_harness::arael::sparse_options()
         .with_ordering(ordering())
         .with_policy(schur_policy())
         .with_block_supernodal(block_supernodal())
@@ -171,7 +171,7 @@ pub fn solve_f32<P: arael::simple_lm::LmProblemInternals<f32>>(
     cfg: &arael::simple_lm::LmConfig<f32>,
     ctx: &mut arael::threads::Context,
 ) -> Solved<f32> {
-    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&arael::simple_lm::SparseFaerOptions::default()
+    let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
         .with_ordering(ordering())
         .with_policy(schur_policy())
         .with_block_supernodal(block_supernodal())

@@ -300,6 +300,15 @@ fn dense<P: LmProblem<f64> + RootProblem<f64>>(m: &mut P) -> (f64, Vec<f64>, Vec
 }
 
 #[test]
+fn a_parent_owned_edge_with_only_two_sides_proposes_no_pairs() {
+    let (mut model, _) = build_c(&data());
+    model.serialize(&mut Vec::new());
+    let mut links = Vec::new();
+    model.schur_grouping_candidates(&mut links);
+    assert!(links.is_empty());
+}
+
+#[test]
 fn shared_parent_block_equals_per_instance_blocks() {
     let d = data();
     let (mut a, _) = build_a(&d);

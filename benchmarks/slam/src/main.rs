@@ -53,6 +53,7 @@ fn print_header(problem: &arael_runner::Problem, cfg: &SceneConfig, rounds: usiz
         .line("arael termination", format!("abs {:e}, rel {:e}, patience {}, min_iters {}",
             arael_cfg.abs_precision, arael_cfg.rel_precision,
             arael_cfg.patience, arael_cfg.min_iters))
+        .line("arael grouping", bench_harness::arael::grouping_value())
         .gpu()
         .verbose()
         .memory()
