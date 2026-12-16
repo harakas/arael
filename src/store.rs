@@ -560,19 +560,22 @@ fn tri_idx(n: usize, i: usize, j: usize) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TileEntry {
     base: ValueIndex,
+    /// Column stride and the TRANSPOSE and ZERO_TILE flags.
     stride: ValueIndex,
     /// The block's index in its array.
     index: u32,
-    /// The store the block is in, and the array of that store;
-    /// [`ZERO_TILE`] for a tile no block writes, which the scatter zeros.
+    /// The store the block is in and the array of that store.
     store: u8,
     array: u8,
     rows: u8,
     cols: u8,
 }
 
-/// The store number of a zero tile ([`PositionStream::bind_pair_lower`]).
-const ZERO_TILE: u8 = u8::MAX;
+// A diagonal tile of stride s contains s*s values, so the two high
+// stride bits are free even on the largest addressable Hessian.
+const TRANSPOSE: ValueIndex = 1 << (ValueIndex::BITS - 1);
+const ZERO_TILE: ValueIndex = TRANSPOSE >> 1;
+const STRIDE_MASK: ValueIndex = !(TRANSPOSE | ZERO_TILE);
 
 /// The scatter targets of a bound pattern: what every assembly of a
 /// solve replays. Built by binding the root's block stores against the
@@ -673,7 +676,7 @@ impl PositionStream {
             Some(layout) => (layout.to_solver()[row as usize], layout.to_solver()[col as usize]),
         };
         let (base, stride, panel) = bind(row.min(col), row.max(col));
-        assert!(stride < TRANSPOSE as usize, "tile stride exceeds the Hessian index range");
+        assert!(stride <= STRIDE_MASK as usize, "tile stride exceeds the Hessian index range");
         let stride = if row > col { stride | TRANSPOSE as usize } else { stride };
         (base, stride, panel)
     }
@@ -688,8 +691,8 @@ impl PositionStream {
         let Some(layout) = self.grouping.clone() else { return };
         for p in layout.pair_spans() {
             let (base, stride, panel) = bind((p.start + p.first) as u32, p.start as u32);
-            assert!(stride < TRANSPOSE as usize, "tile stride exceeds the Hessian index range");
-            self.push_entry(base, stride, panel, ZERO_TILE, 0, 0, p.second, p.first);
+            assert!(stride <= STRIDE_MASK as usize, "tile stride exceeds the Hessian index range");
+            self.push_tile(base, stride | ZERO_TILE as usize, panel, 0, 0, 0, p.second, p.first);
         }
     }
 
@@ -698,22 +701,13 @@ impl PositionStream {
         &mut self, base: usize, stride: usize, panel: usize,
         store: usize, array: usize, index: usize, rows: usize, cols: usize,
     ) {
-        // the last store number marks a zero tile
-        assert!(store < ZERO_TILE as usize && array <= u8::MAX as usize,
-            "the position stream holds up to {} stores of {} arrays", ZERO_TILE, u8::MAX as usize + 1);
-        self.push_entry(base, stride, panel, store as u8, array as u8, index as u32, rows, cols);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_entry(
-        &mut self, base: usize, stride: usize, panel: usize,
-        store: u8, array: u8, index: u32, rows: usize, cols: usize,
-    ) {
+        assert!(store <= u8::MAX as usize && array <= u8::MAX as usize,
+            "the position stream holds up to {} stores of {} arrays", u8::MAX as usize + 1, u8::MAX as usize + 1);
         assert!(rows <= u8::MAX as usize && cols <= u8::MAX as usize,
             "a tile of {} by {}: an entity's block spans up to {} parameters", rows, cols, u8::MAX);
         self.tiles.push(TileEntry {
-            base: value_index(base), stride: value_index(stride), index,
-            store, array, rows: rows as u8, cols: cols as u8,
+            base: value_index(base), stride: value_index(stride), index: index as u32,
+            store: store as u8, array: array as u8, rows: rows as u8, cols: cols as u8,
         });
         self.panels.push(value_index(panel));
     }
@@ -840,10 +834,6 @@ pub fn scatter_tiles<S: TileSource, F: crate::utils::Float + Send>(
     run_indexed(stores, n > 1, &mut parts, |stores, _, chunk| scatter_chunk(stores, chunk));
 }
 
-// A diagonal tile of stride s contains s*s values, so this bit is free
-// even on the largest addressable Hessian. Keep all bits of the base.
-const TRANSPOSE: ValueIndex = 1 << (ValueIndex::BITS - 1);
-
 /// The scatter of one chunk, straight into its range of the buffer: the
 /// first entry of a tile assigns the tile, the entries after it on the
 /// same tile add. A chunk opens on a panel, so a tile's entries are all
@@ -852,10 +842,10 @@ fn scatter_chunk<S: TileSource, F: crate::utils::Float>(stores: &[S], chunk: &mu
     let vals = &mut *chunk.vals;
     let mut tile = usize::MAX;
     for e in chunk.tiles {
-        let (base, stride) = (e.base as usize - chunk.start, (e.stride & !TRANSPOSE) as usize);
+        let (base, stride) = (e.base as usize - chunk.start, (e.stride & STRIDE_MASK) as usize);
         let assign = e.base as usize != tile;
         tile = e.base as usize;
-        if e.store == ZERO_TILE {
+        if e.stride & ZERO_TILE != 0 {
             for c in 0..e.cols as usize {
                 vals[base + c * stride..][..e.rows as usize].fill(F::zero());
             }
@@ -4064,6 +4054,32 @@ mod tests {
         let mut vals = vec![9.0; N6 * N6];
         scatter_tiles(&stores, &stream, &mut vals);
         assert_tiles(&vals, &expected_tiles(&stores, 9.0));
+    }
+
+    #[test]
+    fn the_256th_store_assigns_and_adds_real_tiles() {
+        let mut stores = two_stores();
+        stores.resize_with(256, TwoArrays::default);
+        stores.swap(1, 255);
+        let stream = bind_two_stores(&stores, stores.len());
+        // Exercise the full store range without spawning 255 worker threads.
+        let mut vals = vec![9.0; N6 * N6];
+        scatter_chunk(&stores, &mut TileChunk { vals: &mut vals, start: 0, tiles: &stream.tiles });
+        assert_tiles(&vals, &expected_tiles(&stores, 9.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "the position stream holds up to 256 stores")]
+    fn a_store_number_that_would_wrap_is_rejected() {
+        let mut stream = PositionStream::new();
+        let stores = two_stores();
+        stores[0].selfs.bind_hessian_positions(&mut HessianBinder::Tiled(&mut dense_tiles), &mut stream, 256, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "tile stride exceeds the Hessian index range")]
+    fn a_bound_stride_cannot_mark_a_real_tile_as_zero() {
+        PositionStream::new().resolve(&mut |_, _| (0, ZERO_TILE as usize, 0), 0, 0);
     }
 
     #[test]
