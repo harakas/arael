@@ -158,7 +158,8 @@ chooses Schur.
   than a warp has lanes, grouping requires the estimated transformed
   coupling bytes to exceed `factor * L2 bytes`. A higher factor
   is more conservative. Zero disables this check. The CPU solver
-  and devices with unknown L2 capacity skip it.
+  and Metal skip it: on Apple hardware grouping is never slower than
+  separate blocks, also when the couplings fit in the GPU's cache.
 
 `SchurPlan::grouped_pairs` reports the number combined.
 `plan.grouping.status` gives the outcome or the first failed check.

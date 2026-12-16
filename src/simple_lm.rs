@@ -5550,7 +5550,8 @@ impl DeviceLayout {
         }
         // A wide product takes multiple rounds even with a full warp.
         // Keep the smaller tiles if the entire transformed coupling
-        // buffer fits in L2. A zero capacity means unknown.
+        // buffer fits in L2. A zero capacity skips the check: Metal's by
+        // choice (Device::l2_cache_bytes), grouping being no slower there.
         if self.l2_bytes != 0 && self.warp != 0 && l2_factor > 0.0
             && cost.width.saturating_mul(cost.width) > self.warp
             && cost.coupling_values as f64 * scalar_bytes as f64 <= self.l2_bytes as f64 * l2_factor
