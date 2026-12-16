@@ -119,8 +119,9 @@ def arael_version():
 
 
 def flush_gpu_kernels():
-    """Clear cached modules and kernels on all devices. Active
-    solvers and graphs keep their kernels. Leaves the disk cache intact."""
+    """Clear cached modules and kernels on all devices of this model's
+    library; another library keeps its own. Active solvers and graphs keep
+    their kernels. Leaves the disk cache intact."""
     load()
     _f.graph_gpu_flush()
 

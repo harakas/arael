@@ -1113,8 +1113,9 @@ inline AraelVersion arael_version() {{
     return v;
 }}
 
-/// Clears cached modules and kernels on all devices. Active
-/// solvers and graphs keep their kernels. Leaves the disk cache intact.
+/// Clears cached modules and kernels on all devices of this model's
+/// library; another library keeps its own. Active solvers and graphs
+/// keep their kernels. Leaves the disk cache intact.
 inline void flush_gpu_kernels() {{
     ffi::{root_sn}_gpu_flush();
 }}

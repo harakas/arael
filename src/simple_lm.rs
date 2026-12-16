@@ -5686,8 +5686,11 @@ impl GpuDevice {
         d
     }
 
-    /// Clears cached modules and kernels on all devices in this process.
-    /// New solvers load them again on demand. Existing solvers and graphs
+    /// Clears cached modules and kernels on all devices of this copy of
+    /// arael. A model library built for C++ or Python links its own copy,
+    /// with its own devices, which this does not reach (its
+    /// `flush_gpu_kernels()` does). New solvers load them again on
+    /// demand. Existing solvers and graphs
     /// keep their kernels. The disk cache and buffer pools are unchanged.
     /// Does nothing in a build without device runtimes.
     ///
