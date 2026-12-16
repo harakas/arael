@@ -125,8 +125,8 @@ pub struct GroupingCost {
     pub coupling_values: usize,
 }
 
-/// A permutation of live scalars. Each pair occupies one kept block,
-/// followed by the eliminated blocks in their original elimination order.
+/// A permutation of live scalars: the eliminated blocks in their original
+/// elimination order, then one kept block for each pair.
 #[derive(Clone, Debug)]
 pub struct GroupedLayout {
     to_solver: Vec<u32>,
@@ -176,7 +176,7 @@ impl SchurGrouping {
     /// can be grouped. Ineligible proposals leave the pattern unchanged.
     ///
     /// The caller can decline the work bounds before the proof. With a
-    /// layout, eliminate blocks `layout.groups()..pattern.nblk_cols()`.
+    /// layout, eliminate blocks `0..pattern.nblk_cols() - layout.groups()`.
     /// Without one, use the original elimination set and error checks.
     pub fn pattern(
         self,
@@ -329,21 +329,26 @@ fn grouped(
 ) -> Result<(Pattern, GroupedLayout), Status> {
     let groups = pairs.len();
     let kept = 2 * groups;
+    let ne = eliminated.len();
     let n = part.len() - 1;
+    // The eliminated blocks first, in elimination order, then each pair:
+    // the block between an eliminated block and a group is the eliminated
+    // block's rows by the group's columns, so each member's part of it is
+    // contiguous in H's column-major tiles.
     let order = || {
-        pairs
+        eliminated
             .iter()
-            .flat_map(|&(a, b)| [a, b])
-            .chain(eliminated.iter().copied())
+            .copied()
+            .chain(pairs.iter().flat_map(|&(a, b)| [a, b]))
     };
     let mut label = vec![0u32; n];
-    let mut cuts = Vec::with_capacity(groups + eliminated.len() + 1);
+    let mut cuts = Vec::with_capacity(ne + groups + 1);
     let mut end = 0;
     cuts.push(end);
     for (i, b) in order().enumerate() {
         label[b] = u32::try_from(i).map_err(|_| Status::IndexOverflow)?;
         end += part[b + 1] - part[b];
-        if i >= kept || i % 2 != 0 {
+        if i < ne || (i - ne) % 2 != 0 {
             cuts.push(end);
         }
     }
@@ -354,21 +359,22 @@ fn grouped(
     };
 
     // The keys are unique. Counting the only permitted diagonal and
-    // kept-kept edges therefore also proves none are missing.
+    // kept-kept edges therefore also proves none are missing. Per kept
+    // member, how many eliminated blocks it couples to.
     let mut diag = 0;
     let mut internal = 0;
-    let mut offsets = vec![0usize; eliminated.len() + 1];
+    let mut offsets = vec![0usize; kept + 1];
     for &key in keys {
         let (a, b) = endpoints(key);
         if a == b {
             diag += 1;
-        } else if b < kept {
-            if a / 2 != b / 2 {
+        } else if a >= ne {
+            if (a - ne) / 2 != (b - ne) / 2 {
                 return Err(Status::ExtraEdge);
             }
             internal += 1;
-        } else if a < kept {
-            offsets[b - kept + 1] += 1;
+        } else if b >= ne {
+            offsets[b - ne + 1] += 1;
         } else {
             return Err(Status::InvalidStructure);
         }
@@ -381,28 +387,38 @@ fn grouped(
     }
     let mut len = 0;
     for offset in &mut offsets[1..] {
-        if *offset % 2 != 0 {
-            return Err(Status::DifferentNeighbors);
-        }
         len += *offset;
         *offset = len;
     }
 
-    // For a fixed eliminated block E the neighbors below E occur in
-    // column E, then the neighbors above E in ascending column order.
-    // Fill backwards to reuse the ends as starts. Keep the original
-    // keys intact until even the last coupling has been verified.
+    // Each member's eliminated neighbors, sorted: a group column's rows.
+    // The two members of a pair must have the same nonempty list. Keep
+    // the original keys intact until even the last coupling is verified.
     let mut neighbors = vec![0u32; len];
-    for &key in keys.iter().rev() {
+    let mut fill = offsets.clone();
+    for &key in keys {
         let (a, b) = endpoints(key);
-        if a < kept && b >= kept {
-            let offset = &mut offsets[b - kept + 1];
-            *offset -= 1;
-            neighbors[*offset] = a as u32;
+        if a < ne && b >= ne {
+            let at = &mut fill[b - ne];
+            neighbors[*at] = a as u32;
+            *at += 1;
         }
     }
+    drop(fill);
     drop(label);
-    let mut seen = vec![usize::MAX; groups];
+    let member = |m: usize| offsets[m]..offsets[m + 1];
+    for m in 0..kept {
+        neighbors[member(m)].sort_unstable();
+    }
+    for g in 0..groups {
+        let (first, second) = (&neighbors[member(2 * g)], &neighbors[member(2 * g + 1)]);
+        if first != second {
+            return Err(Status::DifferentNeighbors);
+        }
+        if first.is_empty() {
+            return Err(Status::NoNeighbors);
+        }
+    }
     let cols = cuts.len() - 1;
     let mut ptr = Vec::with_capacity(cols + 1);
     let mut rows = Vec::with_capacity(cols + len / 2);
@@ -411,35 +427,16 @@ fn grouped(
     values.push(0);
     for col in 0..cols {
         let width = cuts[col + 1] - cuts[col];
-        if col >= groups {
-            let e = col - groups;
-            let start = offsets[e + 1];
-            let end = offsets.get(e + 2).copied().unwrap_or(len);
-            let before = rows.len();
-            for &member in &neighbors[start..end] {
-                let g = member as usize / 2;
-                if member % 2 == 0 {
-                    // Pairs are numbered by first member. Their first
-                    // occurrences are already in block row order.
-                    seen[g] = e;
-                    rows.push(g as SparseIndex);
-                    push_offset(&mut values, width, cuts[g + 1] - cuts[g]).ok_or(Status::IndexOverflow)?;
-                } else if seen[g] != e {
-                    return Err(Status::DifferentNeighbors);
-                }
-            }
-            // Every second member had a first. Equal counts prove the
-            // converse, including when a pair's members are far apart.
-            if rows.len() - before != (end - start) / 2 {
-                return Err(Status::DifferentNeighbors);
+        if col >= ne {
+            for &e in &neighbors[member(2 * (col - ne))] {
+                let e = e as usize;
+                rows.push(e as SparseIndex);
+                push_offset(&mut values, cuts[e + 1] - cuts[e], width).ok_or(Status::IndexOverflow)?;
             }
         }
         rows.push(col as SparseIndex);
         push_offset(&mut values, width, width).ok_or(Status::IndexOverflow)?;
         ptr.push(SparseIndex::try_from(rows.len()).map_err(|_| Status::IndexOverflow)?);
-    }
-    if seen.contains(&usize::MAX) {
-        return Err(Status::NoNeighbors);
     }
     drop(neighbors);
     let pattern = Pattern::new_built(cuts.clone(), cuts, ptr, rows, values);
@@ -633,13 +630,14 @@ mod tests {
             };
             accepted += 1;
             assert_eq!(layout.groups(), 2);
-            assert_eq!(layout.to_public(), &[0, 1, 11, 3, 4, 5, 6, 7, 2, 8, 9, 10]);
-            assert_eq!(pattern.col_part(), &[0, 3, 8, 9, 12]);
+            // E0, E1, then the pairs (A, A') and (B, B')
+            assert_eq!(layout.to_public(), &[2, 8, 9, 10, 0, 1, 11, 3, 4, 5, 6, 7]);
+            assert_eq!(pattern.col_part(), &[0, 1, 4, 7, 12]);
             let permuted: Vec<_> = cells
                 .iter()
                 .map(|&(i, j)| (layout.to_solver()[i as usize], layout.to_solver()[j as usize]))
                 .collect();
-            let reference = ordinary(&[0, 3, 8, 9, 12], &permuted);
+            let reference = ordinary(&[0, 1, 4, 7, 12], &permuted);
             assert_eq!(pattern.parts(), reference.parts());
             let mut v = [0; 12];
             let mut original = [0; 12];
@@ -671,7 +669,7 @@ mod tests {
         cells.push((4, 2));
         let (pattern, layout) = plan(&part, &[1], &cells, &[(0, 4)]);
         assert!(layout.is_some());
-        assert_eq!(pattern.col_part(), &[0, 4, 6]);
+        assert_eq!(pattern.col_part(), &[0, 2, 6]);
         assert_eq!(pattern.val_count(), 28);
     }
 
