@@ -28,6 +28,7 @@ pub struct CudaDevice {
     forks: crate::Forks,
     arch: Arch,
     l2_cache_bytes: usize,
+    open_warnings: Vec<String>,
     modules: Arc<ModuleCache<CudaModule, CudaKernel>>,
     /// Functions used by the current stream capture, moved to the graph
     /// so a cache flush can release unrelated modules.
@@ -275,6 +276,16 @@ pub fn devices() -> Result<Vec<crate::DeviceInfo>, GpuError> {
         .collect()
 }
 
+/// The L2 size of device `index` from its `query`. The size only tunes
+/// the work ([`Device::l2_cache_bytes`]), so a failed query gives zero
+/// and a warning instead of failing the device.
+fn l2_size(index: usize, query: Result<i32, GpuError>) -> (usize, Vec<String>) {
+    match query {
+        Ok(bytes) => (bytes.max(0) as usize, Vec::new()),
+        Err(e) => (0, vec![format!("CUDA device {index}: the L2 cache size query failed ({e}); the device reports none")]),
+    }
+}
+
 impl CudaDevice {
     /// Device `index`. [`GpuError::Unavailable`] when there is no such
     /// device or the CUDA driver is not installed.
@@ -309,7 +320,7 @@ impl CudaDevice {
             flushes_subnormals: false,
             integrated: attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)? != 0,
         };
-        let l2_cache_bytes = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize;
+        let (l2_cache_bytes, open_warnings) = l2_size(index, attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE));
         Ok(CudaDevice {
             ctx,
             stream,
@@ -319,6 +330,7 @@ impl CudaDevice {
             forks: crate::Forks::default(),
             arch,
             l2_cache_bytes,
+            open_warnings,
             modules: ModuleCache::new(),
             recording: Mutex::new(Vec::new()),
             capturing: AtomicBool::new(false),
@@ -597,6 +609,10 @@ impl Device for CudaDevice {
         self.l2_cache_bytes
     }
 
+    fn open_warnings(&self) -> &[String] {
+        &self.open_warnings
+    }
+
     fn allocations(&self) -> usize {
         self.pool.allocations()
     }
@@ -872,6 +888,18 @@ impl Device for CudaDevice {
 mod tests {
     use super::*;
     use crate::HEADER;
+
+    /// A failed L2 size query opens the device with no size and a warning.
+    #[test]
+    fn a_failed_l2_query_gives_no_size_and_a_warning() {
+        assert_eq!(l2_size(0, Ok(75_497_472)), (75_497_472, Vec::new()));
+        let (bytes, warnings) = l2_size(1, Err(GpuError::Driver("CUDA_ERROR_INVALID_VALUE".into())));
+        assert_eq!(bytes, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("CUDA device 1: the L2 cache size query failed") && warnings[0].contains("CUDA_ERROR_INVALID_VALUE"), "{warnings:?}");
+        let dev = CudaDevice::new(0).unwrap();
+        assert!(dev.l2_cache_bytes() > 0 && dev.open_warnings().is_empty(), "{:?}", dev.open_warnings());
+    }
 
     /// A cached entry whose binary the driver refuses (not a cubin at all,
     /// its length and checksum right) is compiled again and written over.

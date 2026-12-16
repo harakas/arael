@@ -844,9 +844,23 @@ pub trait Device: Send + Sync {
     /// no cache size query, and on Apple GPUs Schur grouping is never slower
     /// than separate blocks, also where the couplings fit in the GPU's cache,
     /// so the grouping's cache check, which a zero skips, is not wanted
-    /// there. The CPU device reports zero.
+    /// there. The CPU device reports zero, and CUDA does when its query
+    /// fails ([`open_warnings`](Self::open_warnings)).
     fn l2_cache_bytes(&self) -> usize {
         0
+    }
+
+    /// What the device could not find out when it opened and works
+    /// without, one message each, for the caller to log. Empty on a
+    /// device that found out everything.
+    ///
+    /// ```ignore
+    /// for w in dev.open_warnings() {
+    ///     eprintln!("{w}");
+    /// }
+    /// ```
+    fn open_warnings(&self) -> &[String] {
+        &[]
     }
 
     /// `bytes` of device memory, zeroed. A block that is dropped goes back
