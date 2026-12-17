@@ -801,6 +801,31 @@ fn an_f32_quaternion_scene_assembles_and_solves_on_the_device_as_on_the_cpu() {
     }
 }
 
+/// An accepted last step can leave the loop before another assembly.
+/// The returned rotation must be the one used to restart either solver.
+#[test]
+fn an_f32_quaternion_last_step_survives_warm_and_cold_restarts() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let cfg = LmConfig::<f32> { max_accepted_iters: Some(1), ..Default::default() };
+    for device in f32_devices() {
+        let opts = options(Some(&device), true);
+        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
+        let mut scene = quaternion_scene_f32();
+        let first = session.solve(&mut scene, &cfg).unwrap();
+        assert!(looped(first.gpu.clone()));
+        assert_eq!(first.accepted_iterations, 1);
+        let mut copy = scene.clone();
+        let warm = session.solve(&mut scene, &cfg).unwrap();
+        let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+        let tol = 1e-5 * first.end_cost + 1e-7 * first.start_cost;
+        for result in [warm, cold] {
+            assert!(looped(result.gpu));
+            assert!((first.end_cost - result.start_cost).abs() <= tol,
+                "{}: accepted {}, restarted at {}", label(&device), first.end_cost, result.start_cost);
+        }
+    }
+}
+
 /// A camera turned by an `EulerAngleParam`: the device keeps its reference
 /// rotation in the root's scalar, as the parameter does.
 #[arael::model]

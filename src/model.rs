@@ -300,6 +300,10 @@ impl Reference {
     /// The unit quaternion of a `QuaternionParam`'s or a `UnitVecParam`'s
     /// reference.
     pub(crate) fn quaternion<T: crate::utils::Float>(self) -> crate::quatern::quatern<T> {
+        self.quaternion_components::<T>().unit()
+    }
+
+    fn quaternion_components<T: crate::utils::Float>(self) -> crate::quatern::quatern<T> {
         match self {
             Reference::Quaternion(q) => quaternion_of(&q),
             r => panic!("the reference is a quaternion, not {r:?}"),
@@ -311,17 +315,17 @@ impl Reference {
         match self {
             Reference::Transform(v) => {
                 let c = |k: usize| T::from(v[k]).unwrap();
-                (quaternion_of(&v[..4]), vect3::new(c(4), c(5), c(6)))
+                (quaternion_of::<T>(&v[..4]).unit(), vect3::new(c(4), c(5), c(6)))
             }
             r => panic!("a TransformParam's reference is a transform, not {r:?}"),
         }
     }
 }
 
-/// The unit quaternion of `(w, x, y, z)`.
+/// The components of `(w, x, y, z)` in the parameter's scalar.
 fn quaternion_of<T: crate::utils::Float>(q: &[f64]) -> crate::quatern::quatern<T> {
     let c = |k: usize| T::from(q[k]).unwrap();
-    crate::quatern::quatern::new(c(0), vect3::new(c(1), c(2), c(3))).unit()
+    crate::quatern::quatern::new(c(0), vect3::new(c(1), c(2), c(3)))
 }
 
 /// The [`collect_param_blocks`](Model::collect_param_blocks) of a parameter
@@ -1180,15 +1184,11 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Model for MixedEulerAngle
 
 /// Gimbal-lock-free rotation parameter with a quaternion reference.
 ///
-/// Like [`EulerAngleParam`], this optimizes a small three-angle delta rotation
-/// around a reference orientation and re-centers after each solver iteration,
-/// keeping the linearization point near the identity. The difference is that
-/// the reference is kept as a unit quaternion (renormalized on every re-center)
-/// rather than a rotation matrix, so it never drifts off SO(3).
-///
-/// Its delta is a rotation vector rather than euler angles, but it exposes the
-/// same reference rotation matrix (`ref_rotation`) and composed rotation as
-/// `EulerAngleParam`, so constraints consume it identically.
+/// Each accepted rotation-vector step updates the unit quaternion and
+/// resets the step to zero. For f32 parameters the composition and
+/// normalization use f64 on the CPU and the wide scalar on a GPU. The
+/// stored reference and the rotation matrix remain in f32.
+/// Constraints read the same matrix fields as for [`EulerAngleParam`].
 ///
 /// `value` is the initial orientation going in and the optimized orientation
 /// coming out: the solver keeps its working state in an internal reference
@@ -1238,13 +1238,28 @@ impl<T: crate::utils::Float> Default for QuaternionParam<T> {
 }
 
 impl<T: crate::utils::Float> QuaternionParam<T> {
+    /// A unit quaternion rounded to f32 can differ in length from one
+    /// by up to half an f32 epsilon. Preserve such a reference across
+    /// device readback and subsequent solves.
+    fn reference(value: crate::quatern::quatern<T>) -> crate::quatern::quatern<T> {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+            let q = value.cast::<f64>();
+            let norm = q.norm();
+            if (norm - 1.0).abs() <= 0.5 * f64::from(f32::EPSILON) {
+                return value;
+            }
+            return (q * norm.recip()).cast();
+        }
+        value.unit()
+    }
+
     /// Create an optimizable rotation parameter from an initial quaternion.
     pub fn new(value: crate::quatern::quatern<T>) -> Self {
-        Self { value: value.unit(), ..Default::default() }
+        Self { value: Self::reference(value), ..Default::default() }
     }
     /// Create a fixed (non-optimizable) rotation parameter.
     pub fn fixed(value: crate::quatern::quatern<T>) -> Self {
-        Self { optimize: false, value: value.unit(), ..Default::default() }
+        Self { optimize: false, value: Self::reference(value), ..Default::default() }
     }
     /// Create from initial euler angles (roll, pitch, yaw).
     pub fn from_euler_angles(ea: vect3<T>) -> Self {
@@ -1266,12 +1281,25 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
     pub fn index(&self) -> u32 { self.index }
     /// Write per-component indices into `out`, or `u32::MAX` if fixed.
     pub fn write_indices(&self, out: &mut [u32]) { ParamSlot::write_param_indices(self, out) }
+    /// Compose in f64 for f32 parameters. Rounding the product before
+    /// normalizing it can move a projection when the step is re-centered.
+    fn retracted(&self, delta: vect3<T>) -> crate::quatern::quatern<T> {
+        use crate::quatern::quatern;
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+            if delta.x == T::zero() && delta.y == T::zero() && delta.z == T::zero() {
+                return self.ref_value;
+            }
+            let dq = quatern::from_rotation_vector_small(delta.cast::<f64>());
+            return (self.ref_value.cast::<f64>() * dq).unit().cast();
+        }
+        (self.ref_value * quatern::from_rotation_vector_small(delta)).unit()
+    }
+
     /// Absorb the current delta (a rotation vector) into the internal
     /// reference quaternion via the retraction (renormalized) and reset
     /// delta. `value` is left untouched -- it syncs on deserialize.
     pub fn advance(&mut self) {
-        self.ref_value = (self.ref_value
-            * crate::quatern::quatern::<T>::from_rotation_vector_small(self.delta)).unit();
+        self.ref_value = self.retracted(self.delta);
         self.ref_rotation = self.ref_value.rotation_matrix();
         self.delta = vect3::<T>::default();
     }
@@ -1337,7 +1365,7 @@ impl<'de, T: crate::utils::Float + serde::Deserialize<'de>> serde::Deserialize<'
                 let value = val.unwrap_or_else(crate::quatern::quatern::<U>::identity);
                 Ok(QuaternionParam {
                     optimize: opt.unwrap_or(true),
-                    value: value.unit(),
+                    value: QuaternionParam::reference(value),
                     ..Default::default()
                 })
             }
@@ -1357,7 +1385,7 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
     fn serialize_params<F: crate::utils::Float>(&mut self, data: &mut std::vec::Vec<F>) {
         // Seed the internal reference from value for fixed params too --
         // constraints evaluate a fixed rotation through ref_rotation as well.
-        self.ref_value = self.value.unit();
+        self.ref_value = Self::reference(self.value);
         self.ref_rotation = self.ref_value.rotation_matrix();
         if self.optimize {
             self.index = data.len() as u32;
@@ -1371,8 +1399,7 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
             // Fold the handed-back rotation-vector delta with the same
             // retraction advance uses. The reference itself is not mutated,
             // so repeated deserialize calls are idempotent.
-            self.value = (self.ref_value
-                * crate::quatern::quatern::<T>::from_rotation_vector_small(dvec)).unit();
+            self.value = self.retracted(dvec);
             self.ref_rotation = self.value.rotation_matrix();
             self.delta = vect3::<T>::default();
         }
@@ -1384,7 +1411,7 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
         } else { self.delta = vect3::<T>::default(); }
     }
     fn update_self(&mut self) {
-        self.ref_value = self.value.unit();
+        self.ref_value = Self::reference(self.value);
         self.ref_rotation = self.ref_value.rotation_matrix();
         self.delta = vect3::<T>::default();
         self.__precompute();
@@ -1408,7 +1435,7 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
 
     fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
         if self.index != u32::MAX && let Some(r) = refs(self.index) {
-            self.ref_value = r.quaternion();
+            self.ref_value = Self::reference(r.quaternion_components());
             self.ref_rotation = self.ref_value.rotation_matrix();
             self.delta = vect3::<T>::default();
         }
