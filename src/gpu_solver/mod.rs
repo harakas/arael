@@ -77,8 +77,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// `hsym`, or with `None` the whole system (nothing eliminated), on the
     /// solver's device; a factor is the reduced system's, and conjugate
     /// gradients are built over the reduction. Replaces any earlier
-    /// reduction and route.
-    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize) -> Result<(), GpuError>;
+    /// reduction and route. With `device_assembly`, the route supplies
+    /// Schur's temporary W buffer.
+    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError>;
     /// Release the reduction and the route.
     fn drop_reduction(&mut self);
     /// Whether a reduction is built.

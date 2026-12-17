@@ -1098,6 +1098,12 @@ the gradient and Hessian. The passes reuse up to 1 MiB of temporary
 device storage per assembly. The order of floating-point additions
 can change.
 
+When the GPU assembles and reduces a Schur system, the transformed
+coupling blocks (W) reuse the assembly's derivative records. The GPU
+reserves space for the larger of the two. Each damping retry computes
+W again from the Hessian. With host assembly the GPU allocates W in
+the reduction's own workspace.
+
 The host always does the analysis: the structure, the ordering and the
 symbolic factorization. `SolveOrdering::Auto` can order a reduced system
 differently on a GPU than on the host, as fits a GPU's factorization;

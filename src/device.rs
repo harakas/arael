@@ -699,23 +699,13 @@ fn word_names(k: &DeviceConstraint) -> impl Iterator<Item = String> {
     (0..k.sides.len()).map(|i| format!("S{i}"))
 }
 
-/// The columns of a root, in the layout table's order, and how many of them
-/// each of its first two ranges ends at. The structure: per entity table
-/// its indices and tiles, per referenced field its step offsets, per cross
-/// array its tiles, per constraint its slots and its instances grouped by
-/// each side's entity and by each pair's tile. The values: per entity table its fixed values and
-/// data records, per referenced field its references, the root's record,
-/// per constraint its instance data. Then the columns the kernels write: per
-/// entity table its gathered values, per referenced field its values (in F
-/// and W) and derivatives, per constraint its records and cost parts. The
-/// order depends on the shape alone. W values are 8 bytes, the model's
-/// `ts`; a reference is in its kind's scalar on a route of `route`.
 /// Words of a tile's record in the image's TILE columns: its base in H's
 /// values, its stride (with [`TILE_STORE`]), and an entity's start or a
 /// cross block's flip ([`tiles`]).
 const TILE_WORDS: usize = 3;
 
-
+/// The root's columns in layout table order and the first indices of
+/// the values, computed columns and per-constraint scratch pairs.
 fn columns(
     shape: &DeviceShape,
     slots: &[usize],
@@ -724,7 +714,7 @@ fn columns(
     geometry: &[Vec<u32>],
     ts: usize,
     route: Values,
-) -> (Vec<Column>, usize, usize) {
+) -> (Vec<Column>, usize, usize, usize) {
     let col = |name: String, elem: usize, len: usize| Column { name, elem, len };
     let mut v = Vec::new();
     for (e, &n) in shape.entities.iter().enumerate() {
@@ -783,6 +773,7 @@ fn columns(
         v.push(col(format!("R{r}_VALW"), 8, rf.kind.values() * s));
         v.push(col(format!("R{r}_DER"), ts, rf.kind.derivatives() * s));
     }
+    let scratch = v.len();
     for (c, &n) in counts.iter().enumerate() {
         // the records, then a tail as wide as the widest entity: the block
         // kernel loads all of an entity's partials, past a side the record
@@ -793,7 +784,7 @@ fn columns(
         // the cost's partials in the root's CACC: W or narrower
         v.push(col(format!("C{c}_PART"), 8, parts(n)));
     }
-    (v, structure, values)
+    (v, structure, values, scratch)
 }
 
 /// Where every column sits in the block: each column on a 256-byte
@@ -807,18 +798,23 @@ struct Layout {
     table: Vec<u64>,
     structure_bytes: usize,
     host_bytes: usize,
+    records_at: usize,
     bytes: usize,
 }
 
 impl Layout {
-    fn new((columns, structure, values): (Vec<Column>, usize, usize)) -> Self {
+    fn new((columns, structure, values, scratch): (Vec<Column>, usize, usize, usize)) -> Self {
         let align = |b: usize| b.div_ceil(256) * 256;
         let mut at = 0;
-        let mut offsets = Vec::with_capacity(columns.len());
+        let mut offsets = vec![0; columns.len()];
+        let mut place = |k: usize, at: &mut usize| {
+            let c = &columns[k];
+            offsets[k] = *at;
+            *at += align((c.elem * c.len).max(1));
+        };
         let (mut structure_bytes, mut host_bytes) = (at, at);
-        for (k, c) in columns.iter().enumerate() {
-            offsets.push(at);
-            at += align((c.elem * c.len).max(1));
+        for k in 0..scratch {
+            place(k, &mut at);
             if k < structure {
                 structure_bytes = at;
             }
@@ -826,8 +822,28 @@ impl Layout {
                 host_bytes = at;
             }
         }
+        // Keep the compiled kernels' (REC, PART) slot order. Only the
+        // runtime offsets change: all cost partials first, then one
+        // contiguous record area available to Schur after the sums.
+        for k in (scratch + 1..columns.len()).step_by(2) {
+            place(k, &mut at);
+        }
+        let records_at = at;
+        for k in (scratch..columns.len()).step_by(2) {
+            place(k, &mut at);
+        }
         let table = offsets.iter().map(|&o| o as u64).collect();
-        Layout { columns, offsets, table, structure_bytes, host_bytes, bytes: at }
+        Layout { columns, offsets, table, structure_bytes, host_bytes, records_at, bytes: at }
+    }
+
+    /// Reserve the larger of the record area and W. The split sums use
+    /// scratch after both, and must be able to read records while writing it.
+    fn reserve_w(&mut self, bytes: usize) -> Result<(), GpuError> {
+        let end = self.records_at.checked_add(bytes)
+            .and_then(|n| n.checked_next_multiple_of(256))
+            .ok_or_else(|| GpuError::Limit("Schur W storage size overflow".into()))?;
+        self.bytes = self.bytes.max(end);
+        Ok(())
     }
 
     /// The `#define`s of the table's size and slots, for the kernels.
@@ -1842,6 +1858,21 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
     ) -> Result<Self, GpuError> {
+        Self::with_schur_w(dev, root, pattern, threads, wide, staging, structure, forms, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_schur_w(
+        dev: &Arc<D>,
+        root: &dyn DeviceRoot<T>,
+        pattern: &arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>,
+        threads: usize,
+        wide: Wide,
+        staging: Staging,
+        structure: Option<DeviceStructure>,
+        forms: AssemblyForms,
+        w_bytes: usize,
+    ) -> Result<Self, GpuError> {
         let ts = core::mem::size_of::<T>();
         assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
         let cross_chunk = forms.cross_chunk.unwrap_or_else(|| cross_chunk_on(dev.arch()));
@@ -1870,7 +1901,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let zero_h = stores(&shape, &groups, &mut t, pattern.nblocks());
         let live = live_params(&shape, &st);
         let geometry = record_geometry(&shape, &live);
-        let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
+        let mut layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
+        layout.reserve_w(w_bytes)?;
         let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
         let mut scratch = 0;
         let mut side_sums = Vec::with_capacity(shape.constraints.len());
@@ -1976,11 +2008,17 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             leaf_bits: 53,
             _t: core::marker::PhantomData,
         };
-        asm.dev.describe(&asm.block, "image", &|| asm.sections());
+        asm.dev.describe(&asm.block, "image", &|| asm.sections(w_bytes));
         // the structure's working copies, released off this thread
         arael_faer::pool::drop_later((st.idx, st.rows, t, groups, owners));
         asm.refresh(root)?;
         Ok(asm)
+    }
+
+    /// The records are dead after assembly. A new assembly rewrites
+    /// them before any sums, even after a failed reduction or graph replay.
+    pub(crate) fn record_storage(&self) -> (&D::Block, std::ops::Range<usize>) {
+        (&self.block, self.layout.records_at..self.layout.bytes)
     }
 
     /// Read the model's values again (the entities' fixed values,
@@ -2027,7 +2065,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// ([`Device::describe`]): every column with its group (`structure`:
     /// written once; `values`: rewritten per solve; `computed`: written by
     /// the kernels), stored type and meaning.
-    fn sections(&self) -> Vec<Section> {
+    fn sections(&self, w_bytes: usize) -> Vec<Section> {
         let l = &self.layout;
         let (f, w) = (if core::mem::size_of::<T>() == 4 { "f32" } else { "f64" }, self.wide.name());
         let mut v = Vec::with_capacity(l.columns.len());
@@ -2075,6 +2113,19 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let elem = if role == "F" && c.elem > ts { ts } else { c.elem };
             let record = if kind == "TILE" { TILE_WORDS } else { 1 };
             v.push(Section::new(c.name.clone(), at, c.elem * c.len, elem, ty).role(role).group(group).doc(doc).record(record));
+        }
+        v.sort_unstable_by_key(|s| s.at);
+        if w_bytes != 0 {
+            // Describe only the additional bytes as a section. Counting
+            // the overlapping prefix again would overstate live memory.
+            let end = v.last().map_or(l.records_at, |s| (s.at + s.bytes).max(l.records_at));
+            if let Some(first) = v.iter_mut().find(|s| s.at == l.records_at) {
+                first.doc.push_str(&format!("; Schur W reuses {w_bytes} bytes starting here after assembly"));
+            }
+            if l.records_at + w_bytes > end {
+                v.push(Section::new("w_tail", end, l.records_at + w_bytes - end, 1, "bytes")
+                    .group("computed").doc("extra space for Schur W beyond the records"));
+            }
         }
         if let Some(split) = &self.kernels.split {
             v.push(
@@ -2809,7 +2860,7 @@ mod tests {
     #[test]
     fn the_layout_table_is_a_parameter_not_in_the_block() {
         let col = |name: &str, elem, len| Column { name: name.into(), elem, len };
-        let layout = Layout::new((vec![col("E0_IDX", 4, 10), col("E0_VAL", 8, 100), col("C0_REC", 4, 1)], 1, 2));
+        let layout = Layout::new((vec![col("E0_IDX", 4, 10), col("E0_VAL", 8, 100), col("C0_REC", 4, 1)], 1, 2, 2));
         assert_eq!(layout.offsets, [0, 256, 1280]);
         assert_eq!(layout.table, [0, 256, 1280]);
         assert_eq!((layout.structure_bytes, layout.host_bytes, layout.bytes), (256, 1280, 1536));
@@ -2818,6 +2869,29 @@ mod tests {
             Arg::Bytes(b) => assert_eq!(b, arael_gpu::bytemuck::cast_slice::<u64, u8>(&[0, 256, 1280])),
             _ => panic!("the table is a bytes argument"),
         }
+    }
+
+    #[test]
+    fn schur_w_extends_only_the_record_area() {
+        let columns = vec![
+            Column { name: "C0_REC".into(), elem: 4, len: 95 },
+            Column { name: "C0_PART".into(), elem: 8, len: 5 },
+            Column { name: "C1_REC".into(), elem: 4, len: 48 },
+            Column { name: "C1_PART".into(), elem: 8, len: 6 },
+        ];
+        let original = Layout::new((columns, 0, 0, 0));
+        assert_eq!(original.table, [512, 0, 1024, 256]);
+        assert_eq!((original.records_at, original.bytes), (512, 1280));
+        for (request, expected) in [(0, 1280), (32, 1280), (768, 1280), (769, 1536), (2048, 2560)] {
+            let mut l = original.clone();
+            l.reserve_w(request).unwrap();
+            assert_eq!(l.bytes, expected);
+            assert_eq!(l.table, original.table);
+            assert_eq!(l.records_at, l.offsets[0]);
+        }
+        let mut l = original;
+        assert!(l.reserve_w(usize::MAX).is_err());
+        assert!(l.reserve_w(usize::MAX - l.records_at).is_err());
     }
 
     /// A kernel dump lands at `<dir>/<root>.<target>.<wide>.cu`, the
@@ -3078,6 +3152,10 @@ mod tests {
         assert_eq!(geometry, vec![vec![6, 1, 3, 4, 2], vec![3, 1, 2]]);
         let layout = Layout::new(columns(&shape, &[s0, s1], &[nrows], &[nrows, 40], &geometry, 8, Values::of(8, Wide::F64)));
         let offset = layout.index();
+        assert_eq!(layout.records_at, offset["C0_REC"]);
+        assert!(layout.defines().contains(&format!("#define ARAEL_COL_C0_REC {}\n", layout.columns.len() - 4)));
+        assert!(offset["C0_PART"] < layout.records_at && offset["C1_PART"] < layout.records_at);
+        assert!(offset["C1_REC"] > layout.records_at);
         let xlive = cross_entries(&shape, &live);
         assert_eq!(xlive, vec![vec![vec![0, 1 << 16, 1, 1 | 1 << 16, 2, 2 | 1 << 16]], vec![]]);
         let elive = side_entries(&shape, &live);

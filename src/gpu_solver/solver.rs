@@ -338,7 +338,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         (self.timed && self.times.assembly_count + self.times.attempt_count > 0).then_some(self.times)
     }
 
-    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize) -> Result<(), GpuError> {
+    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError> {
         // the old blocks go first, so the device holds one structure's at a time
         self.drop_reduction();
         let dev = &self.dev;
@@ -353,6 +353,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             params.tile_groups = Some(1);
         }
         let mut gs = match schur {
+            Some(s) if device_assembly => GpuSchur::with_external_w(dev, s, hsym, values, &params)?,
             Some(s) => GpuSchur::with_params(dev, s, hsym, values, &params)?,
             None => GpuSchur::whole_with_params(dev, hsym, values, &params)?,
         };
@@ -403,9 +404,9 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         grouping: Option<Arc<GroupedLayout>>,
     ) -> Result<(), GpuError> {
         self.route = None;
-        if self.schur.is_none() {
+        let Some(gs) = &self.schur else {
             return Ok(());
-        }
+        };
         let dev = &self.dev;
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "route"));
         if let Some(layout) = &grouping {
@@ -416,7 +417,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 }
             }
         }
-        let mut asm = DeviceAssembly::new(dev, root, hsym, threads, self.wide, self.staging, structure, crate::device::AssemblyForms::default())?;
+        let mut asm = DeviceAssembly::with_schur_w(
+            dev, root, hsym, threads, self.wide, self.staging, structure,
+            crate::device::AssemblyForms::default(), gs.external_w_bytes(),
+        )?;
         if let Some(layout) = &grouping {
             asm.restore_public_indices(layout);
         }
@@ -588,9 +592,15 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         on_device(r.vec.set_lambda(lambda), "upload of the damping")?;
         let key = r.asm.generation();
         let (asm, vec) = (&r.asm, &r.vec);
-        let damp = || {
-            let _scope = Scope::new(&**asm.device(), "damp");
-            vec.damp(gs.h_target())
+        // All record readers precede W on the same stream. A retry
+        // rebuilds W from the damped Hessian without reading records.
+        let reduce = || {
+            {
+                let _scope = Scope::new(&**asm.device(), "damp");
+                vec.damp(gs.h_target())?;
+            }
+            let (block, range) = asm.record_storage();
+            gs.launch_reduce_with_w(block, range)
         };
         // the trial point from the step, and its cost
         let trial = || {
@@ -603,8 +613,9 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         let (refine, iterated) = match &self.solve {
             Solve::Factor { factor, refine } => {
                 let launches = || {
-                    damp()?;
-                    gs.launch(factor, *refine)?;
+                    reduce()?;
+                    gs.launch_factored(factor, *refine)?;
+                    gs.launch_backsub()?;
                     trial()
                 };
                 on_device(run_graph(&**asm.device(), &mut r.attempt_graph, key, launches), "attempt")?;
@@ -613,8 +624,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             Solve::Cg(_) => {
                 let cg = self.cg.as_mut().expect("conjugate gradients are built with the reduction");
                 let head = || {
-                    damp()?;
-                    gs.launch_reduce()?;
+                    reduce()?;
                     cg.launch_start(gs)
                 };
                 on_device(run_graph(&**asm.device(), &mut r.attempt_graph, key, head), "attempt")?;
@@ -790,6 +800,27 @@ mod tests {
             (part[cells[i].0] as usize, part[cells[i].1] as usize)
         });
         schur_symbolic(&h, &elim).unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-cpu")]
+    fn only_a_reduction_with_device_assembly_borrows_records() {
+        let dev = Arc::new(arael_gpu::cpu::CpuDevice::new(0).unwrap());
+        let mut solver = DeviceSolver::<f32, _>::new(
+            &dev, Method::Cg(CgParams::default()), Wide::F64, crate::device::Staging::Pageable, true,
+        ).unwrap();
+        let part = vec![0, 3, 5];
+        let cells = [(0, 0), (0, 3), (3, 3)];
+        let h = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |i| cells[i]);
+        let sym = schur_symbolic(&h, &[1]).unwrap();
+        for (reduction, device_assembly, bytes) in [
+            (Some(&sym), true, 3 * 2 * 4),
+            (Some(&sym), false, 0),
+            (None, true, 0),
+        ] {
+            solver.prepare_reduction(reduction, &h, 1, device_assembly).unwrap();
+            assert_eq!(solver.schur.as_ref().unwrap().external_w_bytes(), bytes);
+        }
     }
 
     #[test]

@@ -7194,39 +7194,6 @@ fn report_kernel_cache() {
 }
 
 impl<T: crate::utils::Float + arael_faer::schur::SchurReal> GpuSide<T> {
-    /// Build the device reduction by `schur` beside the device factor,
-    /// when the structure has one; `hsym` is the Hessian's block structure.
-    /// It is on the factor's device and stream, so S is formed and consumed
-    /// there.
-    fn prepare_schur(
-        &mut self,
-        schur: &arael_faer::schur::SchurSymbolic<SparseIndex>,
-        hsym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
-        threads: usize,
-    ) -> Result<(), SolveFailureKind> {
-        #[cfg(feature = "gpu")]
-        if let Some(g) = self.solver.as_mut() {
-            let built = g.prepare_reduction(Some(schur), hsym, threads);
-            report_kernel_cache();
-            return built.map_err(|e| gpu_setup_failed("setup of the reduction", e));
-        }
-        let _ = (schur, hsym, threads);
-        Ok(())
-    }
-
-    /// The device reduction with nothing eliminated, for the whole system
-    /// factorized on the GPU (the device factor built for `hsym`).
-    fn prepare_whole(&mut self, hsym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>) -> Result<(), SolveFailureKind> {
-        #[cfg(feature = "gpu")]
-        if let Some(g) = self.solver.as_mut() {
-            let built = g.prepare_reduction(None, hsym, 1);
-            report_kernel_cache();
-            return built.map_err(|e| gpu_setup_failed("setup of the reduction", e));
-        }
-        let _ = hsym;
-        Ok(())
-    }
-
     /// Build the device factor of the symbolic `sn` when a GPU is given:
     /// `asym` is the block structure the symbolic analysed, `mixed` the
     /// solver's mixed precision (an f32 factor, its solves refined), and
@@ -8044,6 +8011,33 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         problem.begin_with_context(ctx);
     }
 
+    /// Choose the assembly before allocating the reduction. Only a
+    /// device assembly can supply the storage for W on every attempt.
+    fn prepare_device_reduction(
+        &mut self,
+        problem: &dyn LmProblemInternals<T>,
+        schur: Option<&arael_faer::schur::SchurSymbolic<SparseIndex>>,
+        hsym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
+    ) -> Result<(), SolveFailureKind> {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = self.gpu.solver.as_mut() {
+            self.host_assembly = if !self.gpu.assembly {
+                Some(HostAssembly::Asked)
+            } else if problem.device_root().is_none() {
+                Some(HostAssembly::NoDeviceForm(problem.device_unsupported().unwrap_or("no device form").to_string()))
+            } else if core::mem::size_of::<T>() == 8 && !g.arch().has_f64 {
+                Some(HostAssembly::NoF64)
+            } else {
+                None
+            };
+            let built = g.prepare_reduction(schur, hsym, self.ctx.threads(), self.host_assembly.is_none());
+            report_kernel_cache();
+            return built.map_err(|e| gpu_setup_failed("setup of the reduction", e));
+        }
+        let _ = (problem, schur, hsym);
+        Ok(())
+    }
+
     /// A structure's first numeric fill at `params` of the block structure
     /// `hsym`, into `grad`, returning the cost. On the device when it
     /// assembles there (the model's working copies brought to `params`,
@@ -8069,16 +8063,6 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         }
         #[cfg(feature = "gpu")]
         if self.gpu.reduces() {
-            // why this structure assembles on the host, when it does
-            self.host_assembly = if !self.gpu.assembly {
-                Some(HostAssembly::Asked)
-            } else if problem.device_root().is_none() {
-                Some(HostAssembly::NoDeviceForm(problem.device_unsupported().unwrap_or("no device form").to_string()))
-            } else if core::mem::size_of::<T>() == 8 && !self.gpu.solver_ref().arch().has_f64 {
-                Some(HostAssembly::NoF64)
-            } else {
-                None
-            };
             match &self.host_assembly {
                 None => {
                     problem.update_params(params);
@@ -8453,7 +8437,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         // eliminated: S is H, and an attempt is the reduced route's (one
         // wait, a captured graph, the refinement on the device, and the
         // device assembly with the LM loop there when the model has one).
-        self.gpu.prepare_whole(&hsym)?;
+        self.prepare_device_reduction(problem, None, &hsym)?;
         let planned = self.setup_lap();
         if self.gpu.reduces() {
             self.setup.gpu_plan += planned;
@@ -9983,7 +9967,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         self.x_kept.resize(nk, T::zero());
         // The reduction on the device, beside the device factor when the
         // supernodal route built one.
-        self.gpu.prepare_schur(&schur, &hsym, self.ctx.threads())?;
+        self.prepare_device_reduction(problem, Some(&schur), &hsym)?;
         // The device route forms S on the device and never reads a host copy.
         self.s = if self.gpu.reduces() { None } else { s };
         self.schur = Some(schur);

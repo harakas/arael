@@ -836,6 +836,14 @@ struct Kernels<K> {
     kt: K,
 }
 
+/// W is live from k_schur_w through k_schur_tiles. A device assembly
+/// can lend its records for those launches.
+#[derive(Clone, Copy)]
+enum WStorage {
+    Work { at: usize },
+    External { bytes: usize },
+}
+
 /// Byte offsets of the work block's sections.
 struct Sections {
     /// The Hessian's tile values and the gradient, in the route's values.
@@ -843,7 +851,7 @@ struct Sections {
     rhs: usize,
     dfac: usize,
     z: usize,
-    w: usize,
+    w: WStorage,
     s: usize,
     rhs_kept: usize,
     x_kept: usize,
@@ -1038,7 +1046,16 @@ impl<D: Device> GpuSchur<D> {
     /// 0, `tile_groups` not 1, 2, 4 or 8, `kept_warps` not 1 to 32.
     pub fn with_params(dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
         let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS);
-        Self::build(dev, plan, hsym.val_count(), values.into(), params)
+        Self::build(dev, plan, hsym.val_count(), values.into(), params, false)
+    }
+
+    /// Like `with_params`, with W supplied at each reduction by the device
+    /// assembly. Use `launch_reduce_with_w` for the reduction, including
+    /// on retries. The ordinary constructors own their W storage.
+    #[doc(hidden)]
+    pub fn with_external_w(dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
+        let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS);
+        Self::build(dev, plan, hsym.val_count(), values.into(), params, true)
     }
 
     /// [`new`](Self::new) with nothing eliminated: S is H, and a solve is
@@ -1057,17 +1074,17 @@ impl<D: Device> GpuSchur<D> {
     /// let g = GpuSchur::whole_with_params(&dev, h.symbolic(), Values::f32(Wide::Df32), &params)?;
     /// ```
     pub fn whole_with_params(dev: &Arc<D>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
-        Self::build(dev, SchurPlan::whole(hsym), hsym.val_count(), values.into(), params)
+        Self::build(dev, SchurPlan::whole(hsym), hsym.val_count(), values.into(), params, false)
     }
 
-    fn build(dev: &Arc<D>, p: SchurPlan, nh: usize, values: Values, params: &GpuSchurParams) -> Result<Self, GpuError> {
+    fn build(dev: &Arc<D>, p: SchurPlan, nh: usize, values: Values, params: &GpuSchurParams, external_w: bool) -> Result<Self, GpuError> {
         crate::check_f64(dev.arch(), values.wide() == Wide::F64, "Wide::F64")?;
-        Self::build_lanes(dev, p, nh, values, dev.arch().warp.max(PLANE), params)
+        Self::build_lanes(dev, p, nh, values, dev.arch().warp.max(PLANE), params, external_w)
     }
 
     /// [`build`](Self::build) with `lanes` threads per unit of
     /// `k_schur_tiles` (the device's lockstep width in `build`).
-    fn build_lanes(dev: &Arc<D>, p: SchurPlan, nh: usize, values: Values, lanes: u32, params: &GpuSchurParams) -> Result<Self, GpuError> {
+    fn build_lanes(dev: &Arc<D>, p: SchurPlan, nh: usize, values: Values, lanes: u32, params: &GpuSchurParams, external_w: bool) -> Result<Self, GpuError> {
         // k_schur_w's threads per observer, a row of W each
         let w_rows = p.kw_cap as u32;
         // a unit wider than the device's lockstep width takes a block alone:
@@ -1125,7 +1142,11 @@ impl<D: Device> GpuSchur<D> {
             rhs: l.take(p.n * values.bytes()),
             dfac: l.take(p.dfac_len * elem),
             z: l.take(p.z_len * elem),
-            w: l.take(p.w_len * elem),
+            w: if external_w && p.w_len != 0 {
+                WStorage::External { bytes: p.w_len * elem }
+            } else {
+                WStorage::Work { at: l.take(p.w_len * elem) }
+            },
             s: l.take(p.s_len * elem),
             rhs_kept: l.take(p.nks * elem),
             x_kept: l.take(p.nks * elem),
@@ -1197,12 +1218,16 @@ impl<D: Device> GpuSchur<D> {
         dev.describe(&work, "schur.work", &|| {
             let reduced = if params.f32_reduction { "f32" } else { values.wide().name() };
             let r = |name: &str, at: usize, count: usize| Section::new(name, at, count * elem, elem, reduced).role("R");
-            vec![
+            let mut sections = vec![
                 Section::values("h", sec.h, nh, values).doc("H's tile values: assembled or uploaded, its diagonal damped in place"),
                 Section::values("rhs", sec.rhs, p.n, values).doc("the gradient"),
                 r("dfac", sec.dfac, p.dfac_len).doc("the eliminated blocks' Cholesky factors"),
                 r("z", sec.z, p.z_len).doc("per eliminated block: z = D^-1 b"),
-                r("w", sec.w, p.w_len).doc("per observer: W = C D^-1"),
+            ];
+            if let WStorage::Work { at } = sec.w {
+                sections.push(r("w", at, p.w_len).doc("per observer: W = C D^-1"));
+            }
+            sections.extend([
                 r("s", sec.s, p.s_len).doc("S's tile values: the reduced system"),
                 r("rhs_kept", sec.rhs_kept, p.nks).doc("the reduced right-hand side"),
                 r("x_kept", sec.x_kept, p.nks).doc("the kept blocks' solution"),
@@ -1211,7 +1236,8 @@ impl<D: Device> GpuSchur<D> {
                 Section::values("step", sec.out, p.n, values).doc("the full step, what a solve reads back"),
                 Section::wide("state", sec.out + status_at, FLAGS_AT / 8, values.wide()).doc("the refinement's state: norms and tolerance"),
                 Section::u32s("flags", sec.out + status_at + FLAGS_AT, N_FLAGS).doc("the solve's flags: refinement active, steps, revert, failed eliminated block, failed pivot"),
-            ]
+            ]);
+            sections
         });
         Ok(GpuSchur {
             graph: None,
@@ -1464,15 +1490,43 @@ impl<D: Device> GpuSchur<D> {
     /// g.launch_backsub()?;
     /// ```
     pub fn launch_reduce(&self) -> Result<(), GpuError> {
+        let WStorage::Work { at } = self.sec.w else {
+            return Err(GpuError::Limit("Schur reduction requires external W storage".into()));
+        };
+        self.reduce_at(Arg::Block(&self.work, at))
+    }
+
+    /// Bytes to reserve in the assembly for W, zero for an owned W.
+    #[doc(hidden)]
+    pub fn external_w_bytes(&self) -> usize {
+        match self.sec.w {
+            WStorage::External { bytes } => bytes,
+            WStorage::Work { .. } => 0,
+        }
+    }
+
+    /// Supplies a byte range of the assembly's block when the reduction
+    /// needs external W storage. A graph recorded here must keep the
+    /// block and its layout for every replay.
+    #[doc(hidden)]
+    pub fn launch_reduce_with_w(&self, block: &D::Block, range: std::ops::Range<usize>) -> Result<(), GpuError> {
+        let WStorage::External { bytes } = self.sec.w else { return self.launch_reduce() };
+        if range.start % 256 != 0 || range.len() < bytes {
+            return Err(GpuError::Limit("misaligned or short Schur W storage".into()));
+        }
+        self.reduce_at(Arg::Block(block, range.start))
+    }
+
+    fn reduce_at(&self, coupling: Arg<'_, D::Block>) -> Result<(), GpuError> {
         let _scope = Scope::new(&*self.dev, "reduce");
         let (s, plan, hd) = (&self.sec, Arg::Block(&self.ints, 0), self.header_arg());
         let w = |at: usize| Arg::Block(&self.work, at);
         self.run(&self.k.zero_u32, 1, PLANE, &[w(self.flag_at(0)), Arg::U32(N_FLAGS as u32)])?;
         let elim = [plan, hd, w(s.h), w(s.rhs), w(s.dfac), w(s.z), w(self.flag_at(F_ELIM)), Arg::U32(self.ne)];
         self.run(&self.k.elim, self.ne.div_ceil(THREADS), THREADS, &elim)?;
-        self.run(&self.k.w, (self.no * self.w_rows).div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.dfac), w(s.w), Arg::U32(self.no)])?;
+        self.run(&self.k.w, (self.no * self.w_rows).div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.dfac), coupling, Arg::U32(self.no)])?;
         let (pairs, kobs) = (Arg::Block(&self.expanded, 0), Arg::Block(&self.expanded, self.kobs_at));
-        self.run_shared(&self.k.tiles, self.tile_blocks, self.lanes * self.tile_warps, self.tile_shared, &[plan, hd, pairs, w(s.h), w(s.w), w(s.s)])?;
+        self.run_shared(&self.k.tiles, self.tile_blocks, self.lanes * self.tile_warps, self.tile_shared, &[plan, hd, pairs, w(s.h), coupling, w(s.s)])?;
         self.run(&self.k.rhs, self.nk, self.rhs_threads, &[plan, hd, kobs, w(s.h), w(s.rhs), w(s.z), w(s.rhs_kept)])
     }
 
@@ -2452,6 +2506,58 @@ mod tests {
         }
     }
 
+    /// A retry must overwrite W even when the previous contents are NaNs.
+    /// Exercise a nonzero offset, both element sizes and graph replay.
+    #[test]
+    fn external_w_replaces_the_work_section_and_survives_replay() {
+        let dev = device();
+        let (h, rhs, sym) = checkerboard(5, 3, 7);
+        for wide in wides(&*dev) {
+            for f32_reduction in [false, true] {
+                let params = GpuSchurParams { f32_reduction, ..Default::default() };
+                let mut owned = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                let mut shared = GpuSchur::with_external_w(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                let bytes = shared.external_w_bytes();
+                let elem = if f32_reduction { 4 } else { 8 };
+                assert_eq!(bytes, sym.obs_w().len() * 3 * 7 * elem);
+                assert_eq!(owned.external_w_bytes(), 0);
+                assert_eq!(owned.sec.bytes - shared.sec.bytes, bytes.next_multiple_of(256));
+                let mut scratch = dev.alloc(256 + bytes + 256).unwrap();
+                assert!(shared.launch_reduce().is_err());
+                assert!(shared.launch_reduce_with_w(&scratch, 1..1 + bytes).is_err());
+                assert!(shared.launch_reduce_with_w(&scratch, 256..256 + bytes - 1).is_err());
+                let poison = vec![0xff; 256 + bytes + 256];
+                let mut graph = None;
+                for (round, scale) in [1.0, 0.5, 2.0].into_iter().enumerate() {
+                    let vals: Vec<_> = h.vals().iter().map(|v| v * scale).collect();
+                    owned.reduce(&vals, &rhs).unwrap();
+                    let (want_s, want_rhs) = owned.download().unwrap();
+                    shared.upload(&vals, &rhs).unwrap();
+                    dev.write(&mut scratch, 0, &poison).unwrap();
+                    let reduce = || shared.launch_reduce_with_w(&scratch, 256..256 + bytes);
+                    match round {
+                        0 => reduce().unwrap(),
+                        1 => {
+                            let g = dev.capture(reduce).unwrap();
+                            dev.replay(&g).unwrap();
+                            graph = Some(g);
+                        }
+                        _ => dev.replay(graph.as_ref().unwrap()).unwrap(),
+                    }
+                    let (s, r) = shared.download().unwrap();
+                    let tol = if f32_reduction { 1e-5 } else { 1e-12 };
+                    assert!(s.iter().chain(&r).all(|x| x.is_finite()));
+                    assert!(err_max(&s, &want_s) < tol && err_max(&r, &want_rhs) < tol);
+                    for at in [0, 256 + bytes] {
+                        let mut guard = [0; 256];
+                        dev.read(&scratch, at, &mut guard).unwrap();
+                        assert_eq!(guard, [0xff; 256]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Mixed kept widths, both orientations of the couplings and tiles
     /// on either side of the default split. The last two kept blocks
     /// have a direct coupling but no common eliminated block.
@@ -2799,7 +2905,7 @@ mod tests {
                 let reduce = |lanes| {
                     let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
                     let params = GpuSchurParams { tile_groups: Some(groups), ..Default::default() };
-                    let mut g = GpuSchur::build_lanes(&dev, p, h.symbolic().val_count(), wide.into(), lanes, &params).unwrap();
+                    let mut g = GpuSchur::build_lanes(&dev, p, h.symbolic().val_count(), wide.into(), lanes, &params, false).unwrap();
                     g.reduce(h.vals(), &rhs).unwrap();
                     g.download().unwrap()
                 };
