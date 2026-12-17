@@ -801,6 +801,14 @@ fn an_f32_quaternion_scene_assembles_and_solves_on_the_device_as_on_the_cpu() {
     }
 }
 
+#[test]
+fn final_cost_checks_follow_the_rotation_representation() {
+    assert!(quaternion_scene_f32().recentres_on_accept());
+    assert!(euler_scene().recentres_on_accept());
+    assert!(!drift_root_f32().recentres_on_accept());
+    assert!(!slam_path_f32(8, 4, 17).recentres_on_accept());
+}
+
 /// An accepted last step can leave the loop before another assembly.
 /// The returned rotation must be the one used to restart either solver.
 #[test]
@@ -817,11 +825,11 @@ fn an_f32_quaternion_last_step_survives_warm_and_cold_restarts() {
         let mut copy = scene.clone();
         let warm = session.solve(&mut scene, &cfg).unwrap();
         let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
-        let tol = 1e-5 * first.end_cost + 1e-7 * first.start_cost;
+        // The same device scores the same rounded quaternions with the
+        // same reduction. The uncommitted trial can be just one ulp off.
         for result in [warm, cold] {
             assert!(looped(result.gpu));
-            assert!((first.end_cost - result.start_cost).abs() <= tol,
-                "{}: accepted {}, restarted at {}", label(&device), first.end_cost, result.start_cost);
+            assert_eq!(first.end_cost, result.start_cost, "{}", label(&device));
         }
     }
 }

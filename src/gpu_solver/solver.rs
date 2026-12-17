@@ -660,6 +660,16 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.route.as_mut().expect("a resident solve has its device route").accept_due = true;
     }
 
+    fn accepted_cost(&mut self) -> Result<f64, DeviceFailure> {
+        self.settle()?;
+        let r = self.route.as_mut().expect("a resident solve has its device route");
+        let cost = r.vec.slot(S_COST_X);
+        on_device(r.asm.cost_at(r.vec.x(), cost), "cost after acceptance")?;
+        let read = read_values(&**r.asm.device(), &[(cost.0, cost.1, 1, Values::from(self.wide))], &mut r.bytes, &mut r.host);
+        on_device(read, "read of the accepted cost")?;
+        Ok(r.host[0])
+    }
+
     fn params(&mut self, x: &mut [T]) -> Result<(), DeviceFailure> {
         self.settle()?;
         let values = self.values();

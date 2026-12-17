@@ -404,11 +404,10 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   `DiagonalFault`, row/col/kd for `BandOverflow`, and so on; -1 where
   not applicable. For `DegenerateDiagonal`, the reported parameter
   is the lowest failing scalar index in the model's parameter order.
-  `NanCost` is a NaN cost with no bad diagonal entry
-  (`lowest` holds the lowest cost before it),
-  `CostJump` a cost that jumped after an accepted step (the cost is not
-  continuous there; `lowest` and `cost` hold the two costs, see
-  [Cost jumps](SOLVERS.md#cost-jumps)). `NonFiniteLambda` means the damping
+  `NanCost` reports a NaN cost. `lowest` holds the lowest cost before it.
+  `CostJump` reports an excessive rise after an accepted step, including
+  on the final cost check. `lowest` and `cost` hold the two costs.
+  See [Cost jumps](SOLVERS.md#cost-jumps). `NonFiniteLambda` means the damping
   was NaN or infinite. The message names its source and value. Invalid
   `initial_lambda` or `lambda_floor` settings leave the model unchanged.
   `Other` describes a kind newer than this interface. Every enum the interface

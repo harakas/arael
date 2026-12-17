@@ -101,7 +101,8 @@ fn a_step_that_only_wins_back_the_rise_is_small() {
         // The step from the start, then `patience` small ones.
         assert_eq!(r.accepted_iterations, 1 + cfg.patience, "nudge {nudge}");
         assert_eq!(r.iterations, r.accepted_iterations, "nudge {nudge}");
-        assert_eq!(r.end_cost, 1000.0, "nudge {nudge}");
+        assert_eq!(r.end_cost, problem.calc_cost(&r.x));
+        assert_eq!(r.end_cost, 1000.0 + nudge * nudge, "nudge {nudge}");
     }
 }
 
@@ -112,7 +113,8 @@ fn a_step_that_only_wins_back_the_rise_is_small_in_f64() {
     let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut problem, &cfg).expect("the solve");
     assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
     assert!(r.iterations <= 3 + cfg.patience, "{} attempts", r.iterations);
-    assert!((r.end_cost - 1000.0).abs() < 1e-6, "ended at {}", r.end_cost);
+    assert_eq!(r.end_cost, problem.calc_cost(&r.x));
+    assert!((r.end_cost - (1000.0 + problem.nudge.powi(2))).abs() < 1e-10);
 }
 
 /// A step that gains on the lowest cost so far is not small because the
@@ -297,6 +299,9 @@ impl ResidentLoop<f64> for FakeDevice {
     fn accept(&mut self) {
         self.x = self.trial + self.nudge;
     }
+    fn accepted_cost(&mut self) -> Result<f64, DeviceFailure> {
+        Ok(quadratic(self.x))
+    }
     fn params(&mut self, x: &mut [f64]) -> Result<(), DeviceFailure> {
         x[0] = self.x;
         Ok(())
@@ -423,7 +428,8 @@ fn a_device_step_that_only_wins_back_the_rise_is_small() {
     let r = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &cfg).expect("the solve");
     assert_eq!(r.status, LmStatus::Converged, "after {} attempts", r.iterations);
     assert!(r.accepted_iterations <= 2 + cfg.patience, "{} accepted", r.accepted_iterations);
-    assert!((r.end_cost - 1000.0).abs() < 1e-6, "ended at {}", r.end_cost);
+    assert_eq!(r.end_cost, quadratic(r.x[0]));
+    assert!((r.end_cost - (1000.0 + solver.device.nudge.powi(2))).abs() < 1e-9);
 }
 
 /// `cost(x) = 1 + (x - 2)^2` with a cliff at `cliff`: at and above it the
@@ -554,4 +560,97 @@ fn a_rise_over_the_jump_limit_fails_the_solve() {
     assert_eq!(cost, quadratic(partial.x[0]));
     assert!((cost - lowest - 2.0 * simple_lm::MAX_COST_RISE * 1000.0).abs() < 0.01, "jumped to {cost}");
     assert_eq!(partial.end_cost, cost);
+}
+
+// The accepted trial is the f32 value just below 2. Re-centering by
+// one last bit crosses the cliff. Stopping here must see what the
+// next assembly would see, even if the trial met the target.
+#[test]
+fn a_jump_on_the_last_accept_overrides_the_stop() {
+    use simple_lm::{LambdaDriver, LambdaState, LambdaStep};
+
+    #[derive(Clone)]
+    struct Stop;
+    impl LambdaDriver<f32> for Stop {
+        fn start(&mut self, cfg: &LmConfig<f32>, _: &LambdaState<f32>) -> f32 { cfg.initial_lambda }
+        fn accepted(&mut self, _: &LambdaStep<f32>) -> Option<f32> { None }
+        fn rejected(&mut self, _: &LambdaStep<f32>) -> Option<f32> { unreachable!() }
+        fn factorization_failed(&mut self, _: f32, _: &LambdaState<f32>) -> Option<f32> { unreachable!() }
+    }
+
+    let cfg = LmConfig::<f32>::well_conditioned().with_initial_lambda(2.4e-5);
+    for (name, config) in [
+        ("convergence", cfg.clone()),
+        ("threshold", LmConfig { cost_threshold: 1.00001, ..cfg.clone() }),
+        ("parameter tolerance", LmConfig { parameter_tolerance: Some(0.1), ..cfg.clone() }),
+        ("attempt limit", LmConfig { max_iters: 1, min_iters: 2, ..cfg.clone() }),
+        ("accepted limit", LmConfig { max_accepted_iters: Some(1), min_iters: 2, ..cfg.clone() }),
+        ("observer", cfg.clone().with_observer(|_: &simple_lm::LmIter<'_, f32>| std::ops::ControlFlow::Break(()))),
+        ("driver", cfg.with_driver(Stop)),
+    ] {
+        let mut p = Cliff::<f32> { cliff: 2.0, reach: f32::EPSILON, trial_jump: 1e6, lin_jump: 1e6, crossed: false };
+        let failure = simple_lm::lm_solve(&[1.995], &mut simple_lm::Dense, &mut p, &config)
+            .expect_err(name);
+        assert_eq!(jump_costs(&failure.kind), (1.0, 1_000_001.0), "{name}");
+        let partial = failure.into_partial().unwrap();
+        assert_eq!(partial.accepted_iterations, 1);
+        assert_eq!(partial.x, [2.0]);
+        assert_eq!(partial.end_cost, p.calc_cost(&partial.x));
+    }
+}
+
+#[test]
+fn a_nonfinite_cost_on_the_last_accept_keeps_the_correct_failure() {
+    let cfg = LmConfig::<f64>::default().with_max_accepted_iters(1);
+    for jump in [f64::NAN, f64::INFINITY] {
+        let mut p = Cliff::<f64> { cliff: 2.0, reach: 0.01, trial_jump: jump, lin_jump: jump, crossed: false };
+        let failure = simple_lm::lm_solve(&[0.0], &mut simple_lm::Dense, &mut p, &cfg)
+            .expect_err("the committed cost is not finite");
+        let r = failure.partial.as_ref().unwrap();
+        assert_eq!(r.x, [2.0]);
+        if jump.is_nan() {
+            assert!(nan_lowest(&failure.kind) < r.start_cost);
+            assert!(r.end_cost.is_nan());
+        } else {
+            assert_eq!(jump_costs(&failure.kind).1, jump);
+            assert_eq!(r.end_cost, jump);
+        }
+    }
+}
+
+#[test]
+fn the_last_accept_reports_a_small_rise_and_rechecks_the_target() {
+    let mut cfg = LmConfig::<f64>::well_conditioned();
+    cfg.cost_threshold = 1000.25;
+    for cap in [Some(1), None] {
+        cfg.max_accepted_iters = cap;
+        let mut p = Nudged::<f64> { nudge: 1.0, advanced: false, every: false };
+        let r = simple_lm::lm_solve(&[3.0], &mut simple_lm::Dense, &mut p, &cfg).unwrap();
+        assert_eq!(r.end_cost, p.calc_cost(&r.x));
+        if cap.is_some() {
+            assert_eq!(r.status, LmStatus::MaxIterations);
+            assert!(r.end_cost > cfg.cost_threshold);
+        } else {
+            assert_eq!(r.status, LmStatus::CostThreshold);
+            assert!(r.end_cost <= cfg.cost_threshold);
+            assert_eq!(r.accepted_iterations, 2);
+        }
+    }
+}
+
+#[test]
+fn the_resident_loop_checks_the_last_accept_without_another_attempt() {
+    let mut cfg = LmConfig::<f64>::well_conditioned();
+    cfg.max_iters = 1;
+    let mut solver = FakeDeviceSolver::new(usize::MAX, 5.0);
+    let failure = simple_lm::lm_solve(&[3.0], &mut solver, &mut host_problem(), &cfg)
+        .expect_err("the device moved the last step across the jump limit");
+    let (lowest, cost) = jump_costs(&failure.kind);
+    let r = failure.into_partial().unwrap();
+    assert_eq!(r.iterations, 1);
+    assert_eq!(r.accepted_iterations, 1);
+    assert_eq!(cost, quadratic(r.x[0]));
+    assert_eq!(cost, r.end_cost);
+    assert!(cost > lowest * 1.01);
+    assert_eq!(solver.device.linearizations, 0);
 }

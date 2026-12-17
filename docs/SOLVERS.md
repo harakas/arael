@@ -722,18 +722,16 @@ that entry, including when Schur grouping reorders the system.
 is a sum of squares. `Zero` means no constraint curvature reaches the
 parameter. Setting `LmConfig::min_diagonal` permits zero entries.
 
-`NanCost` means the cost was NaN while every diagonal entry was good: a
-residual or its loss evaluated to NaN. No step can be compared with it,
-so the solve stops at that linearization; `partial.end_cost` is the NaN,
-and `lowest` the lowest cost before it (NaN when the first
-linearization's cost was NaN).
+`NanCost` means the cost of the current state was NaN. At a
+linearization a bad diagonal takes precedence. A final cost-only check
+does not compute a diagonal. `partial.end_cost` is NaN and `lowest`
+is the lowest cost before it, or NaN at the first linearization.
 
-`CostJump` means that after an accepted step the cost at the next
-linearization was infinite, or above the lowest cost so far by more
-than `MAX_COST_RISE` (1%) of it: `lowest` is that lowest cost, `cost`
-the one it jumped to, also `partial.end_cost`. See [Cost
-jumps](#cost-jumps) below. A solve may still start at an infinite cost
-and step away from it.
+`CostJump` means the cost after re-centering an accepted step rose
+too far. `lowest` is the lowest cost seen, including the accepted
+trial. `cost` and `partial.end_cost` give the cost after the rise.
+See [Cost jumps](#cost-jumps). A solve may still start at an
+infinite cost and step away from it.
 
 `Device` means a GPU operation failed: setting the GPU up (a kernel
 compile, an allocation) or a step of the solve (an upload, a launch, a
@@ -762,38 +760,32 @@ a minor release may add to them, so a `match` on one needs a `_` arm.
 
 ### Cost jumps
 
-After an accepted step the solver re-centers it: the step is folded
-into references the model keeps (a rotation's reference), and the
-parameter entries are reset. The parameters it then stands on are the
-accepted point up to rounding. A cost with a jump at a threshold can
-still change there: a residual that is zero on one side and huge on the
-other, with the accepted point within rounding of the threshold.
+`LmResult::end_cost` reports the cost at the final parameters
+under the objective used during the solve. For example, accepting a
+rotation folds a small step into the reference quaternion and resets
+the step to zero. Rounding can move the cost. The next linearization
+normally measures it. A solve stopping immediately after acceptance
+checks the re-centered cost before returning. A device loop does this
+on the device and skips the check when there is no re-centering.
 
-Example: in bundle adjustment an observation of a point behind the
-camera has a zero residual, because the model cannot project it. As
-the camera moves, the point comes to its plane; the projection takes a
-depth above a tiny threshold as projectable, the re-centering rounds
-the depth across it, and the residual is the image coordinate divided
-by a depth near zero. The cost goes from about 1e2 to 1e15, or to inf
-in f32.
+The observer and iteration records still show the trial cost in
+`new_cost`. A `CostThreshold` exit requires the stored state to meet
+the target. If it misses, the solve can continue within its budgets.
+The final check counts toward total solve time. It adds no trial
+or linear solve and leaves `cost_eval_count` unchanged.
 
-A cost taken from such a state would accept any step below it, so the
-solve fails with `CostJump { lowest, cost }`. Nothing is lost: the
-state it stopped at, written into the model, is the last accepted step,
-and only the residual that jumped reads differently there. A rise
-under `MAX_COST_RISE` is rounding and the solve goes on.
+Once a finite cost is available, a rise greater than
+`MAX_COST_RISE * abs(lowest) + abs_precision` or an infinite cost
+after acceptance ends the solve with `CostJump`. `MAX_COST_RISE` is
+0.01. A trial that fails to improve the current cost is rejected
+before acceptance and does not trigger this check.
 
-What to do:
-
-- Find the residual that jumped at the returned state, remove or fix
-  its observation, and solve again. A `#[arael(root, jacobian)]` root's
-  `calc_jacobian` lists every residual, and `calc_cost_table` the cost
-  of each labelled constraint group.
-- Keep such data out before the solve: drop observations of points
-  behind or near the camera plane.
-- In the model, avoid a residual that is zero on one side of a
-  threshold and huge on the other; at least keep the threshold well
-  above rounding, relative to the size of the quantity it tests.
+Check that `advance` preserves the represented state and that cost
+and derivative evaluations agree. A discontinuous residual can also
+cause a jump. For example, rounding a depth across a camera's
+projection threshold can turn a zero residual into a very large one.
+A `#[arael(root, jacobian)]` model can use `calc_jacobian` to inspect
+the individual residuals and `calc_cost_table` for costs by label.
 
 ## Validation -- `model.validate()`
 
