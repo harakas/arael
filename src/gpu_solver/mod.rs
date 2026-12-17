@@ -134,6 +134,8 @@ pub(crate) trait GpuSolver<T>: Send {
     fn attempt(&mut self, lambda: f64, resident: bool) -> Result<(Option<SolveStats>, ResidentAttempt), DeviceFailure>;
     /// [`ResidentLoop::accept`](crate::simple_lm::ResidentLoop::accept).
     fn accept(&mut self);
+    /// [`ResidentLoop::accepted_cost`](crate::simple_lm::ResidentLoop::accepted_cost).
+    fn accepted_cost(&mut self) -> Result<f64, DeviceFailure>;
     /// [`ResidentLoop::params`](crate::simple_lm::ResidentLoop::params).
     fn params(&mut self, x: &mut [T]) -> Result<(), DeviceFailure>;
     /// [`ResidentLoop::vectors`](crate::simple_lm::ResidentLoop::vectors).

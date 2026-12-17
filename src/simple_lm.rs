@@ -644,20 +644,17 @@ pub enum SolveFailureKind {
         /// The value before applying the damping floor.
         value: f64,
     },
-    /// The cost at a linearization was NaN while every Hessian diagonal
-    /// entry was good: a residual or its loss evaluated to NaN.
+    /// The current cost was NaN. At a linearization an invalid Hessian
+    /// diagonal takes precedence. A final cost check needs no Hessian.
     NanCost {
         /// The lowest cost of the solve before the NaN; NaN when the first
         /// linearization's cost was NaN.
         lowest: f64,
     },
-    /// After an accepted step, the cost at the next linearization was
-    /// infinite or above the lowest cost so far by more than
-    /// [`MAX_COST_RISE`] of it. The cost is not continuous there: a
-    /// residual that is zero on one side of a threshold and huge on the
-    /// other (an observation of a point at a camera's plane), crossed by
-    /// the re-centering of the accepted step. No step from such a
-    /// linearization is accepted. See "Cost jumps" in docs/SOLVERS.md.
+    /// The cost after re-centering an accepted step rose above the
+    /// allowed limit (see [`MAX_COST_RISE`]). Checked at the next
+    /// linearization or before returning the final result. See
+    /// "Cost jumps" in docs/SOLVERS.md.
     ///
     /// ```
     /// use arael::simple_lm::{SolveFailure, SolveFailureKind};
@@ -678,10 +675,9 @@ pub enum SolveFailureKind {
     },
 }
 
-/// The rise of a linearization's cost over the lowest cost so far, as a
-/// fraction of that cost, above which the solve ends with
-/// [`SolveFailureKind::CostJump`]. The re-centering of an accepted step
-/// moves the cost by rounding only: parts per million in f32.
+/// Relative limit on a cost increase after re-centering an accepted step.
+/// A rise over `MAX_COST_RISE * abs(lowest) + abs_precision` or an
+/// infinite cost after a finite one triggers [`SolveFailureKind::CostJump`].
 pub const MAX_COST_RISE: f64 = 1e-2;
 
 impl From<SetupError> for SolveFailureKind {
@@ -959,9 +955,9 @@ pub trait LmProblem<T> {
     /// Called after each accepted LM step, to re-center it: fold the step
     /// in `params` into state kept in the problem (a rotation's reference)
     /// and reset those entries. The cost at the result must equal the cost
-    /// before, up to rounding: the next linearization's cost is compared
-    /// with it, and a rise of more than [`MAX_COST_RISE`] ends the solve
-    /// with [`SolveFailureKind::CostJump`]. Default: no-op.
+    /// before, up to rounding. The solver checks the cost at the next
+    /// linearization or on exit (see [`MAX_COST_RISE`]). The default
+    /// implementation does nothing.
     fn advance(&mut self, _params: &mut [T]) {}
 
     /// The gradient of `calc_cost` at `params` by central finite
@@ -1211,6 +1207,9 @@ pub trait LmProblemInternals<T>: LmProblem<T> {
     /// the context's thread count, builds the cut that divides its walks
     /// among them, and fills them here. Default: nothing.
     fn begin_with_context(&mut self, _ctx: &mut crate::threads::Context) {}
+    /// Whether acceptance can change a reference used to evaluate the cost.
+    /// Assume it can for hand-written problems with arbitrary advance hooks.
+    fn recentres_on_accept(&self) -> bool { true }
     /// [`calc_cost`](LmProblem::calc_cost) under a solve context. A root
     /// evaluates over the context's stores; the default ignores the
     /// context. The solve entries call these forms of the evaluations
@@ -1404,7 +1403,9 @@ impl<T, F1, F2> LmProblemInternals<T> for FnProblem<F1, F2>
 where
     F1: FnMut(&[T]) -> T,
     F2: FnMut(&[T], &mut [T], &mut [T]) -> T,
-{}
+{
+    fn recentres_on_accept(&self) -> bool { false }
+}
 
 /// Why the Levenberg-Marquardt solver stopped (see [`LmResult::status`]).
 /// Each variant is a distinct exit path in the solve loop.
@@ -1746,7 +1747,8 @@ pub struct LmResult<T> {
     pub x: Vec<T>,
     /// Cost at the initial parameters.
     pub start_cost: T,
-    /// Cost at the final parameters.
+    /// Cost at the final parameters after re-centering, evaluated
+    /// before deserialization can change the model's stored data.
     pub end_cost: T,
     /// Total number of iterations performed (including inner damping retries).
     pub iterations: usize,
@@ -2624,6 +2626,8 @@ pub trait ResidentLoop<T> {
     /// The last attempt's trial point becomes the parameters, re-centred
     /// (on the device with the next linearization or read).
     fn accept(&mut self);
+    /// Cost of the re-centered state on exit before reading the next linearization.
+    fn accepted_cost(&mut self) -> Result<f64, DeviceFailure>;
     /// The parameters, read back.
     fn params(&mut self, x: &mut [T]) -> Result<(), DeviceFailure>;
     /// The gradient, the undamped diagonal and the last step, read back.
@@ -3311,32 +3315,23 @@ fn report_diagonal_fault(param: usize, value: Option<f64>, fault: DiagonalFault,
     error!("arael::lm_solve: parameter {param} has a bad Hessian diagonal{value} at iteration {iter}: {why} -- terminating solve");
 }
 
-/// Log the NaN cost of a linearization whose Hessian diagonal is good,
-/// which ends the solve.
-fn report_nan_cost(iter: usize) {
-    error!("arael::lm_solve: the cost of the parameters is not a number at iteration {iter}, with no bad Hessian diagonal entry: \
-            the assembly is poisoned (a residual or its loss went NaN) -- terminating solve");
-}
-
-/// Whether a linearization's `cost` jumped above `best`, the lowest cost
-/// so far: it is infinite, or above `best` by more than [`MAX_COST_RISE`]
-/// of it plus `abs_precision`. Never while `best` is not finite: a solve
-/// may start at an infinite cost and step away from it.
-fn cost_jumped<T: Float>(best: T, cost: T, abs_precision: T) -> bool {
-    if !best.is_finite() || cost.is_nan() {
-        return false;
+/// Check the cost of the current state, either at assembly or on exit.
+/// A solve may start at an infinite cost and step away from it.
+fn cost_failure<T: Float>(iter: usize, lowest: T, cost: T, abs_precision: T) -> Option<SolveFailureKind> {
+    if cost.is_nan() {
+        error!("arael::lm_solve: cost is NaN at iteration {iter} -- terminating solve");
+        return Some(SolveFailureKind::NanCost { lowest: lowest.to_f64().unwrap_or(f64::NAN) });
     }
-    let rise = T::from(MAX_COST_RISE).unwrap() * best.abs() + abs_precision;
-    cost.is_infinite() || cost - best > rise
-}
-
-/// The failure of a cost that jumped from `lowest` to `cost`, logged.
-fn cost_jump<T: Float>(iter: usize, lowest: T, cost: T) -> SolveFailureKind {
-    let (lowest, cost) = (lowest.to_f64().unwrap_or(f64::NAN), cost.to_f64().unwrap_or(f64::NAN));
-    error!("arael::lm_solve: after an accepted step the cost of the parameters jumped from {lowest:e} to {cost:e} at iteration {iter}: \
-            the cost is not continuous there (a residual that turns huge across a threshold, crossed by the step's re-centering) \
-            -- terminating solve at these parameters");
-    SolveFailureKind::CostJump { lowest, cost }
+    if lowest.is_finite() {
+        let rise = T::from(MAX_COST_RISE).unwrap() * lowest.abs() + abs_precision;
+        if cost.is_infinite() || cost - lowest > rise {
+            let (lowest, cost) = (lowest.to_f64().unwrap_or(f64::NAN), cost.to_f64().unwrap_or(f64::NAN));
+            error!("arael::lm_solve: after an accepted step the cost of the parameters jumped from {lowest:e} to {cost:e} at iteration {iter} \
+                    -- terminating solve at these parameters");
+            return Some(SolveFailureKind::CostJump { lowest, cost });
+        }
+    }
+    None
 }
 
 // Check before max(), which would silently replace a NaN with the floor.
@@ -3563,13 +3558,47 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
     let hide_vectors = |resident: bool| resident && !config.device_driver_vectors;
     let hide_params = |resident: bool| resident && !config.device_observer_params;
 
-    'solve: while iter < config.max_iters && !done {
+    // An assembly normally supplies the cost after re-centering. On an
+    // immediate exit the accepted trial cost may still be all we have.
+    let mut unverified_accept = false;
+    'solve: loop {
         // Budget check BEFORE the assembly, so a spent budget does not buy one
         // more Hessian. Skipped while `first`, because the first assembly is
         // what produces start_cost -- without it the result would report a
         // start cost of zero and a solve that never looked at the problem.
-        if !first && over_budget(budget_clock) {
+        if !done && iter < config.max_iters && !first && over_budget(budget_clock) {
             status = LmStatus::TimeLimit;
+            done = true;
+        }
+        if done || iter >= config.max_iters {
+            if unverified_accept && !matches!(failure, Some(SolveFailureKind::Device(_)))
+                && (problem.recentres_on_accept() || (!resident && cur_x != try_x))
+            {
+                let lowest = best_cost.min(end_cost);
+                if resident {
+                    match solver.resident().expect("a resident solver keeps its loop").accepted_cost() {
+                        Ok(cost) => end_cost = T::from(cost).unwrap(),
+                        Err(e) => { failure = Some(SolveFailureKind::Device(e)); break; }
+                    }
+                } else {
+                    end_cost = problem.calc_cost_with_context(&cur_x, ctx);
+                }
+                // Preserve an error from the driver's accepted-step callback.
+                if failure.is_none() {
+                    failure = cost_failure(iter, lowest, end_cost, config.abs_precision);
+                }
+                if failure.is_none() && status == LmStatus::CostThreshold && end_cost > config.cost_threshold {
+                    // The trial met the target but the stored state missed it.
+                    // Keep the accepted step and respect both iteration caps.
+                    status = LmStatus::MaxIterations;
+                    if iter < config.max_iters && !config.max_accepted_iters.is_some_and(|n| accepted >= n) {
+                        best_cost = lowest;
+                        unverified_accept = false;
+                        done = false;
+                        continue;
+                    }
+                }
+            }
             break;
         }
 
@@ -3637,7 +3666,6 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
         // Tested against the lowest cost before this linearization; it ends
         // the solve with the diagonal checks below. None before the first.
         let lowest = if first { T::nan() } else { best_cost };
-        let jumped = cost_jumped(best_cost, computed_cost, config.abs_precision);
         if first {
             // The first compute chose the route: say what the solve's GPU
             // does on it, a warning when it is given and not used.
@@ -3674,6 +3702,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     covariance: cov_placeholder(config) });
             }
         } else if computed {
+            unverified_accept = false;
             // The cost of the parameters the solve stands on, which every
             // step from here is compared with. It is not the cost the
             // accepted trial point evaluated to: that point was re-centered
@@ -3735,18 +3764,8 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 failure = Some(SolveFailureKind::DegenerateDiagonal { param, fault });
                 break;
             }
-            // A NaN cost over a good diagonal: no step can be compared
-            // with it, so every attempt would be rejected up to the
-            // damping ceiling.
-            if computed_cost.is_nan() {
-                report_nan_cost(iter);
-                failure = Some(SolveFailureKind::NanCost { lowest: lowest.to_f64().unwrap_or(f64::NAN) });
-                break;
-            }
-            // A cost far above the lowest so far after an accepted step:
-            // as a reference it would accept a step far above that cost.
-            if jumped {
-                failure = Some(cost_jump(iter, lowest, computed_cost));
+            if let Some(kind) = cost_failure(iter, lowest, computed_cost, config.abs_precision) {
+                failure = Some(kind);
                 break;
             }
 
@@ -3865,12 +3884,12 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 // stop the solve.
                 if lin_pending {
                     lin_pending = false;
+                    unverified_accept = false;
                     grad_max = a.grad_max;
                     // The cost of the parameters the device stands on, as
                     // the host takes it from its own linearizations.
                     let lin_cost = T::from(a.cost).unwrap();
                     let lowest = best_cost;
-                    let jumped = cost_jumped(lowest, lin_cost, config.abs_precision);
                     end_cost = lin_cost;
                     best_cost = best_cost.min(end_cost);
                     if let Some((param, fault)) = a.fault {
@@ -3885,16 +3904,9 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                         done = true;
                         break;
                     }
-                    if a.cost.is_nan() {
+                    if let Some(kind) = cost_failure(lin_iter, lowest, lin_cost, config.abs_precision) {
                         iter -= 1;
-                        report_nan_cost(iter);
-                        failure = Some(SolveFailureKind::NanCost { lowest: lowest.to_f64().unwrap_or(f64::NAN) });
-                        done = true;
-                        break;
-                    }
-                    if jumped {
-                        iter -= 1;
-                        failure = Some(cost_jump(iter, lowest, lin_cost));
+                        failure = Some(kind);
                         done = true;
                         break;
                     }
@@ -4127,10 +4139,11 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 }).is_break());
                 let previous_cost = end_cost;
                 end_cost = new_cost;
+                unverified_accept = true;
                 match next_lambda {
-                    Some(Err(kind)) => { failure = Some(kind); break 'solve; }
-                    _ if stopped => { status = LmStatus::ObserverTerminated; break 'solve; }
-                    None => { status = LmStatus::DriverTerminated; break 'solve; }
+                    Some(Err(kind)) => { failure = Some(kind); done = true; break; }
+                    _ if stopped => { status = LmStatus::ObserverTerminated; done = true; break; }
+                    None => { status = LmStatus::DriverTerminated; done = true; break; }
                     Some(Ok(next)) => lambda = next,
                 }
 
@@ -8697,6 +8710,10 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
 
     fn accept(&mut self) {
         self.gpu.solver_mut().accept();
+    }
+
+    fn accepted_cost(&mut self) -> Result<f64, DeviceFailure> {
+        self.gpu.solver_mut().accepted_cost()
     }
 
     fn params(&mut self, x: &mut [T]) -> Result<(), DeviceFailure> {

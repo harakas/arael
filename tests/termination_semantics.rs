@@ -1220,6 +1220,7 @@ struct Exact {
 fn exact_zero_cost_ends_the_solve() {
     for cfg in [LmConfig::default(), LmConfig::default().with_nielsen(), LmConfig::ill_conditioned()] {
         let mut m = Exact { x: Param::new(0.0), hb: SelfBlock::new() };
+        assert!(!m.recentres_on_accept());
         let r = m.solve_sparse(&cfg).unwrap();
         assert_eq!(r.end_cost, 0.0, "cost {}", r.end_cost);
         assert_eq!(r.status, LmStatus::Converged, "status {:?}", r.status);

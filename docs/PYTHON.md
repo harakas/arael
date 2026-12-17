@@ -380,11 +380,10 @@ a `SolveFailure` with its `SolveFailureKind`, the parameter / row /
 block indices (-1 where not applicable) and a `DiagonalFault` for a
 degenerate diagonal. If several diagonal entries fail, the solver
 reports the lowest failing scalar index in the model's parameter order.
-`NAN_COST` is a NaN cost with no bad diagonal
-entry (`e.failure.lowest` holds the lowest cost before it), `COST_JUMP`
-a cost that jumped after an accepted step (the cost
-is not continuous there; `e.failure.lowest` and `e.failure.cost` hold
-the two costs, see [Cost jumps](SOLVERS.md#cost-jumps)).
+`NAN_COST` reports a NaN cost. `e.failure.lowest` holds the lowest
+cost before it. `COST_JUMP` reports an excessive rise after an accepted
+step, including on the final cost check. `e.failure.lowest` and
+`e.failure.cost` hold the two costs. See [Cost jumps](SOLVERS.md#cost-jumps).
 `NON_FINITE_LAMBDA` means the damping was NaN or infinite. The message
 names its source and value. Invalid `initial_lambda` or `lambda_floor`
 settings leave the model unchanged. `OTHER` describes a kind newer than

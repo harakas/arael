@@ -10783,6 +10783,12 @@ pub fn generate_root_methods(
     if device_constraints.is_empty() && device_unsupported.is_none() {
         device_unsupported = Some("the root has no constraints".to_string());
     }
+    // A complete device description lists every reference the constraints
+    // read, even in a CPU build. Simple Euler angles store absolute values.
+    // Be conservative for custom hooks and incomplete descriptions.
+    let recentres = device_unsupported.is_some() || device_constraints.iter()
+        .flat_map(|c| &c.refs)
+        .any(|r| r.kind != crate::device::RefKind::SimpleEuler);
     let (device_items, device_why, device_accessor) = match &device_unsupported {
         Some(why) => {
             crate::device::dump_kernels(&root_name.to_string(), Err(why)).map_err(|e| syn::Error::new(root_name.span(), e))?;
@@ -10859,6 +10865,7 @@ pub fn generate_root_methods(
         // context forms, the structure walks and the elimination
         // hints. Inner API, generated in full here.
         impl arael::simple_lm::LmProblemInternals<#prec_type> for #root_name {
+            fn recentres_on_accept(&self) -> bool { #recentres }
             fn hessian_pattern_requires_compute(&self) -> bool { #requires_compute }
             #extended_probe_fn
             #marginalize_hint_fn
