@@ -161,7 +161,7 @@ pub struct CSolveFailure {
     /// 9 DegenerateDiagonal, 10 Device (the operation and the runtime's
     /// message in the last error's text), 11 NanCost, 12 CostJump,
     /// 13 Other (a kind newer than this interface; the last error's text
-    /// describes it).
+    /// describes it), 14 NonFiniteLambda (source and value in the text).
     pub kind: i32,
     /// DegenerateDiagonal: 0 Nan, 1 Negative, 2 Zero.
     pub fault: i32,
@@ -247,6 +247,7 @@ fn failure_of(k: &arael::simple_lm::SolveFailureKind) -> CSolveFailure {
             c.lowest = *lowest;
             c.cost = *cost;
         }
+        K::NonFiniteLambda { .. } => c.kind = 14,
         // A kind newer than this interface; the text describes it.
         _ => c.kind = 13,
     }

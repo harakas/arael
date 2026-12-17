@@ -1181,6 +1181,37 @@ fn an_f32_device_solve_steps_from_the_cost_of_its_parameters() {
     }
 }
 
+#[test]
+fn a_nonfinite_driver_lambda_keeps_the_accepted_device_step() {
+    use arael::simple_lm::{LambdaDriver, LambdaState, LambdaStep, LmConfig, LmStatus, SolveFailureKind, SparseFaer};
+
+    #[derive(Clone)]
+    struct NanAfterAccept;
+    impl LambdaDriver<f32> for NanAfterAccept {
+        fn start(&mut self, cfg: &LmConfig<f32>, _: &LambdaState<f32>) -> f32 { cfg.initial_lambda }
+        fn accepted(&mut self, _: &LambdaStep<f32>) -> Option<f32> { Some(f32::NAN) }
+        fn rejected(&mut self, step: &LambdaStep<f32>) -> Option<f32> { Some(step.lambda * 10.0) }
+        fn factorization_failed(&mut self, lambda: f32, _: &LambdaState<f32>) -> Option<f32> { Some(lambda * 10.0) }
+    }
+
+    for device in f32_devices() {
+        let (cameras, points, observations) = consistent_scene::<f32>();
+        let mut scene = SceneF { cameras, points, observations };
+        let mut solver = SparseFaer::<f32>::from_options(&options(Some(&device), true));
+        let cfg = LmConfig::default().with_driver(NanAfterAccept).with_gather_timing(true);
+        let failure = scene.solve_with(&mut solver, &cfg).unwrap_err();
+        assert!(matches!(failure.kind, SolveFailureKind::NonFiniteLambda { source: "LambdaDriver::accepted", .. }));
+        let partial = failure.partial.unwrap();
+        assert!(looped(solver.gpu_report()));
+        assert_eq!(partial.status, LmStatus::Aborted);
+        assert_eq!(partial.accepted_iterations, 1);
+        let last = partial.timing.as_ref().unwrap().steps.last().unwrap();
+        assert!(last.accepted);
+        assert_eq!(partial.end_cost as f64, last.new_cost);
+        left_behind_costs(&mut scene, &partial, &label(&device));
+    }
+}
+
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, Vec<f64>)>>>;
 
 /// A lambda driver that records what it is handed: the vectors' lengths

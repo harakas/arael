@@ -636,6 +636,14 @@ pub enum SolveFailureKind {
     /// A GPU operation failed: its setup (a compile, an allocation) or a
     /// step of the solve on it.
     Device(DeviceFailure),
+    /// A damping setting, the solver's factor epsilon or a lambda driver
+    /// callback supplied NaN or infinity.
+    NonFiniteLambda {
+        /// The field or method that supplied the value.
+        source: &'static str,
+        /// The value before applying the damping floor.
+        value: f64,
+    },
     /// The cost at a linearization was NaN while every Hessian diagonal
     /// entry was good: a residual or its loss evaluated to NaN.
     NanCost {
@@ -714,8 +722,8 @@ impl std::fmt::Display for DeviceFailure {
 impl std::error::Error for DeviceFailure {}
 
 /// A failed solve: what broke, and the state the solve stopped at when
-/// there is one. `partial` is `None` when the very first assembly failed
-/// (nothing ran; the caller's parameters are untouched); otherwise it
+/// there is one. `partial` is `None` when setup, configuration or the
+/// first assembly failed and the caller's parameters are untouched. Otherwise it
 /// carries a full [`LmResult`] with [`LmStatus::Aborted`] -- usable for
 /// diagnosis or a warm [`LmConfig::continue_from`] restart.
 ///
@@ -761,6 +769,9 @@ impl<T> std::fmt::Display for SolveFailure<T> {
                 write!(f, "degenerate Hessian diagonal at parameter {}: {}", param, why)?;
             }
             SolveFailureKind::Device(e) => write!(f, "{e}")?,
+            SolveFailureKind::NonFiniteLambda { source, value } => {
+                write!(f, "non-finite damping from {source} ({value})")?;
+            }
         }
         match &self.partial {
             Some(p) => write!(f, " (after {} accepted steps)", p.accepted_iterations),
@@ -2510,12 +2521,10 @@ pub trait LmSolver<T: Float> {
     /// other settings that concern it. Default: ignore it.
     fn configure(&mut self, _config: &LmConfig<T>) {}
 
-    /// The epsilon of the scalar the backend factorizes the damped system
-    /// in: `f32`'s for an `f32` factor under [`MixedPrecision`]. Damping
-    /// scales the diagonal by `1 + lambda`, so a smaller lambda rounds away
-    /// in the factor; the LM loop holds lambda at or above it, whatever
-    /// [`LmConfig::lambda_floor`] says. Asked once, after the first
-    /// [`compute`](Self::compute). Default: `T`'s epsilon.
+    /// The minimum damping the solver requests for its factor precision.
+    /// A smaller lambda can round away in `1 + lambda`. The default is
+    /// `T`'s epsilon. [`SparseFaer`] uses f32 epsilon for an f32 factor.
+    /// Called once after the first [`compute`](Self::compute).
     fn factor_epsilon(&self) -> T {
         T::epsilon()
     }
@@ -2846,9 +2855,8 @@ impl LmSolver<f32> for BandLapack {
 /// real f64 floor anywhere in [2e-13, 1e-12] depending on approach
 /// path. Overridable per solve via `LmConfig::lambda_floor`.
 ///
-/// Damping is applied as `(1 + lambda) * diagonal[i]`, so a lambda below the
-/// scalar's epsilon rounds straight back to `diagonal[i]`: it damps nothing,
-/// and a retry ladder climbing from it refactorizes a bit-identical matrix.
+/// A small enough lambda rounds away in `(1 + lambda) * diagonal[i]`.
+/// Retrying at that scale can refactorize an identical matrix.
 /// Every lambda the drivers hand out, the starting one included, is held at
 /// or above this floor.
 fn default_lambda_floor<T: Float>() -> T {
@@ -2918,6 +2926,11 @@ impl<T: Float> LambdaStep<'_, T> {
 /// A driver lives on the [`LmConfig`] (`config.driver`); set it with
 /// [`LmConfig::with_driver`]. The plain entry points use the config's
 /// driver, which defaults to [`DefaultLambdaDriver`].
+///
+/// Every returned lambda must be finite. The loop raises finite values
+/// below [`LmSolver::factor_epsilon`] to that floor, including zero.
+/// NaN or infinity aborts the solve with [`SolveFailureKind::NonFiniteLambda`].
+/// A step already accepted by the solver is kept.
 pub trait LambdaDriver<T: Float>: LambdaDriverClone<T> {
     /// Called once at solve start, after the first assembly (so the
     /// initial cost, gradient and Hessian diagonal are available);
@@ -3326,6 +3339,15 @@ fn cost_jump<T: Float>(iter: usize, lowest: T, cost: T) -> SolveFailureKind {
     SolveFailureKind::CostJump { lowest, cost }
 }
 
+// Check before max(), which would silently replace a NaN with the floor.
+fn finite_lambda<T: Float>(source: &'static str, value: T) -> Result<T, SolveFailureKind> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(SolveFailureKind::NonFiniteLambda { source, value: value.to_f64().unwrap() })
+    }
+}
+
 /// The gradient test: the Jacobi-scaled gradient's largest entry `gmax` at
 /// or below `gtol`.
 fn gradient_flat<T: Float>(gmax: T, gtol: T, verbose: bool) -> bool {
@@ -3353,6 +3375,12 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
     // no pattern between calls.
     pin: Option<&mut usize>,
 ) -> SolveResult<T> {
+    for (field, value) in [
+        ("LmConfig::initial_lambda", config.initial_lambda),
+        ("LmConfig::lambda_floor", config.lambda_floor),
+    ] {
+        finite_lambda(field, value).map_err(|kind| SolveFailure { kind, partial: None })?;
+    }
     // Drivers are stateful per solve; clone the config's prototype so the
     // shared config is untouched and a reused config starts each solve clean.
     let mut driver = config.driver.clone_box();
@@ -3535,7 +3563,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
     let hide_vectors = |resident: bool| resident && !config.device_driver_vectors;
     let hide_params = |resident: bool| resident && !config.device_observer_params;
 
-    while iter < config.max_iters && !done {
+    'solve: while iter < config.max_iters && !done {
         // Budget check BEFORE the assembly, so a spent budget does not buy one
         // more Hessian. Skipped while `first`, because the first assembly is
         // what produces start_cost -- without it the result would report a
@@ -3757,12 +3785,20 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
         if !started {
             started = true;
             let hide = hide_vectors(resident);
-            lambda_min = solver.factor_epsilon();
-            lambda = driver.start(config, &LambdaState {
+            lambda_min = match finite_lambda("LmSolver::factor_epsilon", solver.factor_epsilon()) {
+                Ok(min) => min,
+                Err(kind) => { failure = Some(kind); break; }
+            };
+            let initial = driver.start(config, &LambdaState {
                 cost: end_cost, grad: shown(&grad, hide), diagonal: shown(&diagonal, hide),
-            }).max(lambda_min);
+            });
+            match finite_lambda("LambdaDriver::start", initial) {
+                Ok(value) => lambda = value.max(lambda_min),
+                Err(kind) => { failure = Some(kind); break; }
+            }
         }
 
+        let next_damping = |source, value: T| finite_lambda(source, value).map(|v| v.max(lambda_min));
         let mut inner = 0usize;
         const INNER_LOOPS: usize = 20;
 
@@ -3884,7 +3920,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             if !solved {
                 let next_lambda = driver.factorization_failed(lambda, &LambdaState {
                     cost: end_cost, grad: shown(&grad, hide_v), diagonal: shown(&diagonal, hide_v),
-                });
+                }).map(|v| next_damping("LambdaDriver::factorization_failed", v));
                 if config.verbose {
                     let step_us = timer.map_or(0, |t| t.elapsed().as_micros());
                     timer = Some(Instant::now());
@@ -3910,8 +3946,9 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     info!("{}/{}: Cholesky failed (damped matrix not positive-definite), lambda={} -> {} (step={}) [non-finite: grad={} diag={} x={} matrix={}]",
                         iter, inner,
                         G(lambda.to_f64().unwrap()),
-                        match next_lambda {
-                            Some(l) => G(l.to_f64().unwrap()).to_string(),
+                        match &next_lambda {
+                            Some(Ok(l)) => G(l.to_f64().unwrap()).to_string(),
+                            Some(Err(_)) => "invalid damping".to_string(),
                             None => "give up".to_string(),
                         },
                         step_us,
@@ -3940,26 +3977,17 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 // Also an event: cancellation must work while lambda climbs
                 // through failed factorizations. No trial point exists, so
                 // new_cost is NaN.
-                if let Some(obs) = observer.as_mut()
-                    && obs.on_iteration(&LmIter {
-                        iter, inner, accepted: false, factorization_failed: true,
-                        cost: end_cost, new_cost: T::nan(), lambda,
-                        accepted_total: accepted, params: shown(&cur_x, hide_x),
-                    }).is_break()
-                {
-                    status = LmStatus::ObserverTerminated;
-                    done = true;
-                    break;
+                let stopped = observer.as_mut().is_some_and(|obs| obs.on_iteration(&LmIter {
+                    iter, inner, accepted: false, factorization_failed: true,
+                    cost: end_cost, new_cost: T::nan(), lambda,
+                    accepted_total: accepted, params: shown(&cur_x, hide_x),
+                }).is_break());
+                match next_lambda {
+                    Some(Err(kind)) => { failure = Some(kind); break 'solve; }
+                    _ if stopped => { status = LmStatus::ObserverTerminated; break 'solve; }
+                    None => { status = LmStatus::LambdaCeiling; break 'solve; }
+                    Some(Ok(next)) => lambda = next,
                 }
-
-                // The driver has no damping left to try. No step was produced,
-                // so cur_x still holds the last accepted one.
-                let Some(next_lambda) = next_lambda else {
-                    status = LmStatus::LambdaCeiling;
-                    done = true;
-                    break;
-                };
-                lambda = next_lambda.max(lambda_min);
                 inner += 1;
                 continue;
             }
@@ -4022,7 +4050,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     lambda, cost: end_cost, new_cost,
                     grad: shown(&grad, hide_v), diagonal: shown(&diagonal, hide_v), delta: shown(&delta, hide_v),
                     predicted,
-                });
+                }).map(|v| next_damping("LambdaDriver::accepted", v));
                 if dev.is_none() {
                     cur_x.copy_from_slice(&try_x);
                 }
@@ -4092,36 +4120,24 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 // The step is committed (cur_x, advance); the observer sees
                 // it before any termination rule, so it observes every
                 // accepted step including the final one.
-                if let Some(obs) = observer.as_mut()
-                    && obs.on_iteration(&LmIter {
-                        iter, inner, accepted: true, factorization_failed: false,
-                        cost: end_cost, new_cost, lambda,
-                        accepted_total: accepted, params: shown(&cur_x, hide_x),
-                    }).is_break()
-                {
-                    end_cost = new_cost;
-                    status = LmStatus::ObserverTerminated;
-                    done = true;
-                    break;
+                let stopped = observer.as_mut().is_some_and(|obs| obs.on_iteration(&LmIter {
+                    iter, inner, accepted: true, factorization_failed: false,
+                    cost: end_cost, new_cost, lambda,
+                    accepted_total: accepted, params: shown(&cur_x, hide_x),
+                }).is_break());
+                let previous_cost = end_cost;
+                end_cost = new_cost;
+                match next_lambda {
+                    Some(Err(kind)) => { failure = Some(kind); break 'solve; }
+                    _ if stopped => { status = LmStatus::ObserverTerminated; break 'solve; }
+                    None => { status = LmStatus::DriverTerminated; break 'solve; }
+                    Some(Ok(next)) => lambda = next,
                 }
-
-                // The driver stopped us on a GOOD step. Keep it: cur_x and
-                // advance() are already done above, so all that is left is to
-                // commit the cost. Deliberately ahead of the threshold and
-                // patience tests -- the driver's rule wins over the config's.
-                let Some(next_lambda) = next_lambda else {
-                    end_cost = new_cost;
-                    status = LmStatus::DriverTerminated;
-                    done = true;
-                    break;
-                };
-                lambda = next_lambda.max(lambda_min);
 
                 // A cost of exactly zero ends the solve whatever min_iters says:
                 // nothing is left to improve, and every further step would be
                 // a rejection up to the damping ceiling.
                 if new_cost == T::zero() {
-                    end_cost = new_cost;
                     status = LmStatus::Converged;
                     done = true;
                     break;
@@ -4129,7 +4145,6 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
 
                 // Cost reached target threshold -- terminate (respects min_iters)
                 if iter >= config.min_iters && new_cost <= config.cost_threshold {
-                    end_cost = new_cost;
                     status = LmStatus::CostThreshold;
                     done = true;
                     break;
@@ -4138,7 +4153,6 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 // The parameters have stopped moving. The step is kept -- it was
                 // an improvement, it is just a negligible one in x.
                 if step_is_nothing {
-                    end_cost = new_cost;
                     if config.verbose {
                         info!("LM terminated: step is negligible against |x|");
                     }
@@ -4147,14 +4161,12 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     break;
                 }
 
-                // The model predicts almost nothing more to gain. `end_cost` is
-                // still the pre-step cost here; the accepted step is kept.
+                // Compare the predicted reduction to the cost before this step.
                 if let Some(rtol) = config.predicted_reduction_tolerance
                     && iter >= config.min_iters
                 {
                     let predicted = predicted.unwrap_or_else(|| model_predicted_reduction(&delta, &grad, &diagonal, step_lambda));
-                    if predicted <= rtol * end_cost {
-                        end_cost = new_cost;
+                    if predicted <= rtol * previous_cost {
                         if config.verbose {
                             info!("LM terminated: predicted gain negligible ({} <= {} * cost)",
                                 G(predicted.to_f64().unwrap()), G(rtol.to_f64().unwrap()));
@@ -4198,7 +4210,6 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     status = LmStatus::MaxIterations;
                     done = true;
                 }
-                end_cost = new_cost;
                 break;
             }
 
@@ -4265,8 +4276,9 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 lambda, cost: end_cost, new_cost,
                 grad: shown(&grad, hide_v), diagonal: shown(&diagonal, hide_v), delta: shown(&delta, hide_v),
                 predicted,
-            }) {
-                Some(next) => lambda = next.max(lambda_min),
+            }).map(|v| next_damping("LambdaDriver::rejected", v)) {
+                Some(Ok(next)) => lambda = next,
+                Some(Err(kind)) => { failure = Some(kind); break 'solve; }
                 None => {
                     // The driver gave up (lambda past its ceiling). Exit via
                     // `done`, not by forcing `inner` to the cap: the cap's
@@ -5404,10 +5416,8 @@ pub enum BlockSupernodalMode {
 /// - The refinement runs in `f64`. On an `f32` solver, whose factor is
 ///   `f32` already, the setting adds only the refinement, with `tol`
 ///   floored at about 1e-6.
-/// - The LM loop holds lambda at or above `f32`'s epsilon
-///   ([`LmSolver::factor_epsilon`]): damping scales the diagonal by
-///   `1 + lambda`, which rounds back to the diagonal in the `f32` factor
-///   below it.
+/// - With an f32 factor the LM loop holds lambda at or above f32 epsilon
+///   ([`LmSolver::factor_epsilon`]). A smaller damping term can round away.
 /// - On a GPU it also sets the precision of the system the GPU forms and
 ///   solves: in the GPU's wide scalar for a factor, in `f32` (an `f64`
 ///   solve's assembly, costs and step staying `f64`) for conjugate
@@ -8762,9 +8772,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         SparseFaer::gpu_report(self)
     }
 
-    // An f32 factor (SchurPlan::f32_factor: an f32 solver's, or one under
-    // MixedPrecision, on the host or a GPU) resolves no damping below f32's
-    // epsilon.
+    // The plan records the actual factor precision after route selection.
     fn factor_epsilon(&self) -> T {
         if self.plan.as_ref().is_some_and(|p| p.f32_factor) {
             T::from(f32::EPSILON).unwrap()

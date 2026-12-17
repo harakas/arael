@@ -190,6 +190,8 @@ class SolveFailureKind(enum.IntEnum):
     COST_JUMP: after an accepted step the cost jumped (infinite, or far
         above the lowest so far): the cost is not continuous there.
         SolveFailure.lowest and .cost hold the two costs.
+    NON_FINITE_LAMBDA means the damping was NaN or infinite. The
+        message names the source and value.
     OTHER: a kind newer than this interface; the error's message
         describes it.
     """
@@ -207,6 +209,7 @@ class SolveFailureKind(enum.IntEnum):
     NAN_COST = 11
     COST_JUMP = 12
     OTHER = 13
+    NON_FINITE_LAMBDA = 14
 
 
 class DiagonalFault(enum.IntEnum):

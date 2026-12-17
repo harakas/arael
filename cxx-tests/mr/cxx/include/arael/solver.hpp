@@ -121,6 +121,8 @@ enum class SolveFailureKind : int32_t {
     /// A kind newer than this interface; the error's message describes
     /// it.
     Other = 13,
+    /// Non-finite damping. The message names the source and value.
+    NonFiniteLambda = 14,
 };
 
 /// How a Gauss-Newton diagonal entry was bad (DegenerateDiagonal).

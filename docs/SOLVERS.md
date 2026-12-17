@@ -324,7 +324,7 @@ their rustdoc for the exact settings.
 | `min_iters` | `5` | the stopping rules do not apply before this many accepted steps |
 | `patience` | `3` | small steps in a row that stop the solve |
 | `initial_lambda` | `1e-4` | the damping the solve starts with. Small is close to Gauss-Newton (fast, may overshoot), large close to gradient descent (slow, stable) |
-| `lambda_floor` | `1e-12` (f32: its epsilon) | lambda never drops below this after an accepted step, nor below the epsilon of the scalar the solve factorizes in (f32's under `MixedPrecision`, where damping below it rounds away in the factor). Raise it (1e-6) for a near-singular problem, such as a bundle adjustment with its gauge freedom |
+| `lambda_floor` | `1e-12` (f32: its epsilon) | minimum damping for the built-in drivers. The solver also applies a floor of f32 epsilon for an f32 factor. Smaller values can round away. |
 | `driver` | `DefaultLambdaDriver` | how lambda moves from one attempt to the next (a [`LambdaDriver`](#damping-schedule-drivers)); `NielsenLambdaDriver` through `with_nielsen()`. Reads `initial_lambda` and `lambda_floor` when the solve starts |
 | `cost_threshold` | `0.0` | stop as soon as the cost is at or below this; `0.0` turns it off. For problems with a known target cost |
 | `gradient_tolerance` | `None` | `Option<T>`. Stop when `max_i \|g_i\| / sqrt(H_ii)` is at or below this. The division by the Hessian diagonal makes the value independent of the parameters' units. The only rule that tests for a stationary point: the cost rules only see the cost stop improving, which also happens while drifting along a gauge freedom. Respects `min_iters` |
@@ -690,6 +690,7 @@ pub enum SolveFailureKind {
     Setup(SetupError),  // the linear system could not be built or factored
     DegenerateDiagonal { param: usize, fault: DiagonalFault },
     Device(DeviceFailure),  // a GPU operation failed
+    NonFiniteLambda { source: &'static str, value: f64 },
     NanCost { lowest: f64 },              // the cost was NaN, every diagonal entry good
     CostJump { lowest: f64, cost: f64 },  // after an accepted step the cost jumped
 }
@@ -707,6 +708,11 @@ declared bandwidth, a parameter no constraint touches, a failed symbolic
 factorization, an illegal marginalization, or a backend compiled out
 (`SolverUnavailable`). When it strikes on the first assembly nothing ran:
 `partial` is `None` and the model's parameters are untouched.
+
+`NonFiniteLambda` reports NaN or infinite damping. The source names
+the setting, driver callback or solver method that supplied the value.
+Invalid `initial_lambda` and `lambda_floor` fail before assembly without
+a partial result. A driver failure keeps the last accepted state.
 
 `DegenerateDiagonal` reports the first bad Gauss-Newton Hessian
 diagonal in the model's parameter order. If several entries fail,
@@ -1720,6 +1726,13 @@ LM loop on a GPU, `grad`, `diagonal` and `delta` are empty unless
   Use it on strongly nonlinear problems, such as bundle adjustment,
   where dividing lambda by a constant after every acceptance leads into
   the next rejection.
+
+All drivers must return finite damping values. The loop raises values
+below `LmSolver::factor_epsilon()`, including zero, to that floor.
+An f32 factor uses f32 epsilon even when the model uses f64.
+NaN and either infinity abort with `NonFiniteLambda` before the next
+attempt. If `accepted` supplied the invalid value, the partial result
+includes that step and its cost.
 
 Custom drivers implement the four-method trait (`start`, `accepted`,
 `rejected`, which receives the `LambdaStep`, and `factorization_failed`,

@@ -735,6 +735,15 @@ except AraelError as e:
     pi("bad_costs_nan", 1 if e.failure and math.isnan(e.failure.lowest)
        and math.isnan(e.failure.cost) else 0)
 
+invalid_damping = fit.LmConfig()
+invalid_damping.lambda_floor = math.nan
+try:
+    bad.solve_dense(invalid_damping)
+    pi("bad_lambda", 0)
+except AraelError as e:
+    pi("bad_lambda", e.failure.kind == fit.SolveFailureKind.NON_FINITE_LAMBDA
+       and e.partial is None and "lambda_floor" in e.message)
+
 # A wrapper is keyed, not a cached pointer: growing the collection past its
 # capacity must not leave an earlier wrapper reading the old buffer. Checked
 # here rather than against the Rust mirror -- Rust indexes its collections

@@ -881,6 +881,12 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert_eq!(g("bad_costs_nan"), 1.0);
     }
 
+    let invalid = LmConfig { lambda_floor: f64::NAN, ..Default::default() };
+    let e = bad.solve_dense(&invalid).unwrap_err();
+    assert!(matches!(e.kind, SolveFailureKind::NonFiniteLambda { source: "LmConfig::lambda_floor", .. }));
+    assert!(e.partial.is_none());
+    assert_eq!(g("bad_lambda"), 1.0);
+
     // The C++ batch path (push_many and the column calls) builds fill()'s
     // problem and solves to the digits the per-property path did.
     if got.contains_key("cxx_cols_end") {
