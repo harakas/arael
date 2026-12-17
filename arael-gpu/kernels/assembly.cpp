@@ -520,8 +520,8 @@ DEVICE void rotvec_apply(THREAD const T* m, T vx, T vy, T vz, GLOBAL W* RESTRICT
 // q = unit(q unit(1, v / 2)): a reference quaternion moved by a
 // rotation-vector step, as QuaternionParam::advance and the components'
 // updates do.
-template <typename T>
-DEVICE void quat_advance(GLOBAL T* RESTRICT q, T vx, T vy, T vz) {
+template <typename S, typename T>
+DEVICE void quat_advance(GLOBAL S* RESTRICT q, T vx, T vy, T vz) {
     T one_half = 0.5f, one = 1.0f;
     T sx = vx * one_half, sy = vy * one_half, sz = vz * one_half;
     T inv = one / sqrt(one + sx * sx + sy * sy + sz * sz);
@@ -535,10 +535,10 @@ DEVICE void quat_advance(GLOBAL T* RESTRICT q, T vx, T vy, T vz) {
     T ny = sy * w + y * sw + (z * sx - x * sz);
     T nz = sz * w + z * sw + (x * sy - y * sx);
     T r = one / sqrt(nw * nw + nx * nx + ny * ny + nz * nz);
-    q[0] = nw * r;
-    q[1] = nx * r;
-    q[2] = ny * r;
-    q[3] = nz * r;
+    q[0] = (S)(nw * r);
+    q[1] = (S)(nx * r);
+    q[2] = (S)(ny * r);
+    q[3] = (S)(nz * r);
 }
 
 // A QuaternionParam: its reference a unit quaternion (4 values), its step
@@ -571,7 +571,11 @@ KERNEL_THREADS(256) void k_quat_advance(GLOBAL V* RESTRICT refr, GLOBAL const F*
     u32 e = global_x();
     if (e >= n) return;
     u32 a = at[e];
-    quat_advance(refr + e * 4, (V)ev[a], (V)ev[a + 1], (V)ev[a + 2]);
+#if VALUES_F32
+    if (ev[a] == 0.0f && ev[a + 1] == 0.0f && ev[a + 2] == 0.0f) return;
+#endif
+    // Keep the f32 reference in place and round only after normalization.
+    quat_advance(refr + e * 4, (W)ev[a], (W)ev[a + 1], (W)ev[a + 2]);
 }
 
 // carry(w, d) = d + (w x d) / 2 + (w x (w x d)) / 6, the translation of a
