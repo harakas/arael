@@ -155,7 +155,10 @@ pub struct LmConfig<T: Float> {
     pub initial_lambda: T,
     /// Lambda never drops below this after an accepted step. Raise it
     /// (1e-6) for a near-singular problem, such as a bundle adjustment with
-    /// its gauge freedom.
+    /// its gauge freedom. The solve also holds lambda at or above the
+    /// epsilon of the scalar it factorizes in
+    /// ([`LmSolver::factor_epsilon`]): `f32`'s for an `f32` factor under
+    /// [`MixedPrecision`].
     pub lambda_floor: T,
     /// Floor under the damping scale: `H_ii + lambda * max(H_ii, floor)`.
     /// Lets a parameter with a zero diagonal through the factorization,
@@ -2507,6 +2510,16 @@ pub trait LmSolver<T: Float> {
     /// other settings that concern it. Default: ignore it.
     fn configure(&mut self, _config: &LmConfig<T>) {}
 
+    /// The epsilon of the scalar the backend factorizes the damped system
+    /// in: `f32`'s for an `f32` factor under [`MixedPrecision`]. Damping
+    /// scales the diagonal by `1 + lambda`, so a smaller lambda rounds away
+    /// in the factor; the LM loop holds lambda at or above it, whatever
+    /// [`LmConfig::lambda_floor`] says. Asked once, after the first
+    /// [`compute`](Self::compute). Default: `T`'s epsilon.
+    fn factor_epsilon(&self) -> T {
+        T::epsilon()
+    }
+
     /// Whether this solve needs the root's block stores on the host,
     /// which `begin_with_context` then builds before the first compute. A
     /// backend that assembles on a GPU answers false: the stores are built
@@ -3466,6 +3479,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
     // Set by driver.start() after the first assembly (so the driver
     // sees the initial cost, gradient, and Hessian diagonal).
     let mut lambda = T::zero();
+    // The least lambda the solver's factor resolves (LmSolver::factor_epsilon),
+    // set at the driver's start; every lambda the driver hands out is held
+    // at or above it.
+    let mut lambda_min = T::zero();
     let mut started = false;
     let mut start_cost = T::zero();
     let mut end_cost = T::zero();
@@ -3740,9 +3757,10 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
         if !started {
             started = true;
             let hide = hide_vectors(resident);
+            lambda_min = solver.factor_epsilon();
             lambda = driver.start(config, &LambdaState {
                 cost: end_cost, grad: shown(&grad, hide), diagonal: shown(&diagonal, hide),
-            });
+            }).max(lambda_min);
         }
 
         let mut inner = 0usize;
@@ -3941,7 +3959,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     done = true;
                     break;
                 };
-                lambda = next_lambda;
+                lambda = next_lambda.max(lambda_min);
                 inner += 1;
                 continue;
             }
@@ -4097,7 +4115,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                     done = true;
                     break;
                 };
-                lambda = next_lambda;
+                lambda = next_lambda.max(lambda_min);
 
                 // A cost of exactly zero ends the solve whatever min_iters says:
                 // nothing is left to improve, and every further step would be
@@ -4248,7 +4266,7 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
                 grad: shown(&grad, hide_v), diagonal: shown(&diagonal, hide_v), delta: shown(&delta, hide_v),
                 predicted,
             }) {
-                Some(next) => lambda = next,
+                Some(next) => lambda = next.max(lambda_min),
                 None => {
                     // The driver gave up (lambda past its ceiling). Exit via
                     // `done`, not by forcing `inner` to the cap: the cap's
@@ -5386,6 +5404,10 @@ pub enum BlockSupernodalMode {
 /// - The refinement runs in `f64`. On an `f32` solver, whose factor is
 ///   `f32` already, the setting adds only the refinement, with `tol`
 ///   floored at about 1e-6.
+/// - The LM loop holds lambda at or above `f32`'s epsilon
+///   ([`LmSolver::factor_epsilon`]): damping scales the diagonal by
+///   `1 + lambda`, which rounds back to the diagonal in the `f32` factor
+///   below it.
 /// - On a GPU it also sets the precision of the system the GPU forms and
 ///   solves: in the GPU's wide scalar for a factor, in `f32` (an `f64`
 ///   solve's assembly, costs and step staying `f64`) for conjugate
@@ -8738,6 +8760,17 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
 
     fn gpu_report(&self) -> Option<GpuReport> {
         SparseFaer::gpu_report(self)
+    }
+
+    // An f32 factor (SchurPlan::f32_factor: an f32 solver's, or one under
+    // MixedPrecision, on the host or a GPU) resolves no damping below f32's
+    // epsilon.
+    fn factor_epsilon(&self) -> T {
+        if self.plan.as_ref().is_some_and(|p| p.f32_factor) {
+            T::from(f32::EPSILON).unwrap()
+        } else {
+            T::epsilon()
+        }
     }
 
     // A solve that can assemble on its GPU takes H's cells from the device
