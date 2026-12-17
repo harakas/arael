@@ -387,9 +387,9 @@ let result = lm_solve(&x0, &mut SparseFaer::new(), &mut problem, &cfg)?; // the 
 
 Every solve returns `Result<LmResult, SolveFailure>`: `Ok` when the solve
 terminated by a stopping rule (including `MaxIterations` and `TimeLimit`),
-`Err` when the system could not be built or factored or a Hessian diagonal
-went bad -- with the best accepted state carried in the error when one
-exists. See [docs/SOLVERS.md](docs/SOLVERS.md#solve-failures).
+`Err` on a solver failure, including non-finite damping
+(`SolveFailureKind::NonFiniteLambda`). The error carries the last accepted
+state when one exists. See [docs/SOLVERS.md](docs/SOLVERS.md#solve-failures).
 
 The generated methods match the root's precision: on an
 `#[arael(root, f32)]` model they take `f32` configs and `solve_sparse`

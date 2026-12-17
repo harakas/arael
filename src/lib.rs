@@ -1191,9 +1191,9 @@
 //! Every solve returns [`SolveResult`](simple_lm::SolveResult) --
 //! `Ok(LmResult)` when the solve terminated by a stopping rule (including
 //! `MaxIterations` and `TimeLimit`), `Err(`[`SolveFailure`](simple_lm::SolveFailure)`)`
-//! when the system could not be built or factored or a Hessian diagonal
-//! went bad, with the best accepted state carried in the error when one
-//! exists.
+//! on a solver failure, including non-finite damping
+//! ([`SolveFailureKind::NonFiniteLambda`](simple_lm::SolveFailureKind::NonFiniteLambda)).
+//! The error carries the last accepted state when one exists.
 //!
 //! The generated methods match the root's precision: on an
 //! `#[arael(root, f32)]` model they take `f32` configs and `solve_sparse`

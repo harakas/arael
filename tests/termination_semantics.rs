@@ -247,43 +247,165 @@ fn stopping_on_accept_keeps_the_step() {
     // designed, not a solver bug.
 }
 
-/// A backend that assembles normally but always reports the damped system as
-/// not positive definite, so every attempt lands in `factorization_failed`.
-/// Nothing else can drive that hook deterministically -- H = 2 J^T J is PSD and
-/// damping only makes it more so.
-struct NeverFactorizes(Dense);
+/// Assemble normally and force the requested outcome.
+enum ForcedOutcome {
+    FactorizationFailed,
+    Rejected,
+    InvalidEpsilon,
+}
 
 // Dense implements LmSolver for f64 AND f32, so every delegation has to name
 // which one it means.
-impl LmSolver<f64> for NeverFactorizes {
+impl LmSolver<f64> for ForcedOutcome {
     type Matrix = Vec<f64>;
+    fn factor_epsilon(&self) -> f64 {
+        if matches!(self, Self::InvalidEpsilon) { f64::NAN } else { f64::EPSILON }
+    }
     fn new_matrix(&self, n: usize) -> Vec<f64> {
-        <Dense as LmSolver<f64>>::new_matrix(&self.0, n)
+        <Dense as LmSolver<f64>>::new_matrix(&Dense, n)
     }
     fn compute(
         &mut self, problem: &mut dyn LmProblemInternals<f64>, params: &[f64],
         grad: &mut [f64], m: &mut Vec<f64>, ctx: &mut arael::threads::Context,
     ) -> Result<f64, SolveFailureKind> {
-        <Dense as LmSolver<f64>>::compute(&mut self.0, problem, params, grad, m, ctx)
+        <Dense as LmSolver<f64>>::compute(&mut Dense, problem, params, grad, m, ctx)
     }
     fn extract_diagonal(&self, m: &Vec<f64>, d: &mut [f64]) {
-        <Dense as LmSolver<f64>>::extract_diagonal(&self.0, m, d)
+        <Dense as LmSolver<f64>>::extract_diagonal(&Dense, m, d)
     }
     fn solve_damped(
         &mut self, _n: usize, _m: &mut Vec<f64>, _d: &[f64], _damp: &[f64],
-        _lambda: f64, _g: &[f64], _delta: &mut [f64],
+        _lambda: f64, _g: &[f64], delta: &mut [f64],
     ) -> Result<bool, SolveFailureKind> {
-        Ok(false) // "not positive definite", every time
+        match self {
+            Self::InvalidEpsilon => panic!("a bad factor epsilon must stop the solve before the first attempt"),
+            Self::FactorizationFailed => Ok(false),
+            Self::Rejected => {
+                delta.fill(1e6);
+                Ok(true)
+            }
+        }
     }
     fn matrix_nonfinite_count(&self, m: &Vec<f64>) -> usize {
-        <Dense as LmSolver<f64>>::matrix_nonfinite_count(&self.0, m)
+        <Dense as LmSolver<f64>>::matrix_nonfinite_count(&Dense, m)
     }
     fn reset(&mut self) {
-        <Dense as LmSolver<f64>>::reset(&mut self.0)
+        <Dense as LmSolver<f64>>::reset(&mut Dense)
     }
     fn report(&self) -> Option<SolverReport> {
         None
     }
+}
+
+#[derive(Clone)]
+struct DriverValue {
+    at_start: bool,
+    value: f64,
+}
+
+impl LambdaDriver<f64> for DriverValue {
+    fn start(&mut self, cfg: &LmConfig<f64>, _: &LambdaState<f64>) -> f64 {
+        if self.at_start { self.value } else { cfg.initial_lambda }
+    }
+    fn accepted(&mut self, _: &LambdaStep<f64>) -> Option<f64> { Some(self.value) }
+    fn rejected(&mut self, _: &LambdaStep<f64>) -> Option<f64> { Some(self.value) }
+    fn factorization_failed(&mut self, _: f64, _: &LambdaState<f64>) -> Option<f64> { Some(self.value) }
+}
+
+#[test]
+fn nonfinite_driver_lambda_aborts_before_another_attempt() {
+    fn check(solver: &mut impl LmSolver<f64>, hook: &str, value: f64) {
+        let mut model = build_chain();
+        let mut initial = Vec::new();
+        model.serialize(&mut initial);
+        let at_start = hook == "start";
+        let cfg = LmConfig { max_iters: 4, gather_timing: true, ..Default::default() }
+            .with_driver(DriverValue { at_start, value });
+        let Err(failure) = model.solve_with(solver, &cfg) else {
+            panic!("{hook} returned {value} without failing the solve");
+        };
+        let SolveFailureKind::NonFiniteLambda { source, value: reported } = failure.kind else {
+            panic!("unexpected failure on {hook}: {failure}");
+        };
+        assert_eq!(source, format!("LambdaDriver::{hook}"));
+        assert_eq!(reported.to_bits(), value.to_bits());
+        assert!(failure.to_string().contains(source), "{failure}");
+        let partial = failure.partial.unwrap();
+        assert_eq!(partial.status, LmStatus::Aborted);
+        assert_eq!(partial.iterations, usize::from(!at_start));
+        assert_eq!(partial.timing.as_ref().unwrap().steps.len(), partial.iterations);
+        assert_eq!(partial.final_lambda, if at_start { 0.0 } else { cfg.initial_lambda });
+        let mut written = Vec::new();
+        model.serialize(&mut written);
+        assert_eq!(written, partial.x);
+        if hook == "accepted" {
+            assert_eq!(partial.accepted_iterations, 1);
+            assert_ne!(written, initial);
+            assert_eq!(partial.end_cost, partial.timing.as_ref().unwrap().steps[0].new_cost);
+            assert!(partial.end_cost < partial.start_cost);
+        } else {
+            assert_eq!(partial.accepted_iterations, 0);
+            assert_eq!(written, initial);
+            assert_eq!(partial.end_cost, partial.start_cost);
+        }
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(&mut Dense, "start", value);
+        check(&mut Dense, "accepted", value);
+        check(&mut ForcedOutcome::Rejected, "rejected", value);
+        check(&mut ForcedOutcome::FactorizationFailed, "factorization_failed", value);
+    }
+}
+
+#[test]
+fn nonfinite_damping_settings_fail_before_assembly() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for field in ["initial_lambda", "lambda_floor"] {
+            let mut cfg = LmConfig::default();
+            if field == "initial_lambda" { cfg.initial_lambda = bad; } else { cfg.lambda_floor = bad; }
+            let mut model = build_chain();
+            let mut initial = Vec::new();
+            model.serialize(&mut initial);
+            let failure = model.solve_dense(&cfg).unwrap_err();
+            let SolveFailureKind::NonFiniteLambda { source, .. } = failure.kind else {
+                panic!("{failure}");
+            };
+            assert_eq!(source, format!("LmConfig::{field}"));
+            assert!(failure.partial.is_none());
+            let mut written = Vec::new();
+            model.serialize(&mut written);
+            assert_eq!(initial, written);
+        }
+    }
+}
+
+#[test]
+fn nonfinite_factor_epsilon_fails_before_the_first_attempt() {
+    let failure = build_chain().solve_with(&mut ForcedOutcome::InvalidEpsilon, &LmConfig::default()).unwrap_err();
+    assert!(matches!(failure.kind, SolveFailureKind::NonFiniteLambda { source: "LmSolver::factor_epsilon", .. }));
+    assert_eq!(failure.partial.unwrap().iterations, 0);
+}
+
+#[test]
+fn an_observer_stop_cannot_hide_a_bad_driver_value() {
+    let cfg = LmConfig::default()
+        .with_driver(DriverValue { at_start: false, value: f64::NAN })
+        .with_observer(|it: &arael::simple_lm::LmIter<f64>| {
+            assert!(it.accepted);
+            std::ops::ControlFlow::Break(())
+        });
+    let failure = build_chain().solve_dense(&cfg).unwrap_err();
+    assert!(matches!(failure.kind, SolveFailureKind::NonFiniteLambda { source: "LambdaDriver::accepted", .. }));
+    assert_eq!(failure.partial.unwrap().accepted_iterations, 1);
+}
+
+#[test]
+fn finite_driver_lambda_below_epsilon_still_gets_the_floor() {
+    let cfg = LmConfig { max_iters: 1, gather_timing: true, ..Default::default() }
+        .with_driver(DriverValue { at_start: true, value: 0.0 });
+    let result = build_chain().solve_dense(&cfg).unwrap();
+    assert_eq!(result.timing.unwrap().steps[0].lambda, f64::EPSILON);
+    assert_eq!(result.final_lambda, f64::EPSILON);
 }
 
 /// Returns `None` from `factorization_failed` after `tolerate` failures.
@@ -316,7 +438,7 @@ impl LambdaDriver<f64> for GiveUpOnFactorization {
 fn driver_can_stop_on_a_factorization_failure() {
     let mut c = build_chain();
     let r = c.solve_with(
-        &mut NeverFactorizes(Dense),
+        &mut ForcedOutcome::FactorizationFailed,
         &LmConfig { max_iters: 200, min_iters: 0, ..Default::default() }
             .with_driver(GiveUpOnFactorization { tolerate: 3, seen: 0 }),
     ).unwrap();
@@ -334,7 +456,7 @@ fn tolerating_factorization_failures_hits_the_retry_budget_instead() {
     // and reports RetryBudgetExhausted, not LambdaCeiling.
     let mut c = build_chain();
     let r = c.solve_with(
-        &mut NeverFactorizes(Dense),
+        &mut ForcedOutcome::FactorizationFailed,
         &LmConfig { max_iters: 200, min_iters: 0, ..Default::default() }
             .with_driver(GiveUpOnFactorization { tolerate: usize::MAX, seen: 0 }),
     ).unwrap();

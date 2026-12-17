@@ -847,6 +847,14 @@ int main() {
     pi("bad_costs_nan", rb.is_err() && std::isnan(rb.error().failure.lowest)
                             && std::isnan(rb.error().failure.cost) ? 1 : 0);
 
+    LmConfig invalid_damping;
+    invalid_damping.lambda_floor = NAN;
+    SolveResult bad_lambda = bad.solve_dense(invalid_damping);
+    pi("bad_lambda", bad_lambda.is_err() &&
+                         bad_lambda.error().failure.kind == SolveFailureKind::NonFiniteLambda &&
+                         !bad_lambda.error().partial.has_value() &&
+                         std::strstr(bad_lambda.error().message, "lambda_floor") != nullptr);
+
     // The transform views on a pose field and the value types behind
     // them, against Rust's transform3 / scaled_transform3.
     Fit ft;
