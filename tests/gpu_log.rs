@@ -180,5 +180,14 @@ fn a_solve_logs_what_its_gpu_does() {
         assert_eq!(warnings.len(), 1, "{route}: {log:?}");
         assert!(warnings[0].starts_with("gpu: cpu:0 was given and is not used -- ") && warnings[0].contains(&format!("{route}, on the host.")), "{route}: {}", warnings[0]);
     }
+    // A natural envelope is known to run on the host. Automatic ordering
+    // can require device properties before the envelope is chosen.
+    let envelope = reduced().with_envelope_schur(EnvelopeMode::Always)
+        .with_gpu(Some(GpuDevice::shared(arael::simple_lm::GpuBackend::Cpu, 7)));
+    let (log, _) = solve(envelope.clone().with_ordering(SolveOrdering::Natural), false);
+    assert!(!log.iter().any(|(_, m)| m.contains("index 0 only, not 7")), "{log:?}");
+    let (log, r) = solve(envelope, false);
+    assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Unused);
+    assert!(log.iter().any(|(l, m)| *l == Level::Warn && m.contains("index 0 only, not 7")), "{log:?}");
     log::reset_sink();
 }

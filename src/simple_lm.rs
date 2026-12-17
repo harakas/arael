@@ -5557,6 +5557,34 @@ fn device_stat<D: arael_gpu::Device>(slot: &DeviceSlot<D>, f: impl Fn(&D) -> usi
     slot.lock().unwrap().as_deref().map_or(0, f)
 }
 
+/// The device opened for this structure. Planning and solver construction
+/// use the same handle, even when the reduction is declined.
+enum OpenedDevice {
+    #[cfg(feature = "gpu-cuda")]
+    Cuda(Arc<arael_gpu::cuda::CudaDevice>),
+    #[cfg(feature = "gpu-hip")]
+    Hip(Arc<arael_gpu::hip::HipDevice>),
+    #[cfg(feature = "gpu-cpu")]
+    Cpu(Arc<arael_gpu::cpu::CpuDevice>),
+    #[cfg(gpu_metal)]
+    Metal(Arc<arael_gpu::metal::MetalDevice>),
+}
+
+impl OpenedDevice {
+    fn layout(&self) -> DeviceLayout {
+        match *self {
+            #[cfg(feature = "gpu-cuda")]
+            Self::Cuda(ref d) => DeviceLayout::of(d.as_ref()),
+            #[cfg(feature = "gpu-hip")]
+            Self::Hip(ref d) => DeviceLayout::of(d.as_ref()),
+            #[cfg(feature = "gpu-cpu")]
+            Self::Cpu(ref d) => DeviceLayout::of(d.as_ref()),
+            #[cfg(gpu_metal)]
+            Self::Metal(ref d) => DeviceLayout::of(d.as_ref()),
+        }
+    }
+}
+
 /// Device properties used to select the block layout and ordering.
 #[derive(Clone, Copy)]
 struct DeviceLayout {
@@ -5769,21 +5797,34 @@ impl GpuDevice {
         }
     }
 
-    /// Query the device, opening it as its first solve would. `None`
-    /// when its runtime is not compiled in or it does not open: the solve
-    /// reports that.
-    fn layout(&self) -> Option<DeviceLayout> {
+    /// Open once for both the layout checks and the device solver. Only
+    /// successful opens are shared with subsequent solves.
+    fn open(&self) -> Result<OpenedDevice, SolveFailureKind> {
+        #[cfg(not(feature = "gpu"))]
+        return Err(SetupError::SolverUnavailable { solver: "gpu", reason: "arael built without the `gpu` feature" }.into());
+
+        #[cfg(feature = "gpu")]
         match self.backend {
             #[cfg(feature = "gpu-cuda")]
-            GpuBackend::Cuda => device_in(&self.cuda, || arael_gpu::cuda::CudaDevice::new(self.index)).ok().map(|d| DeviceLayout::of(&*d)),
+            GpuBackend::Cuda => device_in(&self.cuda, || arael_gpu::cuda::CudaDevice::new(self.index))
+                .map(OpenedDevice::Cuda).map_err(|e| gpu_setup_failed("setup of the CUDA device", e)),
+            #[cfg(not(feature = "gpu-cuda"))]
+            GpuBackend::Cuda => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CUDA runtime is not compiled in (feature gpu-cuda)" }.into()),
             #[cfg(feature = "gpu-hip")]
-            GpuBackend::Hip => device_in(&self.hip, || arael_gpu::hip::HipDevice::new(self.index)).ok().map(|d| DeviceLayout::of(&*d)),
-            #[cfg(gpu_metal)]
-            GpuBackend::Metal => device_in(&self.metal, || arael_gpu::metal::MetalDevice::new(self.index)).ok().map(|d| DeviceLayout::of(&*d)),
+            GpuBackend::Hip => device_in(&self.hip, || arael_gpu::hip::HipDevice::new(self.index))
+                .map(OpenedDevice::Hip).map_err(|e| gpu_setup_failed("setup of the HIP device", e)),
+            #[cfg(not(feature = "gpu-hip"))]
+            GpuBackend::Hip => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the HIP runtime is not compiled in (feature gpu-hip)" }.into()),
             #[cfg(feature = "gpu-cpu")]
-            GpuBackend::Cpu => device_in(&self.cpu, || arael_gpu::cpu::CpuDevice::new(self.index)).ok().map(|d| DeviceLayout::of(&*d)),
-            #[allow(unreachable_patterns)]
-            _ => None,
+            GpuBackend::Cpu => device_in(&self.cpu, || arael_gpu::cpu::CpuDevice::new(self.index))
+                .map(OpenedDevice::Cpu).map_err(|e| gpu_setup_failed("setup of the CPU device", e)),
+            #[cfg(not(feature = "gpu-cpu"))]
+            GpuBackend::Cpu => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CPU device is not compiled in (feature gpu-cpu)" }.into()),
+            #[cfg(gpu_metal)]
+            GpuBackend::Metal => device_in(&self.metal, || arael_gpu::metal::MetalDevice::new(self.index))
+                .map(OpenedDevice::Metal).map_err(|e| gpu_setup_failed("setup of the Metal device", e)),
+            #[cfg(not(gpu_metal))]
+            GpuBackend::Metal => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the Metal runtime is not compiled in (feature gpu-metal, on an Apple target)" }.into()),
         }
     }
 
@@ -6439,7 +6480,9 @@ impl SparseFaerOptions {
     /// Set the GPU to solve on; `None`, the default, solves on the host.
     /// The GPU's runtime must be compiled in (features `gpu-cuda`,
     /// `gpu-hip`, `gpu-metal`, `gpu-cpu`), or the solve fails with
-    /// [`SetupError::SolverUnavailable`].
+    /// [`SetupError::SolverUnavailable`]. If the device fails to open,
+    /// a GPU solve returns [`SolveFailureKind::Device`] with the original
+    /// error. A later solve can try opening the device again.
     ///
     /// The GPU does each damped solve on the block supernodal route and
     /// with conjugate gradients on a formed reduced system
@@ -7071,100 +7114,61 @@ fn gpu_setup_failed(operation: &'static str, e: arael_gpu::GpuError) -> SolveFai
     SolveFailureKind::Device(DeviceFailure { operation, message: e.to_string() })
 }
 
-/// The device solver by `method` on `dev`'s runtime, its reduction in f32
-/// with `f32_reduction`; [`SetupError::SolverUnavailable`] when that
-/// runtime is not compiled in, [`SolveFailureKind::Device`] when it cannot
-/// be set up.
+/// Build the solver on the device used to plan this structure.
 #[cfg(feature = "gpu")]
 fn device_solver<T: crate::utils::Float + arael_faer::schur::SchurReal>(
     dev: &GpuDevice,
+    opened: OpenedDevice,
     method: crate::gpu_solver::Method<'_>,
     f32_reduction: bool,
 ) -> Result<Box<dyn crate::gpu_solver::GpuSolver<T>>, SolveFailureKind> {
-    #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
     let wide = match dev.wide() {
         GpuWide::F64 => arael_gpu::Wide::F64,
         GpuWide::Df32 => arael_gpu::Wide::Df32,
     };
-    #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
     let staging = match dev.staging() {
         GpuStaging::Pinned => crate::device::Staging::Pinned,
         GpuStaging::Pageable => crate::device::Staging::Pageable,
     };
-    match dev.backend {
+    #[cfg(not(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal)))]
+    let _ = (method, wide, staging, f32_reduction);
+    match opened {
         #[cfg(feature = "gpu-cuda")]
-        GpuBackend::Cuda => {
-            let made = device_in(&dev.cuda, || arael_gpu::cuda::CudaDevice::new(dev.index));
-            let solver = solver_on(made, method, wide, staging, f32_reduction);
-            report_kernel_cache();
-            Ok(solver.map_err(|e| gpu_setup_failed("setup of the CUDA solver", e))?)
-        }
-        #[cfg(not(feature = "gpu-cuda"))]
-        GpuBackend::Cuda => {
-            let _ = (method, f32_reduction);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CUDA runtime is not compiled in (feature gpu-cuda)" }.into())
-        }
+        OpenedDevice::Cuda(d) => solver_on(&d, method, wide, staging, f32_reduction, "setup of the CUDA solver"),
         #[cfg(feature = "gpu-hip")]
-        GpuBackend::Hip => {
-            let made = device_in(&dev.hip, || arael_gpu::hip::HipDevice::new(dev.index));
-            let solver = solver_on(made, method, wide, staging, f32_reduction);
-            report_kernel_cache();
-            Ok(solver.map_err(|e| gpu_setup_failed("setup of the HIP solver", e))?)
-        }
-        #[cfg(not(feature = "gpu-hip"))]
-        GpuBackend::Hip => {
-            let _ = (method, f32_reduction);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the HIP runtime is not compiled in (feature gpu-hip)" }.into())
-        }
+        OpenedDevice::Hip(d) => solver_on(&d, method, wide, staging, f32_reduction, "setup of the HIP solver"),
         #[cfg(feature = "gpu-cpu")]
-        GpuBackend::Cpu => {
-            let made = device_in(&dev.cpu, || arael_gpu::cpu::CpuDevice::new(dev.index));
-            let solver = solver_on(made, method, wide, staging, f32_reduction);
-            report_kernel_cache();
-            Ok(solver.map_err(|e| gpu_setup_failed("setup of the CPU device's solver", e))?)
-        }
-        #[cfg(not(feature = "gpu-cpu"))]
-        GpuBackend::Cpu => {
-            let _ = (method, f32_reduction);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CPU device is not compiled in (feature gpu-cpu)" }.into())
-        }
+        OpenedDevice::Cpu(d) => solver_on(&d, method, wide, staging, f32_reduction, "setup of the CPU device's solver"),
         #[cfg(gpu_metal)]
-        GpuBackend::Metal => {
-            let made = device_in(&dev.metal, || arael_gpu::metal::MetalDevice::new(dev.index));
-            let solver = solver_on(made, method, wide, staging, f32_reduction);
-            Ok(solver.map_err(|e| gpu_setup_failed("setup of the Metal solver", e))?)
-        }
-        #[cfg(not(gpu_metal))]
-        GpuBackend::Metal => {
-            let _ = (method, f32_reduction);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the Metal runtime is not compiled in (feature gpu-metal, on an Apple target)" }.into())
-        }
+        OpenedDevice::Metal(d) => solver_on(&d, method, wide, staging, f32_reduction, "setup of the Metal solver"),
     }
 }
 
-/// The device solver on the device `made`; with a trace on (feature
-/// `gpu-trace`, `ARAEL_GPU_TRACE=<file>` or `arael_gpu::trace::start`), on
-/// its traced twin, which writes every device operation of the solve into
-/// the trace (tools/devmap reads it).
+/// Wrap the device when tracing so the trace includes solver setup.
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
 fn solver_on<T, D>(
-    made: Result<std::sync::Arc<D>, arael_gpu::GpuError>,
+    dev: &Arc<D>,
     method: crate::gpu_solver::Method<'_>,
     wide: arael_gpu::Wide,
     staging: crate::device::Staging,
     f32_reduction: bool,
-) -> Result<Box<dyn crate::gpu_solver::GpuSolver<T>>, arael_gpu::GpuError>
+    operation: &'static str,
+) -> Result<Box<dyn crate::gpu_solver::GpuSolver<T>>, SolveFailureKind>
 where
     T: crate::utils::Float + arael_faer::schur::SchurReal,
     D: arael_gpu::Device + 'static,
 {
     use crate::gpu_solver::solver::DeviceSolver;
-    let dev = made?;
-    #[cfg(feature = "gpu-trace")]
-    if arael_gpu::trace::active() {
-        return Ok(Box::new(DeviceSolver::new(&arael_gpu::trace::traced(&dev), method, wide, staging, f32_reduction)?));
-    }
-    Ok(Box::new(DeviceSolver::new(&dev, method, wide, staging, f32_reduction)?))
+    let build = || -> Result<Box<dyn crate::gpu_solver::GpuSolver<T>>, arael_gpu::GpuError> {
+        #[cfg(feature = "gpu-trace")]
+        if arael_gpu::trace::active() {
+            return Ok(Box::new(DeviceSolver::new(&arael_gpu::trace::traced(dev), method, wide, staging, f32_reduction)?));
+        }
+        Ok(Box::new(DeviceSolver::new(dev, method, wide, staging, f32_reduction)?))
+    };
+    let solver = build();
+    report_kernel_cache();
+    solver.map_err(|e| gpu_setup_failed(operation, e))
 }
 
 /// A kernel cache entry the runtime could not write, logged once.
@@ -7213,20 +7217,18 @@ impl<T: crate::utils::Float + arael_faer::schur::SchurReal> GpuSide<T> {
     /// Build the device factor of the symbolic `sn` when a GPU is given:
     /// `asym` is the block structure the symbolic analysed, `mixed` the
     /// solver's mixed precision (an f32 factor, its solves refined), and
-    /// the device's work is timed when `timed`. Without the `gpu` feature,
-    /// or with a runtime not compiled in, the solve is unavailable.
+    /// the device's work is timed when `timed`.
     fn prepare(
         &mut self,
+        opened: OpenedDevice,
         sn: &arael_faer::supernodal::SupernodalSymbolic,
         asym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
         mixed: Option<MixedPrecision>,
         timed: bool,
     ) -> Result<(), SolveFailureKind> {
-        let Some(dev) = self.given.as_ref() else {
-            return Ok(());
-        };
         #[cfg(feature = "gpu")]
         {
+            let dev = self.given.as_ref().expect("the opened device's options");
             // the previous structure's blocks go back to the device's pool
             // first, for the new ones to reuse
             self.solver = None;
@@ -7241,15 +7243,15 @@ impl<T: crate::utils::Float + arael_faer::schur::SchurReal> GpuSide<T> {
             let floor = 8.0 * arael_faer::schur::SchurReal::to_f64(<T as num::Float>::epsilon());
             let refine = mixed.map(|mp| (mp.max_refinements, mp.tol.max(floor)));
             let method = crate::gpu_solver::Method::Factor { precision, sn, asym, refine };
-            let mut solver = device_solver(dev, method, f32_reduction)?;
+            let mut solver = device_solver(dev, opened, method, f32_reduction)?;
             solver.set_timing(timed);
             self.solver = Some(solver);
             Ok(())
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = (dev, sn, asym, mixed, timed);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "arael built without the `gpu` feature" }.into())
+            let _ = (sn, asym, mixed, timed);
+            match opened {}
         }
     }
 
@@ -7258,26 +7260,23 @@ impl<T: crate::utils::Float + arael_faer::schur::SchurReal> GpuSide<T> {
     /// follows ([`prepare_schur`](Self::prepare_schur)). The system is
     /// formed and solved in f32 for an f32 solve, and for an f64 one with
     /// `f32_system` (mixed precision); else in the wide values. The
-    /// device's work is timed when `timed`. Without the `gpu` feature, or
-    /// with a runtime not compiled in, the solve is unavailable.
-    fn prepare_cg(&mut self, cg: arael_faer::cg::CgParams, f32_system: bool, timed: bool) -> Result<(), SolveFailureKind> {
-        let Some(dev) = self.given.as_ref() else {
-            return Ok(());
-        };
+    /// device's work is timed when `timed`.
+    fn prepare_cg(&mut self, opened: OpenedDevice, cg: arael_faer::cg::CgParams, f32_system: bool, timed: bool) -> Result<(), SolveFailureKind> {
         #[cfg(feature = "gpu")]
         {
+            let dev = self.given.as_ref().expect("the opened device's options");
             self.solver = None;
             metal_supports(dev, false)?;
             let f32_reduction = core::mem::size_of::<T>() == 4 || f32_system;
-            let mut solver = device_solver(dev, crate::gpu_solver::Method::Cg(cg), f32_reduction)?;
+            let mut solver = device_solver(dev, opened, crate::gpu_solver::Method::Cg(cg), f32_reduction)?;
             solver.set_timing(timed);
             self.solver = Some(solver);
             Ok(())
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = (dev, cg, f32_system, timed);
-            Err(SetupError::SolverUnavailable { solver: "gpu", reason: "arael built without the `gpu` feature" }.into())
+            let _ = (cg, f32_system, timed);
+            match opened {}
         }
     }
 }
@@ -7696,15 +7695,16 @@ impl<T> SparseFaer<T> {
     /// GPU (nothing on the host then), else the host's factor sized.
     fn prepare_factor(
         &mut self,
+        opened: Option<OpenedDevice>,
         sn: &arael_faer::supernodal::SupernodalSymbolic,
         asym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
     ) -> Result<(), SolveFailureKind>
     where
         T: crate::utils::Float + arael_faer::schur::SchurReal,
     {
-        if self.gpu.given.is_some() {
+        if let Some(device) = opened {
             self.sn_num.clear();
-            return self.gpu.prepare(sn, asym, self.sn_num.mixed, self.measure);
+            return self.gpu.prepare(device, sn, asym, self.sn_num.mixed, self.measure);
         }
         self.sn_num.resize(sn.factor_val_count());
         Ok(())
@@ -7724,18 +7724,16 @@ impl<T> SparseFaer<T> {
         }
     }
 
-    /// Open the solver's GPU, when it has one, booking the time as the
-    /// setup's `gpu_open` (what ran since the last lap is ordering's):
-    /// its layout properties, `None` inside when it does not open, which
-    /// the solve then reports. `None` without a GPU.
-    fn open_gpu(&mut self) -> Option<Option<DeviceLayout>> {
+    /// Open the requested GPU once per structure. Keep the result until
+    /// the route is known, since a host envelope needs no GPU.
+    fn open_gpu(&mut self) -> Option<Result<OpenedDevice, SolveFailureKind>> {
         self.gpu.given.as_ref()?;
         let before = self.setup_lap();
         self.setup.ordering += before;
-        let layout = self.gpu.given.as_ref().map(GpuDevice::layout);
-        let opened = self.setup_lap();
-        self.setup.gpu_open += opened;
-        layout
+        let opened = self.gpu.given.as_ref().map(GpuDevice::open);
+        let elapsed = self.setup_lap();
+        self.setup.gpu_open += elapsed;
+        opened
     }
 
     /// What the first compute decided (`None` before the first compute).
@@ -8257,13 +8255,14 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
     fn setup_whole_supernodal(
         &mut self,
         problem: &mut dyn LmProblemInternals<T>,
-    ctx: &mut crate::threads::Context,
+        ctx: &mut crate::threads::Context,
         params: &[T],
         grad: &mut [T],
         matrix: &mut FaerMatrix<T>,
         partition: &[usize],
         hsym: arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
         detected: &[usize],
+        opened: Option<Result<OpenedDevice, SolveFailureKind>>,
         // The block elimination order to use, when the caller already chose
         // one -- the Auto gate priced the whole route under it, so the route
         // has to run it. `None` applies this solver's own ordering rule.
@@ -8275,12 +8274,10 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         if self.schur_solve.cg().is_some() {
             return Err(SetupError::IterativeSchurWithoutReduction.into());
         }
-        // H's pattern, which the caller built
         let pattern = self.setup_lap();
         self.setup.structure += pattern;
-        // the device this route factors on, opened here so its first use
-        // is not booked as the factor's setup
-        self.open_gpu();
+        // A declined Schur reduction already tried to open this device.
+        let opened = opened.or_else(|| self.open_gpu()).transpose()?;
         let n = *partition.last().unwrap();
         let nblk = partition.len() - 1;
         // No scalar CSC, no Schur, no faer factorization on this route.
@@ -8436,7 +8433,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             )
             .map_err(|_| SetupError::SymbolicFactorization { reduced: false })?,
         };
-        self.prepare_factor(&sn, &hsym)?;
+        self.prepare_factor(opened, &sn, &hsym)?;
         let factor = self.setup_lap();
         self.setup.factor += factor;
         // On a GPU the whole system takes the device reduction with nothing
@@ -9068,7 +9065,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 if self.sn_take() {
                     return self.setup_whole_supernodal(
                         problem,
-                        ctx, params, grad, matrix, &partition, hsym, &eliminated, None, vb,
+                        ctx, params, grad, matrix, &partition, hsym, &eliminated, None, None, vb,
                     );
                 }
             }
@@ -9116,6 +9113,9 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         } else {
             if self.sn_take() {
                 opened = self.open_gpu();
+                if self.envelope_mode == EnvelopeMode::Never && let Some(Err(error)) = opened {
+                    return Err(error);
+                }
             }
             let (pattern, layout, report) = self.schur_grouping.pattern_with_report(
                 partition_idx(&partition), &eliminated, &cells, self.ctx.threads(),
@@ -9123,8 +9123,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                     if cost.width > self.schur_grouping_max_width {
                         return Err(SchurGroupingStatus::WidthLimit);
                     }
-                    if let Some(gpu) = opened.flatten() {
-                        gpu.check_grouping(cost, size_of::<T>(), self.schur_grouping_l2_factor)?;
+                    if let Some(Ok(gpu)) = &opened {
+                        gpu.layout().check_grouping(cost, size_of::<T>(), self.schur_grouping_l2_factor)?;
                     }
                     Ok(())
                 },
@@ -9196,13 +9196,20 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         let band = if eliminated.is_empty() { 0 } else { schur.kept_bandwidth() };
         // The solver's GPU is opened here when the route runs on it: the
         // supernodal factor, or conjugate gradients on the formed S.
-        let on_gpu = if iterative { !implicit } else { self.sn_take() };
+        let host_envelope = self.envelope_mode == EnvelopeMode::Always && self.ordering == SolveOrdering::Natural
+            && matches!(self.policy, SchurPolicy::Force);
+        let on_gpu = if iterative { !implicit } else { self.sn_take() && !host_envelope };
         if on_gpu && opened.is_none() {
             opened = self.open_gpu();
         }
-        // The device that factors it, as integrated or not; one that does
-        // not open is taken for a discrete one, and the solve reports it.
-        let device = if iterative { None } else { opened.map(|layout| layout.is_some_and(|gpu| gpu.integrated)) };
+        // Only a host envelope can proceed without a requested device.
+        // It is priced below. Keep the error if the envelope loses.
+        let device = match opened {
+            Some(Err(error)) if iterative || self.envelope_mode == EnvelopeMode::Never => return Err(error),
+            Some(Err(_)) => Some(false),
+            Some(Ok(ref gpu)) if !iterative => Some(gpu.layout().integrated),
+            _ => None,
+        };
         let (mut ord, mut ordered_by, pricing) = match reduced_ordering_for(self.ordering, device, schur.s.val_count(), schur.s.nrows(), band) {
             (ReducedOrdering::NestedDissection, ..) if iterative => (ordering_for(schur.s.val_count(), schur.s.nrows(), band), OrderedBy::Rule, DevicePricing::None),
             choice => choice,
@@ -9612,7 +9619,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             let cost = if self.sn_take() {
                 let cost = self.setup_whole_supernodal(
                     problem,
-                    ctx, params, grad, matrix, &partition, hsym, &eliminated,
+                    ctx, params, grad, matrix, &partition, hsym, &eliminated, opened,
                     declined_nd.map(|nd| nd.block_order().to_vec()), vb,
                 );
                 // The route setup writes a bare whole-system plan; the
@@ -9778,8 +9785,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             // With a GPU, conjugate gradients on the formed S run on the
             // device, on the reduction built below; the implicit route
             // stays on the CPU.
-            if let (false, Some(cg)) = (implicit, self.schur_solve.cg()) {
-                self.gpu.prepare_cg(cg, self.sn_num.mixed.is_some(), self.measure)?;
+            if let (false, Some(cg), Some(gpu)) = (implicit, self.schur_solve.cg(), opened) {
+                self.gpu.prepare_cg(gpu?, cg, self.sn_num.mixed.is_some(), self.measure)?;
             }
             // Under mixed precision the device forms and solves the reduced
             // system in f32; on the CPU there is no factor to keep in f32
@@ -9805,6 +9812,14 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 );
             }
         } else if self.envelope_active {
+            // Ordering can query a device before this host route wins.
+            if let Some(Err(error)) = opened {
+                match error {
+                    SolveFailureKind::Device(e) => warn!("gpu: {e}"),
+                    SolveFailureKind::Setup(e) => warn!("gpu: {e}"),
+                    other => return Err(other),
+                }
+            }
             // The envelope route ([`EnvelopeMode`]): factor S directly in block
             // form -- no scalar CSC, no faer symbolic analysis, fill confined
             // to the envelope. Distinct from the whole-system band route above,
@@ -9861,7 +9876,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 )
                 .map_err(|_| SetupError::SymbolicFactorization { reduced: true })?,
             };
-            self.prepare_factor(&sn, &schur.s)?;
+            self.prepare_factor(opened.transpose()?, &sn, &schur.s)?;
             if vb {
                 info!(
                     "schur: reduced system {} params ({:.0}% dense, half-bandwidth {}), \
@@ -10982,6 +10997,23 @@ pub(crate) fn solve_spd_band_f32(n: usize, kd: usize, band: &mut [f32], b: &mut 
 #[cfg(test)]
 mod tests {
     use super::{ordering_for, ReducedOrdering};
+
+    #[cfg(feature = "gpu-cpu")]
+    #[test]
+    fn a_failed_open_does_not_poison_a_shared_device() {
+        use super::{device_in, GpuDevice};
+        use arael_gpu::GpuError;
+        use std::sync::Arc;
+
+        let device = GpuDevice::cpu();
+        let other = device.clone();
+        let first = device_in(&device.cpu, || Err(GpuError::Unavailable("first open".into())));
+        assert!(matches!(first, Err(GpuError::Unavailable(reason)) if reason == "first open"));
+        assert!(other.cpu.lock().unwrap().is_none());
+        other.open().unwrap();
+        let cached = device_in(&device.cpu, || panic!("reopened the device")).unwrap();
+        assert!(Arc::ptr_eq(other.cpu.lock().unwrap().as_ref().unwrap(), &cached));
+    }
 
     #[test]
     fn wide_grouping_checks_cache_capacity_in_the_reduction_precision() {

@@ -772,6 +772,57 @@ fn a_runtime_not_compiled_in_is_unavailable() {
     }
 }
 
+/// An unavailable device fails at the first open on every GPU route. A
+/// route that only needs the host can still run with the same options.
+#[cfg(feature = "gpu-cpu")]
+#[test]
+fn gpu_open_failure_precedes_device_setup() {
+    use arael::simple_lm::{GpuBackend, GpuDevice, GpuWork, SchurGrouping, SolveFailureKind, SolveOrdering, SparseFaerOptions};
+
+    // The CPU device only has index zero.
+    let device = GpuDevice::shared(GpuBackend::Cpu, 7);
+    let reduced = SparseFaerOptions::default()
+        .with_gpu(Some(device.clone()))
+        .with_policy(SchurPolicy::Force)
+        .with_envelope_schur(EnvelopeMode::Never);
+    for opts in [
+        reduced.clone(),
+        reduced.clone().with_schur_grouping(SchurGrouping::Auto),
+        reduced.clone().with_policy(SchurPolicy::Never),
+        reduced.clone().with_policy(SchurPolicy::Auto { flop_margin: 0.0, obvious_flop_ratio: 0.0 }),
+        // The envelope decision can defer a device error. Check both
+        // a declined reduction and a reordered reduced factor.
+        reduced.clone().with_envelope_schur(EnvelopeMode::Auto)
+            .with_policy(SchurPolicy::Auto { flop_margin: 0.0, obvious_flop_ratio: 0.0 }),
+        reduced.clone().with_envelope_schur(EnvelopeMode::Auto).with_ordering(SolveOrdering::Amd),
+        reduced.clone().with_iterative_schur(Default::default()),
+    ] {
+        let mut solver = SparseFaer::from_options(&opts);
+        let mut world = build(0.1, 2);
+        let mut params = Vec::new();
+        RootProblem::serialize(&mut world, &mut params);
+        let err = lm_solve(&params, &mut solver, &mut world, &LmConfig::default()).err().expect("bad device index");
+        let SolveFailureKind::Device(failure) = err.kind else { panic!("unexpected failure: {:?}", err.kind) };
+        assert_eq!(failure.operation, "setup of the CPU device");
+        assert!(failure.message.contains("index 0 only, not 7"), "{failure}");
+        assert!(err.partial.is_none());
+        let mut after = Vec::new();
+        RootProblem::serialize(&mut world, &mut after);
+        assert_eq!(params, after);
+        assert_eq!(device.buffers_created(), 0);
+    }
+
+    for opts in [
+        reduced.clone().with_implicit_schur(Default::default()),
+        reduced.clone().with_block_supernodal(BlockSupernodalMode::Never),
+        reduced.with_envelope_schur(EnvelopeMode::Always).with_ordering(SolveOrdering::Natural),
+    ] {
+        let mut solver = SparseFaer::from_options(&opts);
+        assert!(solve(&mut solver, 2).1 < 1e-12);
+        assert_eq!(solver.gpu_report().unwrap().work, GpuWork::Unused);
+    }
+}
+
 /// Solvers built from clones of one `GpuDevice` share its device state:
 /// after the first solves, solving again (the whole system, then the
 /// reduced route of the same problem, then the whole system again) creates
