@@ -1284,7 +1284,7 @@
 //! | `min_iters` | `5` | the stopping rules do not apply before this many accepted steps |
 //! | `patience` | `3` | small steps in a row that stop the solve |
 //! | `initial_lambda` | `1e-4` | the damping the solve starts with; small is close to Gauss-Newton, large to gradient descent |
-//! | `lambda_floor` | `1e-12` (f32: its epsilon) | lambda never drops below this after an accepted step |
+//! | `lambda_floor` | `1e-12` (f32: its epsilon) | lambda never drops below this after an accepted step, nor below the epsilon of the scalar the solve factorizes in (f32's under `MixedPrecision`) |
 //! | `cost_threshold` | `0.0` | stop as soon as the cost is at or below this; `0.0` turns it off |
 //! | `gradient_tolerance` | `None` | stop when `max_i |g_i| / sqrt(H_ii)` is at or below this. The only test for a stationary point |
 //! | `parameter_tolerance` | `None` | stop when `|step| <= tol * (|x| + tol)`: the parameters stopped moving |

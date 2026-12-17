@@ -586,6 +586,73 @@ fn mixed_precision_without_refinement_and_off_the_block_route() {
     assert!(c < 1e-12);
 }
 
+/// Two parameters seen only as a sum, weighted by the square root of 2:
+/// their Hessian block is 4 * [[1, 1], [1, 1]] (to f32's precision),
+/// singular along a - b, as a free gauge is.
+#[arael::model]
+#[arael(constraint(hb, {
+    [(pair.a + pair.b - pair.c) * 1.4142135623730951]
+}))]
+struct Pair<T: arael::utils::Float> {
+    a: Param<T>,
+    b: Param<T>,
+    c: T,
+    hb: SelfBlock<Pair<T>, T>,
+}
+
+#[arael::model]
+#[arael(root)]
+struct Pairs {
+    pairs: refs::Vec<Pair<f64>>,
+}
+
+/// Solves the pair at a damping floor of 1e-8, as a free gauge takes in
+/// f64: the solve, the solver's factor epsilon, the failed factorizations
+/// and the least lambda attempted.
+fn solve_pair(mixed: Option<MixedPrecision>) -> (arael::simple_lm::LmResult<f64>, f64, usize, f64) {
+    use arael::simple_lm::LmSolver;
+    use std::{cell::Cell, ops::ControlFlow, rc::Rc};
+    let failed = Rc::new(Cell::new(0usize));
+    let least = Rc::new(Cell::new(f64::INFINITY));
+    let (f, l) = (failed.clone(), least.clone());
+    let observer = move |it: &arael::simple_lm::LmIter<'_, f64>| {
+        if it.factorization_failed {
+            f.set(f.get() + 1);
+        }
+        l.set(l.get().min(it.lambda));
+        ControlFlow::Continue(())
+    };
+    let cfg = LmConfig { initial_lambda: 1e-8, lambda_floor: 1e-8, observer: Some(Box::new(observer)), ..Default::default() };
+    let mut solver = SparseFaer::from_options(&arael::simple_lm::SparseFaerOptions::default()
+        .with_policy(SchurPolicy::Never)
+        .with_block_supernodal(BlockSupernodalMode::Always)
+        .with_mixed_precision(mixed));
+    let mut m = Pairs { pairs: refs::Vec::new() };
+    m.pairs.push(Pair { a: Param::new(0.0), b: Param::new(0.0), c: 1.0, hb: SelfBlock::new() });
+    let mut x = Vec::new();
+    RootProblem::serialize(&mut m, &mut x);
+    let r = lm_solve(&x, &mut solver, &mut m, &cfg).unwrap();
+    (r, solver.factor_epsilon(), failed.get(), least.get())
+}
+
+/// Under mixed precision the LM loop holds lambda at or above f32's
+/// epsilon: below it the damping `(1 + lambda) * diagonal` rounds away in
+/// the f32 factor, which then meets the singular direction and fails. In
+/// f64 the floor of 1e-8 stands.
+#[test]
+fn mixed_precision_holds_lambda_at_the_f32_factors_epsilon() {
+    let (r, eps, failed, least) = solve_pair(Some(MixedPrecision::default()));
+    assert_eq!(eps, f32::EPSILON as f64);
+    assert_eq!(failed, 0, "the f32 factor failed below its epsilon");
+    assert!(least >= f32::EPSILON as f64, "lambda {least} below f32's epsilon");
+    assert!(r.end_cost < 1e-20, "{}", r.end_cost);
+
+    let (r, eps, failed, least) = solve_pair(None);
+    assert_eq!(eps, f64::EPSILON);
+    assert_eq!((failed, least), (0, 1e-8));
+    assert!(r.end_cost < 1e-20, "{}", r.end_cost);
+}
+
 /// The GPUs compiled in (features `gpu-cuda`, `gpu-hip`, `gpu-cpu`), device 0, in f64
 /// wide values and, with `df32`, in df32 too.
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu"))]
