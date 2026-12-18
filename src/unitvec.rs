@@ -116,6 +116,10 @@ where
     /// then).
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let d = self.d.work();
         let u = d.x * d.x + d.y * d.y;
         let s2 = T::one() + u * c(0.25);
@@ -125,7 +129,7 @@ where
             -d.x / s2,
         );
         self.unit = self.rot * local;
-        if self.d.index() != u32::MAX {
+        if DERIVATIVES && self.d.index() != u32::MAX {
             let inv2 = T::one() / (s2 * s2);
             let half = c::<T>(0.5);
             let dlocal_dx = vect3::new(
@@ -213,8 +217,11 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.d, data);
-        self.__precompute_symbolic();
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         Model::update_self(&mut self.d);

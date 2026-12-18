@@ -219,6 +219,14 @@ pub trait Model {
     fn update_params<F: crate::utils::Float>(&mut self, _data: &[F]) {}
     fn update_self(&mut self) {}
 
+    /// Refresh working values for a generated sweep. Cost evaluation and
+    /// device packing can skip derivative caches. Hand-written models
+    /// keep their normal update unless they opt into the distinction.
+    #[doc(hidden)]
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
+        self.update_params(data);
+    }
+
     /// Scalar count of the type's parameters: the dimension of its blocks.
     const PARAM_COUNT: u32 = 0;
     /// Scalars this instance serializes: its parameters with `optimize`
@@ -585,9 +593,9 @@ use crate::matrix::matrix3;
 
 /// Euler angle parameter with a precomputed rotation matrix.
 ///
-/// Stores roll/pitch/yaw (x/y/z) as a `vect3<T>`. On each update the
-/// framework precomputes the full 3x3 rotation matrix and its derivative so
-/// that constraint code can reference them without redundant trig calls.
+/// Stores roll/pitch/yaw (x/y/z) as a `vect3<T>`. Each update computes the
+/// rotation matrix. The linearization shares its derivatives across all
+/// constraints reading the rotation.
 ///
 /// Convention: x = roll, y = pitch, z = yaw. Axes: x = forward, y = left,
 /// z = up. Rotation order: R = Rz(yaw) * Ry(pitch) * Rx(roll).
@@ -642,8 +650,13 @@ impl<T: crate::utils::Float> SimpleEulerAngleParam<T> {
     /// Precompute the rotation matrix and its derivative from current work value.
     #[doc(hidden)]
     pub fn __precompute(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (s, c) = self.work.sincos();
         self.rotation_matrix = matrix3::<T>::rotation_from_euler_angles_sincos(s, c);
+        if !DERIVATIVES { return; }
         // Pose rotation Jacobian: dR/d(value.k), read once per pose by the
         // constraint Jacobian instead of rebuilt from sincos per observation.
         self.rotation_matrix_deriv = matrix3::<T>::rotation_from_euler_angles_sincos_deriv(s, c);
@@ -717,10 +730,14 @@ impl<T: crate::utils::Float> Model for SimpleEulerAngleParam<T> where vect3<T>: 
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         if self.index != u32::MAX {
             let i = self.index as usize;
             self.work = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
         } else { self.work = self.value; }
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         self.work = self.value;
@@ -751,15 +768,13 @@ impl<T: crate::utils::Float> Model for SimpleEulerAngleParam<T> where vect3<T>: 
 /// Convention: x = roll, y = pitch, z = yaw. Axes: x = forward, y = left,
 /// z = up. Rotation order: R = Rz(yaw) * Ry(pitch) * Rx(roll).
 ///
-/// The composed rotation matrix and derived euler angles / sincos values are
-/// precomputed on each update for use in constraint expressions.
+/// The working Euler angles are derived from the composed matrix on demand.
 #[derive(Clone, Copy)]
 pub struct EulerAngleParam<T: crate::utils::Float> {
     /// Whether the solver moves this rotation.
     pub optimize: bool,
     /// The euler angles (roll, pitch, yaw): initial in, optimized out.
     pub value: vect3<T>,
-    work: vect3<T>,
     index: u32,
     #[doc(hidden)] pub ref_rotation: matrix3<T>,
     #[doc(hidden)] pub delta: vect3<T>,
@@ -776,7 +791,6 @@ impl<T: crate::utils::Float> Default for EulerAngleParam<T> {
         Self {
             optimize: true,
             value: vect3::<T>::default(),
-            work: vect3::<T>::default(),
             index: u32::MAX,
             ref_rotation: matrix3::<T>::identity(),
             delta: vect3::<T>::default(),
@@ -798,7 +812,7 @@ impl<T: crate::utils::Float> EulerAngleParam<T> {
         Self { optimize: false, value, ..Default::default() }
     }
     /// Return the current working-copy euler angles (derived from ref_rotation * delta).
-    pub fn work(&self) -> vect3<T> { self.work }
+    pub fn work(&self) -> vect3<T> { self.rotation_matrix.get_euler_angles() }
     /// Return this parameter's index into the flat parameter vector, or `u32::MAX` if fixed.
     pub fn index(&self) -> u32 { self.index }
     /// Write per-component indices into `out`, or `u32::MAX` if fixed.
@@ -810,12 +824,17 @@ impl<T: crate::utils::Float> EulerAngleParam<T> {
         self.ref_rotation = compose_reference(self.ref_rotation, self.delta);
         self.delta = vect3::<T>::default();
     }
-    /// Precompute composed rotation and work angles from current delta + ref_rotation.
+    /// Precompute the composed rotation and its derivatives.
     #[doc(hidden)]
     pub fn __precompute(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<T>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix = self.ref_rotation * dea_rot;
+        if !DERIVATIVES { return; }
         // Pose rotation Jacobian: the composed rotation is linear in the delta
         // rotation, so d(R_ref*R(d))/dd.k = R_ref * dR(d)/dd.k. Read once per
         // pose by the constraint Jacobian instead of composed per observation.
@@ -823,7 +842,6 @@ impl<T: crate::utils::Float> EulerAngleParam<T> {
         self.rotation_matrix_deriv = [self.ref_rotation * dea_rot_deriv[0],
                                       self.ref_rotation * dea_rot_deriv[1],
                                       self.ref_rotation * dea_rot_deriv[2]];
-        self.work = self.rotation_matrix.get_euler_angles();
     }
 }
 
@@ -898,10 +916,14 @@ impl<T: crate::utils::Float> Model for EulerAngleParam<T> where vect3<T>: ParamT
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         if self.index != u32::MAX {
             let i = self.index as usize;
             self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
         } else { self.delta = vect3::<T>::default(); }
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         self.ref_rotation = matrix3::<T>::rotation_from_euler_angles(self.value);
@@ -960,10 +982,10 @@ fn matrix_from_rows<T: crate::utils::Float>(m: [f64; 9]) -> matrix3<T> {
 /// body's `T`: the rotation an f32 model reads in `H` inside a `with_wide`
 /// scope of a constraint body.
 ///
-/// `value`, the reference rotation, the delta and the composed rotation are
-/// `H`; what a body reads outside a scope, `work`, `rotation_matrix` and the
-/// rotation Jacobian, is `T`, narrowed from the `H` composition once per
-/// update. Re-centering composes in `H`, so accepted steps accumulate
+/// `value`, the reference rotation, the delta and the composed rotation use
+/// `H`. The rotation matrix and its Jacobian are narrowed to `T` for the
+/// body. `work()` extracts angles in `H` and narrows them to `T` on demand.
+/// Re-centering composes in `H`, so accepted steps accumulate
 /// without `T` rounding. `H` is f64 by default and must be the root's wide
 /// scalar (`wide = <type>` on `#[arael(root, ...)]`, f64 when absent); the
 /// macro reports a mismatch. Same convention and parameterization as
@@ -992,7 +1014,6 @@ pub struct MixedEulerAngleParam<T: crate::utils::Float, H: crate::utils::Wide<T>
     pub optimize: bool,
     /// The euler angles (roll, pitch, yaw) in `H`: initial in, optimized out.
     pub value: vect3<H>,
-    work: vect3<T>,
     index: u32,
     #[doc(hidden)] pub ref_rotation: matrix3<H>,
     #[doc(hidden)] pub delta: vect3<H>,
@@ -1018,7 +1039,6 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Default for MixedEulerAng
         Self {
             optimize: true,
             value: vect3::<H>::default(),
-            work: vect3::<T>::default(),
             index: u32::MAX,
             ref_rotation: matrix3::<H>::identity(),
             delta: vect3::<H>::default(),
@@ -1041,7 +1061,7 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> MixedEulerAngleParam<T, H
         Self { optimize: false, value, ..Default::default() }
     }
     /// Return the current working-copy euler angles in `T` (from ref_rotation * delta).
-    pub fn work(&self) -> vect3<T> { self.work }
+    pub fn work(&self) -> vect3<T> { narrow_vect3(self.rotation_matrix_wide.get_euler_angles()) }
     /// Return this parameter's index into the flat parameter vector, or `u32::MAX` if fixed.
     pub fn index(&self) -> u32 { self.index }
     /// Write per-component indices into `out`, or `u32::MAX` if fixed.
@@ -1052,21 +1072,24 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> MixedEulerAngleParam<T, H
         self.ref_rotation = compose_reference(self.ref_rotation, self.delta);
         self.delta = vect3::<H>::default();
     }
-    /// Precompute the composed rotation, its `T` narrowing and Jacobian, and
-    /// the work angles from the current delta + ref_rotation.
+    /// Precompute the wide and narrow rotation matrices and the narrow Jacobian.
     #[doc(hidden)]
     pub fn __precompute(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<H>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix_wide = self.ref_rotation * dea_rot;
         self.rotation_matrix = narrow_matrix3(self.rotation_matrix_wide);
+        if !DERIVATIVES { return; }
         // d(R_ref*R(d))/dd.k = R_ref * dR(d)/dd.k, composed in H and
         // narrowed once per pose.
         let dea_rot_deriv = matrix3::<H>::rotation_from_euler_angles_sincos_deriv(s, c);
         self.rotation_matrix_deriv = [narrow_matrix3(self.ref_rotation * dea_rot_deriv[0]),
                                       narrow_matrix3(self.ref_rotation * dea_rot_deriv[1]),
                                       narrow_matrix3(self.ref_rotation * dea_rot_deriv[2])];
-        self.work = narrow_vect3(self.rotation_matrix_wide.get_euler_angles());
     }
 }
 
@@ -1143,10 +1166,14 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Model for MixedEulerAngle
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         if self.index != u32::MAX {
             let i = self.index as usize;
             self.delta = <vect3<H> as ParamType>::read_from(&data[i..i + 3]);
         } else { self.delta = vect3::<H>::default(); }
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         self.ref_rotation = matrix3::<H>::rotation_from_euler_angles(self.value);
@@ -1208,7 +1235,6 @@ pub struct QuaternionParam<T: crate::utils::Float> {
     /// Solver-internal reference orientation, kept as a unit quaternion;
     /// `advance` folds each accepted delta into it (renormalized).
     ref_value: crate::quatern::quatern<T>,
-    work: vect3<T>,
     index: u32,
     #[doc(hidden)] pub ref_rotation: matrix3<T>,
     #[doc(hidden)] pub delta: vect3<T>,
@@ -1225,7 +1251,6 @@ impl<T: crate::utils::Float> Default for QuaternionParam<T> {
             optimize: true,
             value: crate::quatern::quatern::<T>::identity(),
             ref_value: crate::quatern::quatern::<T>::identity(),
-            work: vect3::<T>::default(),
             index: u32::MAX,
             ref_rotation: matrix3::<T>::identity(),
             delta: vect3::<T>::default(),
@@ -1276,7 +1301,7 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
     /// The working orientation as euler angles (from `ref_rotation * R(delta)`).
     /// Named apart from the other params' `work()` because it is not the type
     /// of `value`.
-    pub fn work_euler_angles(&self) -> vect3<T> { self.work }
+    pub fn work_euler_angles(&self) -> vect3<T> { self.rotation_matrix.get_euler_angles() }
     /// Return this parameter's index into the flat parameter vector, or `u32::MAX` if fixed.
     pub fn index(&self) -> u32 { self.index }
     /// Write per-component indices into `out`, or `u32::MAX` if fixed.
@@ -1311,13 +1336,16 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
         let f = |v: T| v.to_f64().unwrap();
         [f(q.t), f(q.v.x), f(q.v.y), f(q.v.z)]
     }
-    /// Precompute the composed rotation R_ref * R(delta) and derived euler
-    /// angles from the current delta + ref_rotation, where R(delta) is the
-    /// small-angle retraction of the rotation-vector delta.
+    /// Precompute the composed rotation R_ref * R(delta) and its Jacobian.
     #[doc(hidden)]
     pub fn __precompute(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let dea_rot = matrix3::<T>::from_rotation_vector_small(self.delta);
         self.rotation_matrix = self.ref_rotation * dea_rot;
+        if !DERIVATIVES { return; }
         // Compose the retraction's Jacobian with the reference: the composed
         // rotation is linear in the retraction, so d(R_ref*R(d))/dd.k =
         // R_ref * dR(d)/dd.k. Read once per pose by the constraint Jacobian.
@@ -1325,7 +1353,6 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
         self.rotation_matrix_deriv = [self.ref_rotation * d[0],
                                       self.ref_rotation * d[1],
                                       self.ref_rotation * d[2]];
-        self.work = self.rotation_matrix.get_euler_angles();
     }
 }
 
@@ -1405,10 +1432,14 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         if self.index != u32::MAX {
             let i = self.index as usize;
             self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
         } else { self.delta = vect3::<T>::default(); }
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         self.ref_value = Self::reference(self.value);
@@ -1496,7 +1527,10 @@ macro_rules! impl_model_collection {
                 for item in self.$iter_mut() { item.deserialize_params(data); }
             }
             fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-                for item in self.$iter_mut() { item.update_params(data); }
+                self.__update_params::<F, true>(data);
+            }
+            fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
+                for item in self.$iter_mut() { item.__update_params::<F, DERIVATIVES>(data); }
             }
             fn update_self(&mut self) {
                 for item in self.$iter_mut() { item.update_self(); }
@@ -1533,7 +1567,10 @@ impl<T: Model> Model for crate::refs::Arena<T> {
         for item in self.iter_mut() { item.deserialize_params(data); }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        for item in self.iter_mut() { item.update_params(data); }
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
+        for item in self.iter_mut() { item.__update_params::<F, DERIVATIVES>(data); }
     }
     fn update_self(&mut self) {
         for item in self.iter_mut() { item.update_self(); }
@@ -1563,7 +1600,10 @@ impl<T: Model> Model for Option<T> {
         if let Some(inner) = self { inner.deserialize_params(data); }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        if let Some(inner) = self { inner.update_params(data); }
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
+        if let Some(inner) = self { inner.__update_params::<F, DERIVATIVES>(data); }
     }
     fn update_self(&mut self) {
         if let Some(inner) = self { inner.update_self(); }

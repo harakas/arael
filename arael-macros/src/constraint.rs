@@ -10197,6 +10197,10 @@ pub fn generate_root_methods(
     // trait's width parameter is inferred from `params`.
     let extended_update_call =
         quote! { arael::model::ExtendedModel::extended_update(self, params); };
+    // Extended hooks can read derivative caches even in the cost pass.
+    let update_values = quote! {
+        arael::model::Model::__update_params::<_, #custom>(self, params);
+    };
     // The accumulator is the root type in the entry points and the cost
     // accumulator's type in calc_cost.
     let extended_cost_call =
@@ -10585,7 +10589,7 @@ pub fn generate_root_methods(
                 use arael::utils::{Float as _, SelectIndex as _};
                 let __clock = arael::store::Clock::new(__tm.on);
                 let __t = __clock.start();
-                arael::model::Model::update_params(self, params);
+                #update_values
                 #extended_update_call
                 __tm.cost_update += __clock.stop(__t);
                 let __par = __stores.len() > 1;
@@ -10717,7 +10721,7 @@ pub fn generate_root_methods(
                     // cost pass (rho(s) under a loss) shadowed into its
                     // label's slot, so the table sums to calc_cost.
                     use arael::utils::{Float as _, SelectIndex as _};
-                    arael::model::Model::update_params(self, params);
+                    #update_values
                     #ext_update
                     #[allow(unused_variables)]
                     let __self_ref = &*self;
@@ -10956,7 +10960,7 @@ pub fn generate_root_methods(
                 #device_why
             }
             fn update_params(&mut self, params: &[#prec_type]) {
-                arael::model::Model::update_params(self, params);
+                #update_values
                 #extended_update_call
             }
             #device_accessor
