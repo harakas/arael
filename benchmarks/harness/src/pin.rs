@@ -9,7 +9,8 @@
 // BENCH_THREADS is the one knob: it sizes the pinned core count, every thread
 // pool's cap, AND arael's LmConfig::num_threads. Default 1, which is the
 // single-core comparison every committed number was measured under. 0 means every
-// core. BENCH_PIN=0 keeps the caps and drops the pin.
+// core. BENCH_PIN=0 keeps the caps and drops the pin. Idle library threads are
+// told to sleep (NO_SPIN), so no system's workers spin on the pinned cores.
 
 /// Threads -- and cores -- every system gets. 1 by default; 0 means every core.
 ///
@@ -39,8 +40,9 @@ fn pin_from(value: Option<&str>) -> bool {
 }
 
 /// Pin this process (and everything it spawns) to `BENCH_THREADS` cores, and hold
-/// every thread pool to the same number. Exports BENCH_CORE for the subprocess
-/// assert. Under BENCH_PIN=0 the caps still apply and the mask is the inherited one.
+/// every thread pool to the same number, with idle threads sleeping ([`NO_SPIN`]).
+/// Exports BENCH_CORE for the subprocess assert. Under BENCH_PIN=0 the caps and
+/// the no-spin settings still apply and the mask is the inherited one.
 pub fn enforce_cores() {
     let total = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let n = match threads() {
@@ -63,6 +65,13 @@ pub fn enforce_cores() {
         "NUMEXPR_NUM_THREADS",
     ] {
         std::env::set_var(var, n.to_string());
+    }
+
+    // Idle library threads sleep, every system's alike: a worker that spins
+    // takes a pinned core from a thread with work. A value already in the
+    // environment stays.
+    for (var, value) in unset_no_spin(|name| std::env::var_os(name).is_some()) {
+        std::env::set_var(var, value);
     }
 
     // The LAST n cores: core 0 preferentially receives timer ticks and IRQs, so a
@@ -110,6 +119,17 @@ pub fn cpus_allowed() -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+/// The settings that put idle library threads to sleep instead of spinning:
+/// OpenMP's (Ceres's CHOLMOD) and OpenBLAS's pthread workers (`2^4` cycles of
+/// spinning, the least it takes). Pinned to eight cores with them spinning,
+/// Ceres runs its iteration 2 to 3 times slower.
+pub const NO_SPIN: [(&str, &str); 2] = [("OMP_WAIT_POLICY", "passive"), ("OPENBLAS_THREAD_TIMEOUT", "4")];
+
+/// The [`NO_SPIN`] settings whose variable is not `set`.
+fn unset_no_spin(set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    NO_SPIN.into_iter().filter(|(var, _)| !set(var)).collect()
+}
+
 /// The last `n` of the `allowed` cores (ascending), all of them when there
 /// are fewer.
 fn last_cores(allowed: &[usize], n: usize) -> &[usize] {
@@ -118,7 +138,16 @@ fn last_cores(allowed: &[usize], n: usize) -> &[usize] {
 
 #[cfg(test)]
 mod tests {
-    use super::{last_cores, pin_from};
+    use super::{last_cores, pin_from, unset_no_spin, NO_SPIN};
+
+    /// Every no-spin setting is made unless its variable is already set:
+    /// a value given in the environment wins.
+    #[test]
+    fn the_no_spin_settings_keep_a_given_value() {
+        assert_eq!(unset_no_spin(|_| false), NO_SPIN.to_vec());
+        assert_eq!(unset_no_spin(|v| v == "OMP_WAIT_POLICY"), vec![("OPENBLAS_THREAD_TIMEOUT", "4")]);
+        assert!(unset_no_spin(|_| true).is_empty());
+    }
 
     /// The pinned cores are the last of the allowed set, not the last core
     /// numbers: under `taskset -c 7` the one core is 7.

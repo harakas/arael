@@ -49,10 +49,13 @@ impl Header {
         self.line("memory pass", format!("{} [BENCH_NO_MEM]", if crate::env::memory_pass() { "on" } else { "off" }))
     }
 
-    /// The `pinned to core` line ([`core_value`]).
+    /// The `pinned to core` line ([`core_value`]) and the `idle threads`
+    /// line ([`idle_value`]).
     pub fn core(self) -> Self {
         let core = std::env::var("BENCH_CORE").unwrap_or_else(|_| "?".to_string());
+        let idle = idle_value(|var| std::env::var(var).ok());
         self.line("pinned to core", core_value(&core, crate::pin::threads(), crate::pin::pinned()))
+            .line("idle threads", idle)
     }
 
     pub fn print(&self) {
@@ -73,6 +76,20 @@ fn core_value(core: &str, threads: usize, pinned: bool) -> String {
     } else {
         format!("no, BENCH_PIN=0 (cpus allowed {core}; every thread pool capped at {threads}) [BENCH_THREADS]")
     }
+}
+
+/// The idle threads line's value: each [`crate::pin::NO_SPIN`] variable as
+/// the run has it (`get`), and whether that is the no-spin setting.
+fn idle_value(get: impl Fn(&str) -> Option<String>) -> String {
+    let settings: Vec<String> = crate::pin::NO_SPIN
+        .iter()
+        .map(|(var, value)| match get(var) {
+            Some(v) if v == *value => format!("{var}={v}"),
+            Some(v) => format!("{var}={v} (not {value})"),
+            None => format!("{var} unset"),
+        })
+        .collect();
+    format!("{} [{}]", settings.join(", "), crate::pin::NO_SPIN.map(|(var, _)| var).join(", "))
 }
 
 /// The rounds line's value: how many interleaved rounds, how many
@@ -112,7 +129,23 @@ pub fn on_off(skipped: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{core_value, span_value};
+    use super::{core_value, idle_value, span_value};
+
+    /// The idle threads line names each variable's value, and marks one
+    /// given in the environment that is not the no-spin setting.
+    #[test]
+    fn the_idle_line_marks_a_spinning_setting() {
+        let set = |var: &str| Some(if var == "OMP_WAIT_POLICY" { "passive" } else { "4" }.to_string());
+        assert_eq!(
+            idle_value(set),
+            "OMP_WAIT_POLICY=passive, OPENBLAS_THREAD_TIMEOUT=4 [OMP_WAIT_POLICY, OPENBLAS_THREAD_TIMEOUT]"
+        );
+        let active = |var: &str| (var == "OMP_WAIT_POLICY").then(|| "active".to_string());
+        assert_eq!(
+            idle_value(active),
+            "OMP_WAIT_POLICY=active (not passive), OPENBLAS_THREAD_TIMEOUT unset [OMP_WAIT_POLICY, OPENBLAS_THREAD_TIMEOUT]"
+        );
+    }
 
     /// The span is named by the iterations it covers: the second alone, or
     /// the second up to the last one counted.

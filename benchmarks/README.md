@@ -47,6 +47,7 @@ message names the one to use; the list is `RENAMED` in
 | `ROUNDS` | interleaved rounds; each time is the minimum over them, full-iter their median | per benchmark |
 | `BENCH_THREADS` | threads for every system, and the number of cores the run is pinned to (the last ones); `0` is every core | 1 |
 | `BENCH_PIN` | `0`: keep the thread caps, do not pin | pinned |
+| `OMP_WAIT_POLICY`, `OPENBLAS_THREAD_TIMEOUT` | how idle OpenMP and OpenBLAS threads wait in the C++ runners ([threads and pinning](#threads-and-pinning)) | `passive`, `4`: they sleep |
 | `BENCH_SYSTEMS` | comma-separated patterns: only the rows whose label contains one run; a pattern ending in `$` must be the whole label. A filtered run validates only against what ran | every row |
 | `BENCH_MAX_ITERS` | every row's full solve stops after this many attempts; a diagnostic, not a table | unset |
 | `BENCH_SOLVE_ONLY` | `1`: each row runs its full solve alone, without the warmup and the probes | 0 |
@@ -79,12 +80,26 @@ message names the one to use; the list is `RENAMED` in
 | `ARAEL_BLOCK_SUPERNODAL_BATCH` | a ratio (`1.5`), or `0`/`off`: its update batching | arael's |
 | `ARAEL_BLOCK_SUPERNODAL_LEAN` | `1`: its memory-lean amalgamation | 0 |
 
-The thread caps of OpenBLAS and OpenMP must be in the environment before the
-process starts (OpenBLAS sizes its pool when its library loads):
+### Threads and pinning
 
-```sh
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1   # the same number as BENCH_THREADS
-```
+Every system gets `BENCH_THREADS` threads on the same cores. The benchmark
+pins itself to the last `BENCH_THREADS` cores it may run on and sets every
+thread pool's cap (`RAYON_NUM_THREADS`, `OMP_NUM_THREADS`,
+`OPENBLAS_NUM_THREADS` and the others in
+[harness/src/pin.rs](harness/src/pin.rs)). The C++ runners are child
+processes: they start with that environment and on those cores, and each
+run checks the cores a runner reports.
+
+Idle OpenMP and OpenBLAS threads sleep instead of spinning
+(`OMP_WAIT_POLICY=passive`, `OPENBLAS_THREAD_TIMEOUT=4`, set unless given).
+Spinning threads hold pinned cores that other threads need: pinned to eight
+cores with them, Ceres is 2 to 3 times slower.
+
+Threaded runs are pinned for the same reason single-threaded ones are.
+Unpinned, the scheduler places threads freely, and two of them can share one
+core's hyperthreads: eight-thread times then vary by 6 to 9% between runs.
+On a 16-core CPU with hyperthreads, eight threads are pinned to the last
+eight logical CPUs, one on each of eight cores.
 
 `TIMING=1` prints, under every arael solve (the warmup and the probes
 included): `[timing]` -- total, assembly, analysis, linear solve and cost

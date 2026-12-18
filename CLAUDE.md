@@ -44,5 +44,5 @@
  * arael-sketch: when modifying or adding features to gui, if possible create tests for them using the gui test harness.
  * When adding timing debug API make sure time is not queried when debug is disabled.
  * Threaded solves: no requirement for bit-exact result compared to single threaded. Also threaded solves are allowed to come to different results across tries (within floating point rounding). Same applies to GPU solves.
- * When benchmarking multithreaded apps, do not pin cpu-s. Many toolkits don't respond well to that. Single-threaded benches can pin.
+ * Benchmarks run pinned, threaded ones too, with library threads that sleep instead of spinning (benchmarks/README.md, "Threads and pinning").
  * Run only one application or test at a time on an AMD integrated GPU. This includes tests within the same process.
