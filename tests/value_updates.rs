@@ -39,6 +39,13 @@ struct Rotations {
     items: refs::Vec<Rotation>,
 }
 
+/// The first cost of a root type, taken before a test marks derivative
+/// storage. Under `ARAEL_DEVICE_CHECK` that call also assembles the root
+/// on the host and on the device, which fills the storage.
+fn take_device_check<P: LmProblem<f64>>(m: &mut P, x: &[f64]) {
+    m.calc_cost(x);
+}
+
 fn samples(r: &Rotation) -> [f64; 4] {
     [
         r.simple.rotation_matrix_deriv[2][1][0],
@@ -54,6 +61,7 @@ fn trial_cost_and_device_packing_skip_rotation_jacobians() {
     m.items.push(Rotation::default());
     let mut x = Vec::new();
     m.serialize(&mut x);
+    take_device_check(&mut m, &x);
     let r = &mut m.items[0usize];
     r.simple.rotation_matrix_deriv[2][1][0] = f64::NAN;
     r.euler.rotation_matrix_deriv[0][2][1] = f64::NAN;
@@ -130,6 +138,7 @@ fn value_sweeps_preserve_scale_and_partial_freezes() {
         m.dir.optimize = translation;
         let mut x = Vec::new();
         m.serialize(&mut x);
+        take_device_check(&mut m, &x);
         for v in &mut x { *v += 0.1; }
         m.pose.rotation_matrix_dw[0][0][0] = f64::NAN;
         m.pose.translation_dd[0].x = f64::NAN;
