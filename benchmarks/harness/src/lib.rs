@@ -13,6 +13,7 @@
 // which systems to run. Everything else lives here.
 
 pub mod arael;
+pub mod ceres;
 pub mod cov;
 pub mod env;
 pub mod external;

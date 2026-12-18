@@ -179,6 +179,7 @@ static bench::Result solve(const std::vector<PoseIn>& poses_in, const std::vecto
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 3) { fprintf(stderr, "usage: %s <g2o> <poses_out>\n", argv[0]); return 1; }
     std::vector<PoseIn> poses;
     std::vector<EdgeIn> edges;

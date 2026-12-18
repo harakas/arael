@@ -64,7 +64,7 @@ fn run_gtsam(python: &str, ds_path: &str, kind: &str, weighted: bool, n_poses: u
 }
 
 fn run_ceres(ds_path: &str, weighted: bool, n_poses: usize) -> bench_harness::table::Row<Vec<PoseIn>> {
-    let mut cmd = std::process::Command::new("cpp/build/ceres_bench");
+    let mut cmd = std::process::Command::new(bench_harness::ceres::runner("ceres_bench"));
     cmd.args([ds_path, "/tmp/ceres_poses.txt", if weighted { "info" } else { "unit" }]);
     run_external(cmd, "/tmp/ceres_poses.txt", n_poses)
 }
@@ -193,7 +193,7 @@ fn run_dataset3(name: &str, path: &str, rounds: usize) {
     let initial_cost = g2o3::reference_cost3(&ds, &ds.poses);
     println!("initial reference cost: {:.3}", initial_cost);
 
-    let cpp3_available = std::path::Path::new("cpp/build/ceres_bench3").exists()
+    let cpp3_available = std::path::Path::new(&bench_harness::ceres::runner("ceres_bench3")).exists()
         && std::path::Path::new("cpp/build/g2o_bench3").exists();
     if !cpp3_available {
         eprintln!("WARNING: cpp/build 3D runners missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping those rows");
@@ -258,7 +258,7 @@ fn run_dataset3(name: &str, path: &str, rounds: usize) {
             };
             if system_selected("ceres LM") {
                 let row = run_external3_checked(
-                    std::process::Command::new("cpp/build/ceres_bench3"),
+                    std::process::Command::new(bench_harness::ceres::runner("ceres_bench3")),
                     &[path, "/tmp/ceres3_poses.txt"], "/tmp/ceres3_poses.txt",
                     ds.poses.len(), Some("initial_cost"), &check);
                 t.record("ceres LM", row);
@@ -401,6 +401,7 @@ fn print_header(rounds: usize, only: &Option<String>) {
         .gpu()
         .verbose()
         .memory()
+        .ceres("ceres_bench")
         .core()
         .print();
 }
@@ -489,7 +490,7 @@ fn main() {
     if python.is_none() {
         eprintln!("WARNING: GTSAM python not found (set GTSAM_PYTHON); skipping GTSAM rows");
     }
-    let cpp_available = std::path::Path::new("cpp/build/ceres_bench").exists()
+    let cpp_available = std::path::Path::new(&bench_harness::ceres::runner("ceres_bench")).exists()
         && std::path::Path::new("cpp/build/g2o_bench").exists();
     if !cpp_available {
         eprintln!("WARNING: cpp/build runners missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping ceres/g2o rows");

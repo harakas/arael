@@ -198,6 +198,7 @@ static bench::Result solve(const Scene& scene, int max_iters,
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 3) { fprintf(stderr, "usage: %s <scene.txt> <solution_out>\n", argv[0]); return 1; }
     Scene scene = load(argv[1]);
 

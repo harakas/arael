@@ -77,6 +77,7 @@ fn print_header(scene: &Scene, cfg: &SceneConfig, rounds: usize, skip_tiny: bool
         .gpu()
         .verbose()
         .memory()
+        .ceres("ceres_loc")
         .core()
         .print();
 }
@@ -232,9 +233,10 @@ fn main() {
     // The C++ runners execute as subprocesses over an exported copy of the scene.
     let scene_path = "/tmp/loc_scene.txt";
     scene::write_scene(&scene, scene_path);
-    let ceres_ok = std::path::Path::new("cpp/build/ceres_loc").exists();
+    let ceres_loc = bench_harness::ceres::runner("ceres_loc");
+    let ceres_ok = std::path::Path::new(&ceres_loc).exists();
     if !ceres_ok {
-        eprintln!("WARNING: cpp/build/ceres_loc missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
+        eprintln!("WARNING: {ceres_loc} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
     let symforce_ok = std::path::Path::new("cpp/build/symforce_loc").exists();
     if !symforce_ok {
@@ -350,7 +352,7 @@ fn run_ext(mut cmd: std::process::Command, args: &[&str], sol_out: &str, n_poses
 
 fn run_ceres(scene_path: &str, linsolver: &str, n_poses: usize) -> Ext {
     let sol_out = "/tmp/loc_ceres_sol.txt";
-    run_ext(std::process::Command::new("cpp/build/ceres_loc"),
+    run_ext(std::process::Command::new(bench_harness::ceres::runner("ceres_loc")),
         &[scene_path, sol_out, linsolver], sol_out, n_poses)
 }
 
@@ -385,7 +387,8 @@ fn cov_benchmark(scene: &Scene) {
     // BENCH_SYSTEMS selects the comparison systems here as in the solve table.
     let wanted = bench_harness::env::wants;
     let built = |bin: &str| std::path::Path::new(&format!("cpp/build/{bin}")).exists();
-    let ceres = wanted("ceres") && built("ceres_loc");
+    let ceres_loc = bench_harness::ceres::runner("ceres_loc");
+    let ceres = wanted("ceres") && std::path::Path::new(&ceres_loc).exists();
     let gtsam = wanted("gtsam") && built("gtsam_loc");
     let g2o = wanted("g2o") && built("g2o_loc");
     let scene_path = "/tmp/loc_scene.txt";
@@ -396,14 +399,17 @@ fn cov_benchmark(scene: &Scene) {
     println!("`1 (last)` is the last pose, the localization query; other columns spread N poses over the trajectory.");
     println!("TriDiagonal is a band forward/backward pass, no factorization; PerQuery, AllMarginals, Ceres and GTSAM factor cold; g2o reuses its solve factor (warm).");
     println!("cells: median ms (reps); budget {budget}s [COV_BUDGET_S]; - not covered; * over the {cap_s:.0}s cap [COV_CELL_CAP_S].");
-    for (row, name) in [("ceres", "ceres_loc"), ("gtsam", "gtsam_loc"), ("g2o", "g2o_loc")] {
+    if wanted("ceres") && !ceres {
+        eprintln!("WARNING: {ceres_loc} missing; skipping it");
+    }
+    for (row, name) in [("gtsam", "gtsam_loc"), ("g2o", "g2o_loc")] {
         if wanted(row) && !built(name) {
             eprintln!("WARNING: cpp/build/{name} missing; skipping it");
         }
     }
 
     let ar = arael_runner::cov_bench(scene, budget, cap);
-    let cc = ceres.then(|| run_cov_cpp(std::process::Command::new("cpp/build/ceres_loc"), &[scene_path, "cov"]));
+    let cc = ceres.then(|| run_cov_cpp(std::process::Command::new(&ceres_loc), &[scene_path, "cov"]));
     let gc = gtsam.then(|| run_cov_cpp(std::process::Command::new("cpp/build/gtsam_loc"), &[scene_path, "cov"]));
     let g2 = g2o.then(|| run_cov_cpp(std::process::Command::new("cpp/build/g2o_loc"), &[scene_path, "cov"]));
 

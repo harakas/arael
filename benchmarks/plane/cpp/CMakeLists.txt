@@ -25,6 +25,9 @@ endif()
 find_package(Ceres REQUIRED)
 add_executable(ceres_plane ceres_plane.cpp)
 target_link_libraries(ceres_plane Ceres::ceres Eigen3::Eigen)
+# RPATH, not RUNPATH: a Ceres found elsewhere (-DCeres_DIR) stays the one
+# loaded when LD_LIBRARY_PATH lists the system's (the CUDA runs set it).
+target_link_options(ceres_plane PRIVATE "LINKER:--disable-new-dtags")
 
 # GTSAM runner: custom NoiseModelFactorN factors with analytic Jacobians.
 # The Ubuntu libgtsam-dev CMake config is broken (its exports reference a

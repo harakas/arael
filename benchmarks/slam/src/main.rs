@@ -54,6 +54,7 @@ fn print_header(problem: &arael_runner::Problem, cfg: &SceneConfig, rounds: usiz
             arael_cfg.abs_precision, arael_cfg.rel_precision,
             arael_cfg.patience, arael_cfg.min_iters))
         .line("arael grouping", bench_harness::arael::grouping_value())
+        .ceres("ceres_slam")
         .gpu()
         .verbose()
         .memory()
@@ -132,13 +133,13 @@ fn main() {
     }
     let cfg = config();
     let rounds = bench_harness::env::rounds(3);
-    // Ceres calls it SPARSE_NORMAL_CHOLESKY; the table says what it is.
-    fn ceres_label(solver: &str) -> String {
-        let short = solver.strip_prefix("sparse_normal_").map_or(solver, |_| "sparse_cholesky");
-        format!("ceres {}", short)
-    }
+    // The default adds sparse_normal_cholesky_cuda, the factorization on the
+    // GPU, when the Ceres build has it.
     let ceres_solvers: Vec<String> = std::env::var("CERES_SOLVERS")
-        .unwrap_or_else(|_| "sparse_normal_cholesky,sparse_schur,iterative_schur".into())
+        .unwrap_or_else(|_| {
+            let cuda = if bench_harness::ceres::cuda_rows("ceres_slam") { ",sparse_normal_cholesky_cuda" } else { "" };
+            format!("sparse_normal_cholesky,sparse_schur,iterative_schur{cuda}")
+        })
         .split(',').map(|s| s.to_string()).collect();
     // tiny-solver is off by default (RUN_TINY=1 brings it back): it is an order
     // of magnitude slower than the field and only compresses the scale the other
@@ -203,9 +204,10 @@ fn main() {
     // Ceres runs as a subprocess over an exported copy of the scene.
     let scene_path = "/tmp/slam_scene.txt";
     scene::write_scene(&scene, scene_path);
-    let ceres_ok = std::path::Path::new("cpp/build/ceres_slam").exists();
+    let ceres_slam = bench_harness::ceres::runner("ceres_slam");
+    let ceres_ok = std::path::Path::new(&ceres_slam).exists();
     if !ceres_ok {
-        eprintln!("WARNING: cpp/build/ceres_slam missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
+        eprintln!("WARNING: {ceres_slam} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
     // Peaks reported by subprocess solvers (Ceres, SymForce, g2o), keyed by
     // row label; they measure their own VmHWM, so no re-solve is needed.
@@ -330,9 +332,17 @@ fn run_ext(mut cmd: std::process::Command, args: &[&str], sol_out: &str,
     }
 }
 
+/// The table label of the Ceres solver `solver`. Ceres calls it
+/// SPARSE_NORMAL_CHOLESKY; the table says what it is: sparse_cholesky.
+fn ceres_label(solver: &str) -> String {
+    let (base, cuda) = solver.strip_suffix("_cuda").map_or((solver, ""), |b| (b, "_cuda"));
+    let short = base.strip_prefix("sparse_normal_").map_or(base, |_| "sparse_cholesky");
+    bench_harness::ceres::label(&format!("{short}{cuda}"))
+}
+
 fn run_ceres(scene_path: &str, linsolver: &str, n_poses: usize, n_landmarks: usize) -> Ext {
     let sol_out = "/tmp/slam_ceres_sol.txt";
-    run_ext(std::process::Command::new("cpp/build/ceres_slam"),
+    run_ext(std::process::Command::new(bench_harness::ceres::runner("ceres_slam")),
         &[scene_path, sol_out, linsolver], sol_out, n_poses, n_landmarks)
 }
 
@@ -369,7 +379,8 @@ fn cov_benchmark(scene: &Scene) {
     // comparison systems.
     let wanted = bench_harness::env::wants;
     let built = |bin: &str| std::path::Path::new(&format!("cpp/build/{bin}")).exists();
-    let ceres = wanted("ceres") && built("ceres_slam");
+    let ceres_slam = bench_harness::ceres::runner("ceres_slam");
+    let ceres = wanted("ceres") && std::path::Path::new(&ceres_slam).exists();
     let gtsam = wanted("gtsam") && built("gtsam_slam");
     let g2o = wanted("g2o") && built("g2o_slam");
     let scene_path = "/tmp/slam_scene.txt";
@@ -379,14 +390,17 @@ fn cov_benchmark(scene: &Scene) {
     println!("\ncovariance scaling: 6-DOF pose + 3-DOF landmark marginals.");
     println!("arael, Ceres and GTSAM build cold (factor + query); g2o reuses its solve factor (warm).");
     println!("cells: median ms (reps); budget {budget}s [COV_BUDGET_S]; - not covered; * over the {cap_s:.0}s cap [COV_CELL_CAP_S].");
-    for (row, bin) in [("ceres", "ceres_slam"), ("gtsam", "gtsam_slam"), ("g2o", "g2o_slam")] {
+    if wanted("ceres") && !ceres {
+        eprintln!("WARNING: {ceres_slam} missing; skipping it");
+    }
+    for (row, bin) in [("gtsam", "gtsam_slam"), ("g2o", "g2o_slam")] {
         if wanted(row) && !built(bin) {
             eprintln!("WARNING: cpp/build/{bin} missing; skipping it");
         }
     }
 
     let ar = arael_runner::cov_bench(scene, budget, cap);
-    let cc = ceres.then(|| run_cov_cpp(std::process::Command::new("cpp/build/ceres_slam"), &[scene_path, "cov"]));
+    let cc = ceres.then(|| run_cov_cpp(std::process::Command::new(&ceres_slam), &[scene_path, "cov"]));
     let gc = gtsam.then(|| run_cov_cpp(std::process::Command::new("cpp/build/gtsam_slam"), &[scene_path, "cov"]));
     let g2 = g2o.then(|| run_cov_cpp(std::process::Command::new("cpp/build/g2o_slam"), &[scene_path, "cov"]));
 
@@ -460,5 +474,19 @@ fn initial_solution(scene: &Scene) -> Solution {
             .map(|p| (arael::vect::vect3d::from(p.init_pos), arael::vect::vect3d::from(p.init_ea)))
             .collect(),
         landmarks: scene.landmarks_init.iter().map(|l| arael::vect::vect3d::from(*l)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ceres_label;
+
+    /// Ceres's SPARSE_NORMAL_CHOLESKY is labelled sparse_cholesky, on the
+    /// GPU too.
+    #[test]
+    fn ceres_labels_name_the_factorization() {
+        assert_eq!(ceres_label("sparse_normal_cholesky"), "ceres sparse_cholesky");
+        assert_eq!(ceres_label("sparse_normal_cholesky_cuda"), "ceres sparse_cholesky cuda");
+        assert_eq!(ceres_label("sparse_schur"), "ceres sparse_schur");
     }
 }

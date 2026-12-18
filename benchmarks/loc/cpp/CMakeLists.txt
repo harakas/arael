@@ -8,6 +8,9 @@ endif()
 find_package(Ceres REQUIRED)
 add_executable(ceres_loc ceres_loc.cpp)
 target_link_libraries(ceres_loc Ceres::ceres)
+# RPATH, not RUNPATH: a Ceres found elsewhere (-DCeres_DIR) stays the one
+# loaded when LD_LIBRARY_PATH lists the system's (the CUDA runs set it).
+target_link_options(ceres_loc PRIVATE "LINKER:--disable-new-dtags")
 
 # g2o runner: custom pose vertex + drift/tilt/bearing/odometry edges with
 # analytic Jacobians. Skipped without g2o, so the other runners build on a

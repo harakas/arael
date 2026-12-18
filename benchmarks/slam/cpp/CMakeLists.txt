@@ -8,6 +8,9 @@ endif()
 find_package(Ceres REQUIRED)
 add_executable(ceres_slam ceres_slam.cpp)
 target_link_libraries(ceres_slam Ceres::ceres)
+# RPATH, not RUNPATH: a Ceres found elsewhere (-DCeres_DIR) stays the one
+# loaded when LD_LIBRARY_PATH lists the system's (the CUDA runs set it).
+target_link_options(ceres_slam PRIVATE "LINKER:--disable-new-dtags")
 
 # g2o runner: custom vertices + six custom edges with analytic Jacobians.
 # Skipped without g2o, so the other runners build on a machine that lacks it.

@@ -5,8 +5,8 @@
 // linear solver -- Ceres's tuned configuration for exactly these
 // problems. Protocol:
 //   ceres_bal <problem.txt> <params_out> [dense_schur|sparse_schur|
-//             iterative_schur|sparse_normal_cholesky]
-// prints the shared benchmark protocol line (see ../../cpp/bench.h);
+//             iterative_schur|sparse_normal_cholesky][_cuda]
+// (_cuda: the sparse factorization on the GPU, CUDA_SPARSE) prints the shared benchmark protocol line (see ../../cpp/bench.h);
 // params_out carries one camera per line (9 values) followed by one
 // point per line (3 values).
 
@@ -75,7 +75,7 @@ struct SnavelyReprojectionError {
     double ox, oy;
 };
 
-static bench::Result solve(Bal b, ceres::LinearSolverType linsolver, int max_iters,
+static bench::Result solve(Bal b, ceres::LinearSolverType linsolver, bool cuda, int max_iters,
                            std::vector<double>* cams_out, std::vector<double>* points_out) {
     ceres::Problem problem;
     for (int i = 0; i < b.n_obs; i++) {
@@ -101,10 +101,15 @@ static bench::Result solve(Bal b, ceres::LinearSolverType linsolver, int max_ite
     // the usual env override.
     options.function_tolerance = 1e-5;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
+    if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
+    bench::check_options(options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
+    // CERES_REPORT=1 (the harness sets it under TIMING): Ceres's full report
+    // on stderr.
+    if (getenv("CERES_REPORT")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
 
     if (cams_out) *cams_out = b.cameras;
     if (points_out) *points_out = b.points;
@@ -265,6 +270,7 @@ static int cov_mode(Bal b, ceres::LinearSolverType linsolver, const std::string&
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 3) { fprintf(stderr, "usage: %s <problem.txt> <params_out|cov> [linsolver] [cov_algo]\n", argv[0]); return 1; }
     Bal b = load(argv[1]);
 
@@ -282,8 +288,10 @@ int main(int argc, char** argv) {
     }
 
     ceres::LinearSolverType linsolver = ceres::DENSE_SCHUR;
+    bool cuda = false;
     if (argc > 3) {
         std::string s = argv[3];
+        cuda = bench::strip_cuda(&s);
         if (s == "sparse_schur") linsolver = ceres::SPARSE_SCHUR;
         else if (s == "iterative_schur") linsolver = ceres::ITERATIVE_SCHUR;
         else if (s == "sparse_normal_cholesky") linsolver = ceres::SPARSE_NORMAL_CHOLESKY;
@@ -292,8 +300,8 @@ int main(int argc, char** argv) {
 
     std::vector<double> cams, points;
     bench::report(
-        [&](int n) { return solve(b, linsolver, n, nullptr, nullptr); },
-        [&]() { return solve(b, linsolver, bench::full_iters(100), &cams, &points); });
+        [&](int n) { return solve(b, linsolver, cuda, n, nullptr, nullptr); },
+        [&]() { return solve(b, linsolver, cuda, bench::full_iters(100), &cams, &points); });
 
     std::ofstream out(argv[2]);
     out.precision(17);

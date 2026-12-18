@@ -62,6 +62,7 @@ fn print_header(raw: &RawScene, rounds: usize) {
         .gpu()
         .verbose()
         .memory()
+        .ceres("ceres_plane")
         .core()
         .print();
 }
@@ -172,9 +173,10 @@ fn main() {
     if !g2o_ok {
         eprintln!("WARNING: cpp/build/g2o_plane missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping g2o");
     }
-    let ceres_ok = std::path::Path::new("cpp/build/ceres_plane").exists();
+    let ceres_plane = bench_harness::ceres::runner("ceres_plane");
+    let ceres_ok = std::path::Path::new(&ceres_plane).exists();
     if !ceres_ok {
-        eprintln!("WARNING: cpp/build/ceres_plane missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
+        eprintln!("WARNING: {ceres_plane} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
     let gtsam_ok = std::path::Path::new("cpp/build/gtsam_plane").exists();
     if !gtsam_ok {
@@ -202,7 +204,7 @@ fn main() {
                 "/tmp/plane_g2o_sol.txt", raw.poses.len(), initial_cost));
         }
         if ceres_ok && want("ceres LM") {
-            t.record("ceres LM", run_ext("cpp/build/ceres_plane",
+            t.record("ceres LM", run_ext(&ceres_plane,
                 &[scene_path, "/tmp/plane_ceres_sol.txt"],
                 "/tmp/plane_ceres_sol.txt", raw.poses.len(), initial_cost));
         }

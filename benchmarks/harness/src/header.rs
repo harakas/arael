@@ -29,6 +29,14 @@ impl Header {
         self.line("systems", crate::env::systems_value())
     }
 
+    /// The `ceres` line ([`crate::ceres::header_value`]): the Ceres build of
+    /// the runner `name`.
+    pub fn ceres(self, name: &str) -> Self {
+        let runner = crate::ceres::runner(name);
+        let features = crate::ceres::features(&runner);
+        self.line("ceres", crate::ceres::header_value(&runner, features.as_ref()))
+    }
+
     /// The `arael gpu` and `arael f32 factor` lines
     /// ([`crate::arael::gpu_value`], [`crate::arael::f32_factor_value`]).
     pub fn gpu(self) -> Self {

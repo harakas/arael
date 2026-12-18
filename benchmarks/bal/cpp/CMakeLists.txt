@@ -8,6 +8,9 @@ endif()
 find_package(Ceres REQUIRED)
 add_executable(ceres_bal ceres_bal.cpp)
 target_link_libraries(ceres_bal Ceres::ceres)
+# RPATH, not RUNPATH: a Ceres found elsewhere (-DCeres_DIR) stays the one
+# loaded when LD_LIBRARY_PATH lists the system's (the CUDA runs set it).
+target_link_options(ceres_bal PRIVATE "LINKER:--disable-new-dtags")
 
 # Ubuntu's g2o package ships no cmake config; link the libraries directly.
 # Skipped without g2o, so the Ceres runner builds on a machine that lacks it.

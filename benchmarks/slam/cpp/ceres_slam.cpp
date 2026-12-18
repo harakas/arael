@@ -10,7 +10,8 @@
 // problem; no robust kernel), matching arael.
 //
 //   ceres_slam <scene.txt> <solution_out> [dense_schur|sparse_schur|
-//              sparse_normal_cholesky|iterative_schur]
+//              sparse_normal_cholesky|iterative_schur][_cuda]
+// (_cuda: the sparse factorization on the GPU, CUDA_SPARSE)
 // JSON {solve_ms, first_iter_ms, iterations, accepted, initial_cost,
 // peak_rss_kb, cpus_allowed} on stdout; solution_out carries one pose
 // per line (6 values) then one landmark per line (3 values).
@@ -216,7 +217,7 @@ static void build_problem(Scene& s, std::vector<double>& poses, std::vector<doub
     }
 }
 
-static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_iters,
+static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, bool cuda, int max_iters,
                        std::vector<double>* pose_out, std::vector<double>* lm_out) {
     std::vector<double> poses, lms;
     ceres::Problem problem;
@@ -240,6 +241,8 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     // CERES_VERBOSE=1: per-iteration progress (cost, |gradient|, |step|) and
     // the full report, which names the termination criterion and its tolerance.
     if (getenv("CERES_VERBOSE")) options.minimizer_progress_to_stdout = true;
+    if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
+    bench::check_options(options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
@@ -360,6 +363,7 @@ static void cov_mode(Scene& s) {
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 3) { fprintf(stderr, "usage: %s <scene.txt> <solution_out|cov> [linsolver]\n", argv[0]); return 1; }
     Scene s = load(argv[1]);
     if (std::string(argv[2]) == "cov") {
@@ -367,8 +371,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     ceres::LinearSolverType linsolver = ceres::SPARSE_NORMAL_CHOLESKY;
+    bool cuda = false;
     if (argc > 3) {
         std::string t = argv[3];
+        cuda = bench::strip_cuda(&t);
         if (t == "dense_schur") linsolver = ceres::DENSE_SCHUR;
         else if (t == "sparse_schur") linsolver = ceres::SPARSE_SCHUR;
         else if (t == "iterative_schur") linsolver = ceres::ITERATIVE_SCHUR;
@@ -377,8 +383,8 @@ int main(int argc, char** argv) {
 
     std::vector<double> poses, lms;
     bench::report(
-        [&](int n) { return solve(s, linsolver, n, nullptr, nullptr); },
-        [&]() { return solve(s, linsolver, 200, &poses, &lms); });
+        [&](int n) { return solve(s, linsolver, cuda, n, nullptr, nullptr); },
+        [&]() { return solve(s, linsolver, cuda, 200, &poses, &lms); });
 
     std::ofstream out(argv[2]);
     out.precision(17);

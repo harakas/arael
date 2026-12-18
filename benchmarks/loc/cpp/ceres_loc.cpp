@@ -321,6 +321,7 @@ static void cov_mode(Scene& s) {
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 3) { fprintf(stderr, "usage: %s <scene.txt> <solution_out|cov> [linsolver]\n", argv[0]); return 1; }
     Scene s = load(argv[1]);
     if (std::string(argv[2]) == "cov") {

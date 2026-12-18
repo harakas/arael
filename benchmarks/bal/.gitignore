@@ -1,5 +1,6 @@
 /target
 /target-trace
 /cpp/build
+/cpp/build-cuda
 /datasets/*.txt
 !/datasets/problem-49-7776-pre.txt

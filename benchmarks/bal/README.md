@@ -14,7 +14,9 @@ the reference cost, asserted at the initial estimate like the others.
 A second g2o row solves that reduced system with block-Jacobi
 preconditioned conjugate gradient instead of factorizing it -- the
 configuration Ceres calls `iterative_schur`. `BAL_PCG_ITERS` and
-`BAL_PCG_TOLS` make one row per inner-solve setting.
+`BAL_PCG_TOLS` make one row per inner-solve setting. With a Ceres built
+with CUDA, `ceres sparse_schur cuda` factors the reduced camera system on
+the GPU ([Ceres with CUDA](../README.md#ceres-with-cuda)).
 
 It runs on the shared [benchmarks/harness](../harness) -- the same probes,
 timing rules, table and core pin as the other benchmarks;

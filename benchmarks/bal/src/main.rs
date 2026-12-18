@@ -165,6 +165,7 @@ fn print_header(rounds: usize, only: &Option<String>, probe: &Problem) {
         .line("arael termination", format!("abs {:e}, rel {:e}, patience {}, min_iters {}",
             cfg.abs_precision, cfg.rel_precision, cfg.patience, cfg.min_iters))
         .line("arael grouping", bench_harness::arael::grouping_value())
+        .ceres("ceres_bal")
         .gpu()
         .verbose()
         .memory()
@@ -202,13 +203,16 @@ fn mem_pass() -> bool {
 }
 
 /// Ceres's linear solvers for one dataset. dense_schur only while the camera
-/// count keeps the dense Schur complement small (Ceres's own guidance).
-fn ceres_linsolvers(b: &Bench) -> &'static [&'static str] {
-    if b.dense_schur {
-        &["dense_schur", "sparse_schur", "iterative_schur"]
-    } else {
-        &["sparse_schur", "iterative_schur"]
+/// count keeps the dense Schur complement small (Ceres's own guidance);
+/// sparse_schur_cuda, the reduced system factored on the GPU, when the Ceres
+/// build has it.
+fn ceres_linsolvers(b: &Bench) -> Vec<&'static str> {
+    let mut solvers = if b.dense_schur { vec!["dense_schur"] } else { vec![] };
+    solvers.extend(["sparse_schur", "iterative_schur"]);
+    if bench_harness::ceres::cuda_rows("ceres_bal") {
+        solvers.push("sparse_schur_cuda");
     }
+    solvers
 }
 
 fn bench_dir() -> std::path::PathBuf {
@@ -257,15 +261,16 @@ fn lambda_sweep(b: &Bench, ds: &Rc<Dataset>, lambdas: &[f64],
     // g2o's initial lambda), held to the same two iterations by BENCH_QUICK.
     let path = bench_dir().join(b.path);
     let path = path.to_str().unwrap();
-    if std::path::Path::new("cpp/build/ceres_bal").exists() {
+    let ceres_bal = bench_harness::ceres::runner("ceres_bal");
+    if std::path::Path::new(&ceres_bal).exists() {
         for linsolver in ceres_linsolvers(b) {
-            let label = format!("ceres {}", linsolver);
+            let label = bench_harness::ceres::label(linsolver);
             if !want(&label) {
                 continue;
             }
             for &radius0 in lambdas {
                 let params_out = format!("/tmp/ceres_bal_{}.txt", linsolver);
-                let mut cmd = std::process::Command::new("cpp/build/ceres_bal");
+                let mut cmd = std::process::Command::new(&ceres_bal);
                 cmd.env("BENCH_QUICK", "1").env("CERES_RADIUS0", format!("{:e}", radius0));
                 sweep_external(&label, radius0, cmd,
                     &[path, &params_out, linsolver], &params_out, ds);
@@ -370,9 +375,10 @@ fn main() {
         return;
     }
 
-    let ceres_ok = std::path::Path::new("cpp/build/ceres_bal").exists();
+    let ceres_bal = bench_harness::ceres::runner("ceres_bal");
+    let ceres_ok = std::path::Path::new(&ceres_bal).exists();
     if !ceres_ok {
-        eprintln!("WARNING: cpp/build/ceres_bal missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
+        eprintln!("WARNING: {ceres_bal} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
     let g2o_ok = std::path::Path::new("cpp/build/g2o_bal").exists();
     if !g2o_ok {
@@ -421,7 +427,7 @@ fn main() {
             }
             if ceres_ok {
                 for linsolver in ceres_linsolvers(b) {
-                    let label = format!("ceres {}", linsolver);
+                    let label = bench_harness::ceres::label(linsolver);
                     if !want(&label) {
                         continue;
                     }
@@ -430,7 +436,7 @@ fn main() {
                             check_initial(&label, e.initial_cost, initial_cost);
                             // iterative_schur is preconditioned CG, not a
                             // factorization.
-                            t.record(&label, e.row.inexact(*linsolver == "iterative_schur"));
+                            t.record(&label, e.row.inexact(linsolver == "iterative_schur"));
                         }
                         Err(why) => t.record_failure(&label, why),
                     }
@@ -509,7 +515,7 @@ fn run_ext(mut cmd: std::process::Command, args: &[&str], params_out: &str,
 
 fn run_ceres(path: &str, linsolver: &str, radius0: f64, ds: &Dataset) -> Result<Ext, String> {
     let params_out = format!("/tmp/ceres_bal_{}.txt", linsolver);
-    let mut cmd = std::process::Command::new("cpp/build/ceres_bal");
+    let mut cmd = std::process::Command::new(bench_harness::ceres::runner("ceres_bal"));
     // The dataset's radius, unless the caller set one -- their override wins.
     if std::env::var("CERES_RADIUS0").is_err() {
         cmd.env("CERES_RADIUS0", format!("{:e}", radius0));
@@ -587,7 +593,8 @@ fn cov_benchmark(selected: &[&Bench], bench_dir: &std::path::Path) {
     // that only wants arael's numbers does not spend the per-cell cap on the
     // comparison systems.
     let wanted = bench_harness::env::wants;
-    let ceres = wanted("ceres") && std::path::Path::new("cpp/build/ceres_bal").exists();
+    let ceres_bal = bench_harness::ceres::runner("ceres_bal");
+    let ceres = wanted("ceres") && std::path::Path::new(&ceres_bal).exists();
     let g2o = wanted("g2o") && std::path::Path::new("cpp/build/g2o_bal").exists();
     let budget = std::env::var("COV_BUDGET_S").unwrap_or_else(|_| "5".into());
     let cap_s = bench_harness::cov::cell_cap_s();
@@ -596,7 +603,7 @@ fn cov_benchmark(selected: &[&Bench], bench_dir: &std::path::Path) {
     println!("arael and Ceres build cold (assemble + factor + query); g2o reuses its solve factor (warm).");
     println!("cells: median ms (reps); budget {budget}s [COV_BUDGET_S]; - not covered; * over the {cap_s:.0}s cap [COV_CELL_CAP_S].");
     if wanted("ceres") && !ceres {
-        eprintln!("WARNING: cpp/build/ceres_bal missing; skipping Ceres");
+        eprintln!("WARNING: {ceres_bal} missing; skipping Ceres");
     }
     if wanted("g2o") && !g2o {
         eprintln!("WARNING: cpp/build/g2o_bal missing; skipping g2o");
@@ -614,7 +621,7 @@ fn cov_benchmark(selected: &[&Bench], bench_dir: &std::path::Path) {
         println!("\n=== {} : {} cameras, {} points ===", b.name, ds.cameras.len(), ds.points.len());
 
         let ar = arael_runner::cov_bench(&p);
-        let cc = ceres.then(|| run_cov_cpp(std::process::Command::new("cpp/build/ceres_bal"), &[path, "cov"]));
+        let cc = ceres.then(|| run_cov_cpp(std::process::Command::new(&ceres_bal), &[path, "cov"]));
         let gc = g2o.then(|| run_cov_cpp(std::process::Command::new("cpp/build/g2o_bal"), &[path, "cov"]));
 
         // Validation: camera[2] pose std dev, each system independently.

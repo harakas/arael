@@ -1,4 +1,5 @@
 /target
 /target-trace
 /cpp/build
+/cpp/build-cuda
 /hessian.png

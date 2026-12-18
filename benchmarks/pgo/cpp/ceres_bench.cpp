@@ -175,6 +175,7 @@ static bench::Result solve(std::vector<Pose> poses, const std::vector<Edge>& edg
 }
 
 int main(int argc, char** argv) {
+    if (bench::startup(argc, argv)) return 0;
     if (argc < 4) { fprintf(stderr, "usage: %s <g2o> <poses_out> <info|unit>\n", argv[0]); return 1; }
     bool unit = std::string(argv[3]) == "unit";
     std::vector<Pose> poses;

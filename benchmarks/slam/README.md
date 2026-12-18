@@ -215,7 +215,9 @@ Ceres runs three linear solvers: the two exact factorizations
 (`sparse_normal_cholesky`, `sparse_schur`) are the like-for-like per-step
 rows; `iterative_schur` is matrix-free preconditioned CG -- cheaper per
 step but inexact, and at near-Gauss-Newton damping it does not reach the
-validation gate here. g2o factorizes with CHOLMOD (GPL); arael ships the
+validation gate here. With a Ceres built with CUDA, a fourth row,
+`ceres sparse_cholesky cuda`, factors on the GPU
+([Ceres with CUDA](../README.md#ceres-with-cuda)). g2o factorizes with CHOLMOD (GPL); arael ships the
 permissive pure-Rust faer stack (CHOLMOD backends remain selectable via
 `SLAM_ARAEL_SOLVER` for the sparse-backend comparison below).
 
