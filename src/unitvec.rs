@@ -53,8 +53,8 @@ where
     /// current delta, refreshed by the update paths.
     pub unit: vect3<T>,
     /// Jacobian cache `[d(unit)/d(d.x), d(unit)/d(d.y)]`, read by constraint
-    /// Jacobians; refreshed with `unit` (skipped while the direction is
-    /// frozen).
+    /// Jacobians. An assembly and `update_self()` refresh it; a cost
+    /// evaluation does not. Not refreshed while the direction is frozen.
     pub unit_d: [vect3<T>; 2],
 }
 

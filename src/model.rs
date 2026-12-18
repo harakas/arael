@@ -216,7 +216,23 @@ impl<T: ParamType + std::fmt::Debug> std::fmt::Debug for Param<T> {
 pub trait Model {
     fn serialize_params<F: crate::utils::Float>(&mut self, _data: &mut std::vec::Vec<F>) {}
     fn deserialize_params<F: crate::utils::Float>(&mut self, _data: &[F]) {}
+    /// Set the working copies from the parameter vector `data`: the step
+    /// every cost evaluation and assembly starts with. The solver calls
+    /// it. After changing values by hand, call
+    /// [`update_self`](Self::update_self) instead.
     fn update_params<F: crate::utils::Float>(&mut self, _data: &[F]) {}
+    /// Set the working copies from the `value` fields and recompute what
+    /// derives from them: rotation matrices and their derivatives,
+    /// `compute` and `symbolic` fields. Call it after the values change,
+    /// by hand or through `deserialize` (a solve ends with one), and
+    /// before reading such a field.
+    ///
+    /// ```ignore
+    /// // `yaw` is declared `#[arael(compute = ea.z)]`
+    /// pose.ea.value.z = 0.25;
+    /// pose.update_self();
+    /// // pose.yaw is 0.25, pose.ea.work() the new angles
+    /// ```
     fn update_self(&mut self) {}
 
     /// Refresh working values for a generated sweep. Cost evaluation and

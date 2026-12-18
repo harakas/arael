@@ -75,6 +75,33 @@ let pos_drift = pose.pos - pose.pos_value;
 The drift measures how far the solver has pushed `pose.pos` away from
 the seed the caller provided.
 
+### Reading derived values -- `update_self()`
+
+`model.update_self()` sets every working copy from its `value` and
+recomputes what derives from it: `work()`, the rotation matrices and
+their derivatives (`UnitVecParam::unit_d`), `compute` and `symbolic`
+fields. Call it after the values change and before reading such a
+field. The values change when you assign to them and when
+`deserialize` writes a parameter vector back, which every solve ends
+with. `deserialize` does not make the call for you: the update walks
+the whole model, and a caller that only reads the values does not pay
+for it.
+
+```rust,ignore
+// `yaw` is declared `#[arael(compute = ea.z)]`
+model.solve_sparse(&config)?;
+model.update_self();
+let yaw = model.poses[k].yaw;
+
+model.poses[k].ea.value.z = 0.25;
+model.update_self();
+```
+
+Without the call such a field holds what the last cost evaluation or
+assembly left in it, which need not be the values the model has now.
+`Model::update_params` is the solver's side of this, the step every
+cost evaluation and assembly starts with.
+
 ## Parameter control
 
 Three ways to keep a parameter out of the solve:
