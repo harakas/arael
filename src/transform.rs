@@ -178,9 +178,14 @@ where
     /// that half of the step is frozen -- nothing reads it then).
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (w, d) = (self.w.work(), self.d.work());
         self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
         self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
+        if !DERIVATIVES { return; }
         if self.w.index() != u32::MAX {
             // The composed rotation is linear in the retraction, so
             // d(R_ref R(w))/dw.k = R_ref dR(w)/dw.k -- the same identity
@@ -291,9 +296,12 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.w, data);
         Model::update_params(&mut self.d, data);
-        self.__precompute_symbolic();
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         Model::update_self(&mut self.w);
@@ -687,10 +695,15 @@ where
     /// pose caches as in [`TransformParam`], plus the scale.
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
+        self.precompute::<true>();
+    }
+
+    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (w, d) = (self.w.work(), self.d.work());
         self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
         self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
         self.scale_factor = self.log_s.work().exp();
+        if !DERIVATIVES { return; }
         if self.w.index() != u32::MAX {
             let dr = matrix3::<T>::from_rotation_vector_small_deriv(w);
             self.rotation_matrix_dw = [self.ref_rotation * dr[0],
@@ -840,10 +853,13 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
+        self.__update_params::<F, true>(data);
+    }
+    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.w, data);
         Model::update_params(&mut self.d, data);
         Model::update_params(&mut self.log_s, data);
-        self.__precompute_symbolic();
+        self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
         Model::update_self(&mut self.w);

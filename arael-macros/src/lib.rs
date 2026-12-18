@@ -23,8 +23,7 @@
 //!   (fit generates its own LmProblem) and `#[arael(skip_self_block)]`
 //!   (bag-of-params structs whose params are written only by a parent's
 //!   ExtendedModel).
-//! - Generates the precompute calls that keep the rotation parameters'
-//!   matrices current.
+//! - Propagates value-only updates through the model for cost sweeps.
 //! - Generates the symbolic companion struct (`FooSym`) and `ModelSym` impl.
 //!
 //! ## `#[arael(root)]`
@@ -2293,21 +2292,10 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
         .find(|f| is_self_block_for(&f.ty, &name.to_string()).is_some())
         .and_then(|f| f.ident.clone());
 
-    // Detect euler angle param types and generate precompute calls
-    let mut euler_compute_stmts: Vec<TokenStream2> = Vec::new();
-    for field in fields {
-        if is_euler_angle_param_type(&field.ty).is_some() {
-            let ea_ident = field.ident.as_ref().unwrap();
-            euler_compute_stmts.push(quote! {
-                self.#ea_ident.__precompute();
-            });
-        }
-    }
-
     // Pass 2: classify fields and generate method bodies
     let mut serialize_stmts: Vec<TokenStream2> = Vec::new();
     let mut deserialize_stmts: Vec<TokenStream2> = Vec::new();
-    let mut update_phase1: Vec<TokenStream2> = Vec::new();
+    let mut update_fields = Vec::new();
     let mut update_self_phase1: Vec<TokenStream2> = Vec::new();
     let mut compute_stmts: Vec<TokenStream2> = Vec::new();
     let mut release_blocks_stmts: Vec<TokenStream2> = Vec::new();
@@ -2446,9 +2434,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 deserialize_stmts.push(quote! {
                     arael::model::Model::deserialize_params(&mut self.#ident, data);
                 });
-                update_phase1.push(quote! {
-                    arael::model::Model::update_params(&mut self.#ident, data);
-                });
+                update_fields.push(ident);
                 update_self_phase1.push(quote! {
                     arael::model::Model::update_self(&mut self.#ident);
                 });
@@ -2492,6 +2478,14 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
     }
+
+    // Compute expressions and component hooks can read a child's
+    // derivative cache. Preserve full updates for their inputs.
+    let derivatives = if compute_stmts.is_empty() && !is_component_struct {
+        quote! { __ARAEL_DERIVATIVES }
+    } else {
+        quote! { true }
+    };
 
     // Component lifecycle wrapping: seed the chart before the params are
     // read, write the user-facing value back after deserialize, and at the
@@ -2588,15 +2582,16 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 #precompute_deser
             }
             fn update_params<F: arael::utils::Float>(&mut self, data: &[F]) {
-                #(#update_phase1)*
+                arael::model::Model::__update_params::<F, true>(self, data);
+            }
+            fn __update_params<F: arael::utils::Float, const __ARAEL_DERIVATIVES: bool>(&mut self, data: &[F]) {
+                #(arael::model::Model::__update_params::<F, #derivatives>(&mut self.#update_fields, data);)*
                 #(#compute_stmts)*
-                #(#euler_compute_stmts)*
                 #precompute_call
             }
             fn update_self(&mut self) {
                 #(#update_self_phase1)*
                 #(#compute_stmts)*
-                #(#euler_compute_stmts)*
                 #precompute_call
             }
             fn advance_params<F: arael::utils::Float>(&mut self, params: &mut [F]) {
