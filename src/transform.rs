@@ -65,11 +65,96 @@
 //! have.
 
 use crate::matrix::matrix3;
+use crate::model::{Derivatives, derivatives::{self, Slot}};
 use crate::model::{Component, Model, Param, ParamType};
 use crate::quatern::quatern;
 use crate::twist::{carry, twist3};
 use crate::utils::Float;
 use crate::vect::vect3;
+
+// Both pose types use the same local rotation and translation step.
+macro_rules! pose_derivatives {
+    () => {
+        fn update_pose(&mut self) {
+            let (w, d) = (self.w.work(), self.d.work());
+            if derivatives::zero(w) && derivatives::zero(d) {
+                self.rotation_matrix = self.ref_rotation;
+                self.translation = self.ref_translation;
+            } else {
+                self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
+                self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
+            }
+        }
+
+        /// Derivatives of the working rotation matrix with respect to the rotation step.
+        #[doc(hidden)]
+        pub fn rotation_matrix_dw(&self) -> [matrix3<T>; 3] {
+            derivatives::rotation(self.ref_rotation, self.w.work())
+        }
+
+        /// Derivatives of the working translation with respect to the rotation step.
+        #[doc(hidden)]
+        pub fn translation_dw(&self) -> [vect3<T>; 3] {
+            let (w, d) = (self.w.work(), self.d.work());
+            let wxd = w % d;
+            std::array::from_fn(|k| {
+                let e = basis::<T>(k);
+                let t = (e % d) * cf::<T>(0.5)
+                    + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0);
+                self.ref_rotation * t
+            })
+        }
+
+        /// Derivatives of the working translation with respect to the translation step.
+        #[doc(hidden)]
+        pub fn translation_dd(&self) -> [vect3<T>; 3] {
+            let w = self.w.work();
+            if derivatives::zero(w) { return self.ref_rotation.transpose().rows; }
+            std::array::from_fn(|k| self.ref_rotation * carry(w, basis::<T>(k)))
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn __rotation_matrix_dw<'a>(&self, store: &'a Derivatives) -> &'a [matrix3<T>; 3] {
+            store.columns::<T>().rotation.get(self.rotation_slot)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn __translation_dw<'a>(&self, store: &'a Derivatives) -> &'a [vect3<T>; 3] {
+            store.columns::<T>().translation.get(self.dw_slot)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn __translation_dd<'a>(&self, store: &'a Derivatives) -> &'a [vect3<T>; 3] {
+            store.columns::<T>().translation.get(self.dd_slot)
+        }
+    };
+}
+
+macro_rules! linearize_pose {
+    () => {
+        fn __count_derivatives<F: Float>(&self, data: &[F], store: &mut Derivatives) {
+            let columns = store.columns_mut::<T>();
+            let rotate = self.w.index() != u32::MAX;
+            columns.rotation.count(rotate);
+            columns.translation.count(rotate && !derivatives::zero(self.d.at(data)));
+            columns.translation.count(self.d.index() != u32::MAX);
+        }
+        fn __linearize<F: Float>(&mut self, data: &[F], store: &mut Derivatives) {
+            self.update_params(data);
+            let columns = store.columns_mut::<T>();
+            let rotate = self.w.index() != u32::MAX;
+            self.rotation_slot = columns.rotation.push(rotate, || self.rotation_matrix_dw());
+            // Every term in d(carry)/dw contains d. At the usual step
+            // origin all poses can read the same zero row.
+            let coupled = rotate && !derivatives::zero(self.d.work());
+            self.dw_slot = columns.translation.push(coupled, || self.translation_dw());
+            self.dd_slot = columns.translation.push(self.d.index() != u32::MAX, || self.translation_dd());
+        }
+    };
+}
 
 /// A pose with a coupled 6-DOF step. See the module docs.
 #[derive(Clone)]
@@ -93,7 +178,7 @@ where
     pub rotation_matrix: matrix3<T>,
 
     // --- solver-internal: the reference frame the step is measured from,
-    // the step itself, and the Jacobian caches generated code reads.
+    // the step itself, and indices into the host derivative arrays.
     #[doc(hidden)]
     pub ref_translation: vect3<T>,
     #[doc(hidden)]
@@ -104,14 +189,9 @@ where
     pub w: Param<vect3<T>>,
     #[doc(hidden)]
     pub d: Param<vect3<T>>,
-    /// `d(rotation_matrix)/dw`, `d(pos)/dd` and `d(pos)/dw`, refreshed with the pose;
-    /// each is skipped while its half of the step is frozen.
-    #[doc(hidden)]
-    pub rotation_matrix_dw: [matrix3<T>; 3],
-    #[doc(hidden)]
-    pub translation_dd: [vect3<T>; 3],
-    #[doc(hidden)]
-    pub translation_dw: [vect3<T>; 3],
+    rotation_slot: Slot,
+    dw_slot: Slot,
+    dd_slot: Slot,
 
     ref_value: quatern<T>,
 }
@@ -138,9 +218,9 @@ where
             ref_rotation: matrix3::identity(),
             w: Param::new(zero),
             d: Param::new(zero),
-            rotation_matrix_dw: [matrix3::identity(); 3],
-            translation_dd: [zero; 3],
-            translation_dw: [zero; 3],
+            rotation_slot: Slot::default(),
+            dw_slot: Slot::default(),
+            dd_slot: Slot::default(),
             ref_value: rotation,
         };
         Component::start(&mut p);
@@ -173,43 +253,12 @@ where
         [f(q.t), f(q.v.x), f(q.v.y), f(q.v.z), f(t.x), f(t.y), f(t.z)]
     }
 
-    /// The hand-written twin of the generated symbolic precompute: the
-    /// pose at the current step, and its Jacobian (each half skipped while
-    /// that half of the step is frozen -- nothing reads it then).
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
-        self.precompute::<true>();
+        self.update_pose();
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
-        let (w, d) = (self.w.work(), self.d.work());
-        self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
-        self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
-        if !DERIVATIVES { return; }
-        if self.w.index() != u32::MAX {
-            // The composed rotation is linear in the retraction, so
-            // d(R_ref R(w))/dw.k = R_ref dR(w)/dw.k -- the same identity
-            // QuaternionParam uses.
-            let dr = matrix3::<T>::from_rotation_vector_small_deriv(w);
-            self.rotation_matrix_dw = [self.ref_rotation * dr[0],
-                            self.ref_rotation * dr[1],
-                            self.ref_rotation * dr[2]];
-            // d(carry)/dw.k = (e_k x d)/2 + (e_k x (w x d) + w x (e_k x d))/6
-            let wxd = w % d;
-            for k in 0..3 {
-                let e = basis::<T>(k);
-                let t = (e % d) * cf::<T>(0.5)
-                    + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0);
-                self.translation_dw[k] = self.ref_rotation * t;
-            }
-        }
-        if self.d.index() != u32::MAX {
-            // d(carry)/dd.k is the carry applied to the basis vector.
-            for k in 0..3 {
-                self.translation_dd[k] = self.ref_rotation * carry(w, basis::<T>(k));
-            }
-        }
-    }
+    pose_derivatives!();
 }
 
 fn cf<T: Float>(x: f64) -> T {
@@ -296,13 +345,11 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
-    }
-    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.w, data);
         Model::update_params(&mut self.d, data);
-        self.precompute::<DERIVATIVES>();
+        self.__precompute_symbolic();
     }
+    linearize_pose!();
     fn update_self(&mut self) {
         Model::update_self(&mut self.w);
         Model::update_self(&mut self.d);
@@ -372,16 +419,13 @@ mod tests {
             * quatern::from_axis_angle(vect3::new(1.0, 0.0, 0.0), -0.3))
         .unit();
         let mut p = TransformParam::new(vect3::new(1.5, -0.4, 2.0), q);
-        // A serialize pass gives the step live indices, so the guarded
-        // Jacobian caches fill.
         Model::serialize_params(&mut p, &mut std::vec::Vec::<f64>::new());
         p
     }
 
-    /// Every cached Jacobian against finite differences of the cached
-    /// values, driven through the real update cycle.
+    /// Check the derivatives at both zero and nonzero steps.
     #[test]
-    fn jacobian_caches_match_finite_differences() {
+    fn derivatives_match_finite_differences() {
         let mut p = sample();
         let at = |p: &mut TransformParam<f64>, w: vect3<f64>, d: vect3<f64>| {
             p.w.value = w;
@@ -394,7 +438,7 @@ mod tests {
         ] {
             at(&mut p, w0, d0);
             let (rot_dw, tr_dw, tr_dd) =
-                (p.rotation_matrix_dw, p.translation_dw, p.translation_dd);
+                (p.rotation_matrix_dw(), p.translation_dw(), p.translation_dd());
             let eps = 1e-7;
             for k in 0..3 {
                 let e = basis::<f64>(k) * eps;
@@ -499,10 +543,8 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// serde: the transform and its two flags, nothing else. The reference frame,
-// the step, and every Jacobian cache are rebuilt on load exactly as `new`
-// builds them -- they are derived from the transform, and a file carrying
-// them would only be a way to disagree with it.
+// Serialize the transform and its two flags. Rebuild the reference
+// frame and the step on load as in `new`.
 // ---------------------------------------------------------------------------
 
 impl<T: Float> serde::Serialize for TransformParam<T>
@@ -617,12 +659,9 @@ where
     /// The log-scale parameter (absolute, not a delta).
     #[doc(hidden)]
     pub log_s: Param<T>,
-    #[doc(hidden)]
-    pub rotation_matrix_dw: [matrix3<T>; 3],
-    #[doc(hidden)]
-    pub translation_dd: [vect3<T>; 3],
-    #[doc(hidden)]
-    pub translation_dw: [vect3<T>; 3],
+    rotation_slot: Slot,
+    dw_slot: Slot,
+    dd_slot: Slot,
 
     ref_value: quatern<T>,
 }
@@ -653,9 +692,9 @@ where
             w: Param::new(zero),
             d: Param::new(zero),
             log_s: Param::new(scale.ln()),
-            rotation_matrix_dw: [matrix3::identity(); 3],
-            translation_dd: [zero; 3],
-            translation_dw: [zero; 3],
+            rotation_slot: Slot::default(),
+            dw_slot: Slot::default(),
+            dd_slot: Slot::default(),
             ref_value: rotation,
         };
         Component::start(&mut p);
@@ -691,38 +730,13 @@ where
         [f(q.t), f(q.v.x), f(q.v.y), f(q.v.z), f(t.x), f(t.y), f(t.z)]
     }
 
-    /// The hand-written twin of the generated symbolic precompute: the
-    /// pose caches as in [`TransformParam`], plus the scale.
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
-        self.precompute::<true>();
+        self.update_pose();
+        self.scale_factor = self.log_s.work().exp();
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
-        let (w, d) = (self.w.work(), self.d.work());
-        self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
-        self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
-        self.scale_factor = self.log_s.work().exp();
-        if !DERIVATIVES { return; }
-        if self.w.index() != u32::MAX {
-            let dr = matrix3::<T>::from_rotation_vector_small_deriv(w);
-            self.rotation_matrix_dw = [self.ref_rotation * dr[0],
-                            self.ref_rotation * dr[1],
-                            self.ref_rotation * dr[2]];
-            let wxd = w % d;
-            for k in 0..3 {
-                let e = basis::<T>(k);
-                let t = (e % d) * cf::<T>(0.5)
-                    + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0);
-                self.translation_dw[k] = self.ref_rotation * t;
-            }
-        }
-        if self.d.index() != u32::MAX {
-            for k in 0..3 {
-                self.translation_dd[k] = self.ref_rotation * carry(w, basis::<T>(k));
-            }
-        }
-    }
+    pose_derivatives!();
 }
 
 impl<T: Float> Default for ScaledTransformParam<T>
@@ -853,14 +867,12 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
-    }
-    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.w, data);
         Model::update_params(&mut self.d, data);
         Model::update_params(&mut self.log_s, data);
-        self.precompute::<DERIVATIVES>();
+        self.__precompute_symbolic();
     }
+    linearize_pose!();
     fn update_self(&mut self) {
         Model::update_self(&mut self.w);
         Model::update_self(&mut self.d);

@@ -2479,14 +2479,6 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
 
-    // Compute expressions and component hooks can read a child's
-    // derivative cache. Preserve full updates for their inputs.
-    let derivatives = if compute_stmts.is_empty() && !is_component_struct {
-        quote! { __ARAEL_DERIVATIVES }
-    } else {
-        quote! { true }
-    };
-
     // Component lifecycle wrapping: seed the chart before the params are
     // read, write the user-facing value back after deserialize, and at the
     // advance point pull the accepted step in, re-center, and push the reset
@@ -2582,10 +2574,15 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 #precompute_deser
             }
             fn update_params<F: arael::utils::Float>(&mut self, data: &[F]) {
-                arael::model::Model::__update_params::<F, true>(self, data);
+                #(arael::model::Model::update_params(&mut self.#update_fields, data);)*
+                #(#compute_stmts)*
+                #precompute_call
             }
-            fn __update_params<F: arael::utils::Float, const __ARAEL_DERIVATIVES: bool>(&mut self, data: &[F]) {
-                #(arael::model::Model::__update_params::<F, #derivatives>(&mut self.#update_fields, data);)*
+            fn __count_derivatives<F: arael::utils::Float>(&self, data: &[F], store: &mut arael::model::Derivatives) {
+                #(arael::model::Model::__count_derivatives(&self.#update_fields, data, store);)*
+            }
+            fn __linearize<F: arael::utils::Float>(&mut self, data: &[F], store: &mut arael::model::Derivatives) {
+                #(arael::model::Model::__linearize(&mut self.#update_fields, data, store);)*
                 #(#compute_stmts)*
                 #precompute_call
             }

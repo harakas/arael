@@ -152,7 +152,7 @@ fn fixed_direction_stays_put() {
 // user-defined #[arael(component)] with the same fields. Prove it: the same
 // problem built with a macro-expanded twin must solve identically -- same
 // cost trajectory endpoint, same optimized direction, and the same
-// precomputed unit / unit_d caches at the solution.
+// direction derivatives at the solution.
 
 use arael::matrix::matrix3d;
 use arael::model::Component;
@@ -263,7 +263,7 @@ fn builtin_matches_the_macro_component() {
     assert!((b.unit - m.unit).norm() < 1e-12,
         "unit: {:?} vs {:?}", b.unit, m.unit);
     for k in 0..2 {
-        assert!((b.unit_d[k] - m.unit_d[k]).norm() < 1e-12,
-            "unit_d[{}]: {:?} vs {:?}", k, b.unit_d[k], m.unit_d[k]);
+        assert!((b.unit_d()[k] - m.unit_d[k]).norm() < 1e-12,
+            "unit_d[{}]: {:?} vs {:?}", k, b.unit_d()[k], m.unit_d[k]);
     }
 }

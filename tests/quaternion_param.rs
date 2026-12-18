@@ -87,6 +87,7 @@ fn f32_quaternion_linearization_matches_the_rotation_at_a_nonzero_step() {
     let rotation = |[x, y, z]: [f64; 3]| {
         (reference * quaternd::new(1.0, vect3d::new(x, y, z) * 0.5)).unit().rotation_matrix()
     };
+    let derivatives = att.rotation_matrix_deriv();
     let at = step.map(f64::from);
     let exact = rotation(at);
     let h = 1e-5;
@@ -98,7 +99,7 @@ fn f32_quaternion_linearization_matches_the_rotation_at_a_nonzero_step() {
         for i in 0..3 {
             for j in 0..3 {
                 assert!((f64::from(att.rotation_matrix[i][j]) - exact[i][j]).abs() < 5e-7);
-                assert!((f64::from(att.rotation_matrix_deriv[k][i][j]) - diff[i][j]).abs() < 5e-7);
+                assert!((f64::from(derivatives[k][i][j]) - diff[i][j]).abs() < 5e-7);
             }
         }
     }

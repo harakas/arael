@@ -6749,11 +6749,11 @@ pub unsafe extern "C" fn fit_frame_dir_set_optimize(p: *mut Frame, v: bool) {
 }
 #[no_mangle]
 pub unsafe extern "C" fn fit_frame_dir_unit_d0(p: *const Frame) -> CVec3F64 {
-    (*p).dir.unit_d[0].into()
+    (*p).dir.unit_d()[0].into()
 }
 #[no_mangle]
 pub unsafe extern "C" fn fit_frame_dir_unit_d1(p: *const Frame) -> CVec3F64 {
-    (*p).dir.unit_d[1].into()
+    (*p).dir.unit_d()[1].into()
 }
 #[no_mangle]
 pub unsafe extern "C" fn fit_frame_anchor(p: *const Frame) -> CVec3F64 {

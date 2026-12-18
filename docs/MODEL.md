@@ -30,12 +30,15 @@ treated as a constant.
 | `ScaledTransformParam<T>` | 7 | a similarity transform (Sim(3)): `TransformParam` plus a uniform scale, acting on a point as `s * (R * x) + t` -- the state of monocular loop closing. Bodies read `scale_factor`; the scale is optimized as its logarithm, so it stays positive and a scale-difference residual is linear. Clear `optimize_scale` to fix the scale (stereo/RGB-D) |
 | `UnitVecParam<T>` | 2 | a direction on the unit sphere, such as the normal of a mapped plane landmark: read and write `unit`, which stays unit length because the two parameters rotate a reference direction rather than move its components; clear `optimize` to hold it |
 
-Each pose computes its rotation matrix once per update and shares it
-across observations. The linearization also computes the rotation
-Jacobian. Generated cost sweeps and GPU packing can skip the built-in
-derivative caches. `Model::update_params` still performs a full update.
-Extended hooks, components and `compute =` expressions keep full
-updates of their inputs.
+Each pose computes its working rotation matrix once per update.
+During CPU assembly, all observations and threads share one set of
+built-in derivatives per active parameter. The solve context reuses
+the arrays. Cost evaluation, `Model::update_params` and GPU packing
+only refresh working values.
+
+For covariance calculations, `let [du, dv] = landmark.dir.unit_d();`
+computes the two direction derivatives at the current tangent step,
+even for a fixed direction.
 
 `EulerAngleParam::work()`, `MixedEulerAngleParam::work()` and
 `QuaternionParam::work_euler_angles()` extract Euler angles from the

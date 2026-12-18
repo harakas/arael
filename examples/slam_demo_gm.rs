@@ -916,7 +916,7 @@ fn main() {
         // without a sigma, same as the near-infinity case.
         let sigmas = cov.as_ref().filter(|_| lm.rho.value.abs() >= 1e-4).and_then(|cov| {
             let rho = lm.rho.value as f64;
-            let (u, ud) = (lm.dir.unit, lm.dir.unit_d);
+            let (u, ud) = (lm.dir.unit, lm.dir.unit_d());
             let j = nalgebra::DMatrix::from_row_slice(3, 3, &[
                 ud[0].x as f64 / rho, ud[1].x as f64 / rho, -(u.x as f64) / (rho * rho),
                 ud[0].y as f64 / rho, ud[1].y as f64 / rho, -(u.y as f64) / (rho * rho),

@@ -392,7 +392,7 @@ struct ConstraintCtx {
     // symbolic component fields (values and declared deriv caches), resolved
     // after differentiation to precomputed field reads -- the same pattern
     // as the rotation-matrix substitutions.
-    subs: Vec<(arael_sym::E, arael_sym::E)>,
+    subs: Substitutions,
     // The typed `#[arael::function]`s being evaluated, innermost last:
     // their bodies see only their own parameters and `let`s, and a
     // function may not call itself.
@@ -418,7 +418,7 @@ impl ConstraintCtx {
             entity_vars: HashMap::new(),
             lets: std::collections::HashSet::new(),
             poisoned: Vec::new(),
-            subs: Vec::new(),
+            subs: Substitutions::default(),
             typed_fn: Vec::new(),
             root: None,
             int_fields: HashMap::new(),
@@ -2596,12 +2596,38 @@ fn check_wide_field(prefix: &str, field: &str, field_wide: &str, root_wide: &str
 struct Substitutions {
     subs: Vec<(arael_sym::E, arael_sym::E)>,
     wide: Vec<(arael_sym::E, arael_sym::E)>,
+    // Keep logical field names through common subexpression elimination.
+    // The host accessor must not affect kernel ordering or the disk cache.
+    host: HashMap<String, E>,
 }
 
 impl Substitutions {
     fn extend(&mut self, other: Substitutions) {
         self.subs.extend(other.subs);
         self.wide.extend(other.wide);
+        self.host.extend(other.host);
+    }
+
+    fn derivative(&mut self, owner: &str, field: &str, indices: &str) -> E {
+        let column = format!("{owner}.{field}{indices}");
+        let read = arael_sym::symbol(&format!("{owner}.__{field}(__arael_derivatives){indices}"));
+        self.host.insert(column.clone(), read);
+        arael_sym::symbol(&column)
+    }
+
+    fn host_reads(&self, inters: &[arael_sym::cse::Intermediate], values: &[E])
+        -> (Vec<arael_sym::cse::Intermediate>, Vec<E>)
+    {
+        if self.host.is_empty() { return (inters.to_vec(), values.to_vec()); }
+        // Rename only. A second simplification here can change rounding
+        // after CSE has already chosen the evaluation order.
+        let read = |e: &E| e.map_nodes(&mut |n| match n.as_ref() {
+            arael_sym::Expr::Sym(name) => self.host.get(name).cloned(),
+            _ => None,
+        });
+        let inters = inters.iter().map(|i| map_inter(i, &read)).collect();
+        let values = values.iter().map(read).collect();
+        (inters, values)
     }
 }
 
@@ -2612,7 +2638,7 @@ fn build_euler_substitutions(var_base: &str, field_name: &str) -> Substitutions 
     let rot = ea_sym.rotation_matrix();
     push_rotation_matrix_subs(&mut subs, &rot, var_base, field_name, false);
     let dvar_prefix = format!("{}.{}.work()", var_base, field_name);
-    push_rotation_deriv_subs(&mut subs.subs, &rot, &dvar_prefix, var_base, field_name);
+    push_rotation_deriv_subs(&mut subs, &rot, &dvar_prefix, var_base, field_name);
 
     subs
 }
@@ -2633,7 +2659,7 @@ fn build_universal_euler_substitutions(var_base: &str, field_name: &str, wide: b
 
     push_rotation_matrix_subs(&mut subs, &composed, var_base, field_name, wide);
     let dvar_prefix = format!("{}.{}.delta", var_base, field_name);
-    push_rotation_deriv_subs(&mut subs.subs, &composed, &dvar_prefix, var_base, field_name);
+    push_rotation_deriv_subs(&mut subs, &composed, &dvar_prefix, var_base, field_name);
 
     subs
 }
@@ -2682,31 +2708,26 @@ fn push_rotation_matrix_subs(
     }
 }
 
-/// Push `cached(d(entry)/d(param.k)) -> <field>.rotation_matrix_deriv[k][row].col`
-/// substitutions for a rotation matrix's Jacobian. cached() is a STICKY barrier
-/// under differentiation (d(cached(g))/dx = cached(dg/dx)), so the constraint
-/// Jacobian carries these cached derivative units; they resolve to the per-pose
-/// precomputed `rotation_matrix_deriv` field -- computed once per pose in
-/// `__precompute` instead of re-derived at every observation. Shared by all
-/// three rotation-param builders; `dvar_prefix` is the base of the parameter to
-/// differentiate by (`<field>.delta` for the delta-based params, `<field>.work()`
-/// for the direct euler param), each with `.x/.y/.z` appended.
+/// Substitute a shared derivative row for each rotation Jacobian.
+/// Differentiating `cached(g)` yields `cached(dg/dx)`, so observations
+/// can read the row computed once per pose during linearization.
+/// `dvar_prefix` is `<field>.delta` or `<field>.work()` for direct Euler angles.
 fn push_rotation_deriv_subs(
-    subs: &mut Vec<(arael_sym::E, arael_sym::E)>,
+    subs: &mut Substitutions,
     composed: &matrix3sym,
     dvar_prefix: &str,
     var_base: &str,
     field_name: &str,
 ) {
-    use arael_sym::{symbol, cached};
+    let owner = format!("{var_base}.{field_name}");
     for (k, dcomp) in ["x", "y", "z"].iter().enumerate() {
         let dvar = format!("{}.{}", dvar_prefix, dcomp);
         for (row, r) in composed.rows.iter().enumerate() {
             for (col_name, col_expr) in [("x", &r.x), ("y", &r.y), ("z", &r.z)] {
                 let deriv = col_expr.diff(dvar.as_str());
-                let to_sym = symbol(&format!("{}.{}.rotation_matrix_deriv[{}][{}].{}",
-                    var_base, field_name, k, row, col_name));
-                subs.push((cached(deriv), to_sym));
+                let entry = format!("[{k}][{row}].{col_name}");
+                let to_sym = subs.derivative(&owner, "rotation_matrix_deriv", &entry);
+                subs.subs.push((arael_sym::cached(deriv), to_sym));
             }
         }
     }
@@ -2725,7 +2746,7 @@ fn build_universal_rotvec_substitutions(var_base: &str, field_name: &str) -> Sub
     let composed = r_ref_sym * matrix3sym::from_rotation_vector_small(&dea_sym);
     push_rotation_matrix_subs(&mut subs, &composed, var_base, field_name, false);
     let dvar_prefix = format!("{}.{}.delta", var_base, field_name);
-    push_rotation_deriv_subs(&mut subs.subs, &composed, &dvar_prefix, var_base, field_name);
+    push_rotation_deriv_subs(&mut subs, &composed, &dvar_prefix, var_base, field_name);
     subs
 }
 
@@ -3176,10 +3197,10 @@ fn register_bindings_body(
                         let dvars = dvars_for(by)?;
                         for (_, e) in &comps {
                             let ce = arael_sym::cached(e.clone());
-                            ctx.subs.push((ce.clone(), e.substitute(&atom_map)));
+                            ctx.subs.subs.push((ce.clone(), e.substitute(&atom_map)));
                             for dvar in &dvars {
                                 let de = e.diff(dvar.as_str());
-                                ctx.subs.push((arael_sym::cached(de.clone()),
+                                ctx.subs.subs.push((arael_sym::cached(de.clone()),
                                     de.substitute(&atom_map)));
                             }
                             wrapped.push(ce);
@@ -3194,7 +3215,7 @@ fn register_bindings_body(
                             let ce = arael_sym::cached(e.clone());
                             let cache = format!("{}.{}{}", sym_prefix, fname, suffix);
                             ctx.atom_caches.push((cache.clone(), e.clone()));
-                            ctx.subs.push((ce.clone(), arael_sym::symbol(&cache)));
+                            ctx.subs.subs.push((ce.clone(), arael_sym::symbol(&cache)));
                             wrapped.push(ce);
                         }
                         for (dfield, of, by) in &layout.deriv_fields {
@@ -3203,9 +3224,16 @@ fn register_bindings_body(
                             for (k, dvar) in dvars.iter().enumerate() {
                                 for (suffix, e) in &comps {
                                     let de = e.diff(dvar.as_str());
-                                    let cache = format!("{}.{}[{}]{}", sym_prefix, dfield, k, suffix);
-                                    ctx.atom_caches.push((cache.clone(), de.clone()));
-                                    ctx.subs.push((arael_sym::cached(de), arael_sym::symbol(&cache)));
+                                    let indices = format!("[{k}]{suffix}");
+                                    let cache = format!("{sym_prefix}.{dfield}{indices}");
+                                    let read = match type_name {
+                                        "UnitVecParam" | "UnitVecParamF" | "TransformParam" |
+                                        "TransformParamF" | "ScaledTransformParam" | "ScaledTransformParamF" =>
+                                            ctx.subs.derivative(sym_prefix, dfield, &indices),
+                                        _ => arael_sym::symbol(&cache),
+                                    };
+                                    ctx.atom_caches.push((cache, de.clone()));
+                                    ctx.subs.subs.push((arael_sym::cached(de), read));
                                 }
                             }
                         }
@@ -4455,23 +4483,21 @@ fn arm_writes(
     best.map(|(_, aw)| aw)
 }
 
-/// `it` with `consts` substituted into every expression it holds, nested
-/// arms included. A plain `let` is folded by [`fold_arm_consts`]; this
-/// keeps a match's shape.
-fn subst_inter(it: &arael_sym::cse::Intermediate, consts: &[(E, E)]) -> arael_sym::cse::Intermediate {
+/// Map the expressions of a CSE statement, including its nested arms.
+fn map_inter(it: &arael_sym::cse::Intermediate, f: &dyn Fn(&E) -> E) -> arael_sym::cse::Intermediate {
     use arael_sym::cse::{Arm, Intermediate, Switch};
     match it {
         Intermediate::Let { name, expr } => {
-            Intermediate::Let { name: name.clone(), expr: expr.substitute(consts) }
+            Intermediate::Let { name: name.clone(), expr: f(expr) }
         }
         Intermediate::Match { switch, names, arms, default } => {
             let switch = match switch {
-                Switch::Index(e) => Switch::Index(e.substitute(consts)),
-                Switch::Sign(e) => Switch::Sign(e.substitute(consts)),
+                Switch::Index(e) => Switch::Index(f(e)),
+                Switch::Sign(e) => Switch::Sign(f(e)),
             };
             let arm = |a: &Arm| Arm {
-                inters: a.inters.iter().map(|i| subst_inter(i, consts)).collect(),
-                values: a.values.iter().map(|v| v.substitute(consts)).collect(),
+                inters: a.inters.iter().map(|i| map_inter(i, f)).collect(),
+                values: a.values.iter().map(f).collect(),
             };
             Intermediate::Match {
                 switch,
@@ -4482,10 +4508,16 @@ fn subst_inter(it: &arael_sym::cse::Intermediate, consts: &[(E, E)]) -> arael_sy
         }
         Intermediate::Wide { names, witness, wide_ft, inters, values } => Intermediate::Wide {
             names: names.clone(),
-            witness: witness.clone(),
+            witness: witness.as_ref().map(|name| {
+                // A witness is a symbol used to infer the narrow type.
+                match f(&arael_sym::symbol(name)).as_ref() {
+                    arael_sym::Expr::Sym(read) => read.clone(),
+                    _ => name.clone(),
+                }
+            }),
             wide_ft: wide_ft.clone(),
-            inters: inters.iter().map(|i| subst_inter(i, consts)).collect(),
-            values: values.iter().map(|v| v.substitute(consts)).collect(),
+            inters: inters.iter().map(|i| map_inter(i, f)).collect(),
+            values: values.iter().map(f).collect(),
         },
     }
 }
@@ -4510,7 +4542,7 @@ fn fold_arm_consts(
                 }
                 Intermediate::Let { name: name.clone(), expr: e }
             }
-            Intermediate::Match { .. } | Intermediate::Wide { .. } => subst_inter(it, consts),
+            Intermediate::Match { .. } | Intermediate::Wide { .. } => map_inter(it, &|e| e.substitute(consts)),
         };
         out.extend(cse_stmts(std::slice::from_ref(&folded), Some(""))?);
     }
@@ -6532,10 +6564,7 @@ pub fn generate_root_methods(
         check_residual_coverage(sc, &struct_ident, &residual_exprs, &param_symbols)?;
 
         // Apply euler_angles substitutions from all referenced types
-        let mut all_subs = Substitutions::default();
-        // Symbolic component-field units (values + declared deriv caches),
-        // collected while the bindings were registered.
-        all_subs.subs.extend(component_subs);
+        let mut all_subs = component_subs;
         // Build var_infos to know which variables reference which types
         let struct_layout_for_subs = registry_lookup(&sc.struct_name);
         let ref_paths_for_subs = struct_layout_for_subs.as_ref()
@@ -7050,7 +7079,7 @@ pub fn generate_root_methods(
         let mut guard_code: Option<(Vec<TokenStream2>, Expr)> = None;
         // The same guard for the device head: its statements and condition.
         let mut device_guard: Option<(Vec<arael_sym::cse::Intermediate>, arael_sym::E)> = None;
-        let (gh_intermediates, gh_simplified) = match &off_guard {
+        let (device_inters, device_values) = match &off_guard {
             Some(q) => {
                 let mut on_side = |n: &arael_sym::E| match n.as_ref() {
                     arael_sym::Expr::Branch(c, a, _) if c == q => Some(a.clone()),
@@ -7075,10 +7104,12 @@ pub fn generate_root_methods(
                 arael_sym::cse_scoped_wide(&all_gh_exprs, wide)
             }
         };
+        let (gh_intermediates, gh_simplified) = all_subs.host_reads(&device_inters, &device_values);
         let (jac_intermediates, jac_simplified) = match jac_exprs {
             Some(mut exprs) => {
                 finish_batch(&mut exprs, proc_macro2::Span::call_site(), false)?;
-                arael_sym::cse_scoped_wide(&exprs, wide)
+                let (inters, values) = arael_sym::cse_scoped_wide(&exprs, wide);
+                all_subs.host_reads(&inters, &values)
             }
             None => (gh_intermediates.clone(), gh_simplified.clone()),
         };
@@ -8076,7 +8107,7 @@ pub fn generate_root_methods(
                     pairs,
                     sc.struct_name.clone(),
                     residual_exprs.len(),
-                    (&gh_intermediates, &gh_simplified),
+                    (&device_inters, &device_values),
                     device_guard.as_ref().map(|(p, q)| (p.as_slice(), q)),
                     (&cost_intermediates, &cost_simplified),
                     device_loss.as_ref(),
@@ -9517,7 +9548,7 @@ pub fn generate_root_methods(
         gh_sweep_methods.push(quote! {
             #[inline(never)]
             #[allow(unused_variables)]
-            fn #name<const SPLIT: bool>(#sweep_self, __store: &mut #store_ty, params: &[#prec_type], __ranges: &[(u32, u32)]) -> #sweep_ret_ty {
+            fn #name<const SPLIT: bool>(#sweep_self, __store: &mut #store_ty, params: &[#prec_type], __ranges: &[(u32, u32)], __arael_derivatives: &arael::model::Derivatives) -> #sweep_ret_ty {
                 use arael::utils::{Float as _, SelectIndex as _};
                 use arael::store::Leaves as _;
                 #sweep_self_ref
@@ -9527,8 +9558,8 @@ pub fn generate_root_methods(
                 #sweep_ret
             }
         });
-        gh_calls_m.push(sweep_call(quote! { __model.#name::<false>(__store, params, __ranges) }));
-        gh_calls_split_m.push(sweep_call(quote! { __model.#name::<true>(__store, params, __ranges) }));
+        gh_calls_m.push(sweep_call(quote! { __model.#name::<false>(__store, params, __ranges, __arael_derivatives) }));
+        gh_calls_split_m.push(sweep_call(quote! { __model.#name::<true>(__store, params, __ranges, __arael_derivatives) }));
     }
 
     // A whole store is an empty cut, the same test the build makes. Only
@@ -10197,9 +10228,8 @@ pub fn generate_root_methods(
     // trait's width parameter is inferred from `params`.
     let extended_update_call =
         quote! { arael::model::ExtendedModel::extended_update(self, params); };
-    // Extended hooks can read derivative caches even in the cost pass.
     let update_values = quote! {
-        arael::model::Model::__update_params::<_, #custom>(self, params);
+        arael::model::Model::update_params(self, params);
     };
     // The accumulator is the root type in the entry points and the cost
     // accumulator's type in calc_cost.
@@ -10551,13 +10581,14 @@ pub fn generate_root_methods(
 
             /// Returns the cost (sum of squared residuals, excluding
             /// extended-model residuals) as a byproduct of the sweep.
-            fn __compute_blocks(&mut self, params: &[#prec_type], grad: &mut [#prec_type], __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
+            fn __compute_blocks(&mut self, params: &[#prec_type], grad: &mut [#prec_type], __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> #prec_type {
                 // Generated expressions may call Float trait methods
                 // (e.g. heaviside from safe-function derivatives).
                 use arael::utils::{Float as _, SelectIndex as _};
                 let __clock = arael::store::Clock::new(__tm.on);
                 let __t = __clock.start();
-                arael::model::Model::update_params(self, params);
+                __derivatives.linearize(self, params);
+                let __arael_derivatives = &*__derivatives;
                 #extended_update_call
                 __tm.assembly_update += __clock.stop(__t);
                 // Each store zeroes itself and sweeps the ranges the cut
@@ -10607,9 +10638,9 @@ pub fn generate_root_methods(
             // whether that is the solve context's or one of its own.
             // The store's arrays come first in every walk that shares the
             // position stream, then its COO list.
-            fn __gh_dense_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], hessian: &mut [#prec_type], __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
+            fn __gh_dense_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], hessian: &mut [#prec_type], __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> #prec_type {
                 grad.iter_mut().for_each(|g| *g = 0.0);
-                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
+                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm, __derivatives);
                 #extended_cost_call
                 hessian.iter_mut().for_each(|h| *h = 0.0);
                 { let __c = arael::store::Clock::new(__tm.on); let __t = __c.start();
@@ -10618,9 +10649,9 @@ pub fn generate_root_methods(
                 __cost
             }
 
-            fn __gh_band_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], band: &mut [#prec_type], kd: usize, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> Result<#prec_type, arael::simple_lm::SetupError> {
+            fn __gh_band_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], band: &mut [#prec_type], kd: usize, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> Result<#prec_type, arael::simple_lm::SetupError> {
                 grad.iter_mut().for_each(|g| *g = 0.0);
-                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
+                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm, __derivatives);
                 #extended_cost_call
                 band.iter_mut().for_each(|b| *b = 0.0);
                 { let __c = arael::store::Clock::new(__tm.on); let __t = __c.start();
@@ -10629,9 +10660,9 @@ pub fn generate_root_methods(
                 Ok(__cost)
             }
 
-            fn __gh_sparse_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], coo: &mut arael::simple_lm::CooMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
+            fn __gh_sparse_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], coo: &mut arael::simple_lm::CooMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> #prec_type {
                 grad.iter_mut().for_each(|g| *g = 0.0);
-                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
+                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm, __derivatives);
                 #extended_cost_call
                 coo.clear();
                 { let __c = arael::store::Clock::new(__tm.on); let __t = __c.start();
@@ -10640,9 +10671,9 @@ pub fn generate_root_methods(
                 __cost
             }
 
-            fn __gh_direct_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], csc: &mut arael::simple_lm::CscMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
+            fn __gh_direct_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], csc: &mut arael::simple_lm::CscMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> #prec_type {
                 grad.iter_mut().for_each(|g| *g = 0.0);
-                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
+                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm, __derivatives);
                 #extended_cost_call
                 csc.vals.iter_mut().for_each(|v| *v = 0.0 as #prec_type);
                 { let __c = arael::store::Clock::new(__tm.on); let __t = __c.start();
@@ -10651,9 +10682,9 @@ pub fn generate_root_methods(
                 __cost
             }
 
-            fn __gh_indexed_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], vals: &mut [#prec_type], positions: &arael::store::PositionStream, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
+            fn __gh_indexed_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], vals: &mut [#prec_type], positions: &arael::store::PositionStream, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming, __derivatives: &mut arael::model::Derivatives) -> #prec_type {
                 grad.iter_mut().for_each(|g| *g = 0.0);
-                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
+                let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm, __derivatives);
                 #extended_cost_call
                 let __c = arael::store::Clock::new(__tm.on);
                 // The tiles write every cell they cover, so a buffer they
@@ -10736,7 +10767,9 @@ pub fn generate_root_methods(
                     // Generated expressions may call Float trait methods
                     // (e.g. heaviside from safe-function derivatives).
                     use arael::utils::{Float as _, SelectIndex as _};
-                    arael::model::Model::update_params(self, params);
+                    let mut __derivatives = arael::model::Derivatives::default();
+                    __derivatives.linearize(self, params);
+                    let __arael_derivatives = &__derivatives;
                     #ext_update
                     // Read-only traversal: a plain shared reborrow suffices.
                     let __self_ref = &*self;
@@ -10849,7 +10882,7 @@ pub fn generate_root_methods(
                 let mut __tm = arael::threads::ParTiming::default();
                 let __tm = &mut __tm;
                 self.__build_blocks(&mut __stores[0]);
-                self.__gh_dense_in(params, grad, hessian, &mut __stores, &__cut, __tm)
+                self.__gh_dense_in(params, grad, hessian, &mut __stores, &__cut, __tm, &mut arael::model::Derivatives::default())
             }
             fn calc_grad_hessian_sparse(&mut self, params: &[#prec_type], grad: &mut [#prec_type], coo: &mut arael::simple_lm::CooMatrix<#prec_type>) -> #prec_type {
                 ::arael::__device_check!(self, params);
@@ -10858,7 +10891,7 @@ pub fn generate_root_methods(
                 let mut __tm = arael::threads::ParTiming::default();
                 let __tm = &mut __tm;
                 self.__build_blocks(&mut __stores[0]);
-                self.__gh_sparse_in(params, grad, coo, &mut __stores, &__cut, __tm)
+                self.__gh_sparse_in(params, grad, coo, &mut __stores, &__cut, __tm, &mut arael::model::Derivatives::default())
             }
             fn advance(&mut self, params: &mut [#prec_type]) {
                 #advance_call
@@ -10892,33 +10925,37 @@ pub fn generate_root_methods(
                 #set_whole
             }
             fn calc_cost_with_context(&mut self, params: &[#prec_type], ctx: &mut arael::threads::Context) -> #prec_type {
+                // An empty store would look like a built structure to the next assembly.
+                if !ctx.has_blocks() {
+                    return arael::simple_lm::LmProblem::calc_cost(self, params);
+                }
                 let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
                 self.__cost_in(params, __stores, __cut, __tm)
             }
             fn calc_grad_hessian_dense_with_context(&mut self, params: &[#prec_type], grad: &mut [#prec_type], hessian: &mut [#prec_type], ctx: &mut arael::threads::Context) -> #prec_type {
                 self.__blocks_in(ctx);
-                let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
-                self.__gh_dense_in(params, grad, hessian, __stores, __cut, __tm)
+                let (__stores, __cut, __tm, __derivatives) = ctx.assembly_parts_mut::<#store_ty>();
+                self.__gh_dense_in(params, grad, hessian, __stores, __cut, __tm, __derivatives)
             }
             fn calc_grad_hessian_sparse_with_context(&mut self, params: &[#prec_type], grad: &mut [#prec_type], coo: &mut arael::simple_lm::CooMatrix<#prec_type>, ctx: &mut arael::threads::Context) -> #prec_type {
                 self.__blocks_in(ctx);
-                let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
-                self.__gh_sparse_in(params, grad, coo, __stores, __cut, __tm)
+                let (__stores, __cut, __tm, __derivatives) = ctx.assembly_parts_mut::<#store_ty>();
+                self.__gh_sparse_in(params, grad, coo, __stores, __cut, __tm, __derivatives)
             }
             fn calc_grad_hessian_band(&mut self, params: &[#prec_type], grad: &mut [#prec_type], band: &mut [#prec_type], kd: usize, ctx: &mut arael::threads::Context) -> Result<#prec_type, arael::simple_lm::SetupError> {
                 self.__blocks_in(ctx);
-                let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
-                self.__gh_band_in(params, grad, band, kd, __stores, __cut, __tm)
+                let (__stores, __cut, __tm, __derivatives) = ctx.assembly_parts_mut::<#store_ty>();
+                self.__gh_band_in(params, grad, band, kd, __stores, __cut, __tm, __derivatives)
             }
             fn calc_grad_hessian_sparse_direct(&mut self, params: &[#prec_type], grad: &mut [#prec_type], csc: &mut arael::simple_lm::CscMatrix<#prec_type>, ctx: &mut arael::threads::Context) -> #prec_type {
                 self.__blocks_in(ctx);
-                let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
-                self.__gh_direct_in(params, grad, csc, __stores, __cut, __tm)
+                let (__stores, __cut, __tm, __derivatives) = ctx.assembly_parts_mut::<#store_ty>();
+                self.__gh_direct_in(params, grad, csc, __stores, __cut, __tm, __derivatives)
             }
             fn calc_grad_hessian_sparse_indexed(&mut self, params: &[#prec_type], grad: &mut [#prec_type], vals: &mut [#prec_type], positions: &arael::store::PositionStream, ctx: &mut arael::threads::Context) -> #prec_type {
                 self.__blocks_in(ctx);
-                let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
-                self.__gh_indexed_in(params, grad, vals, positions, __stores, __cut, __tm)
+                let (__stores, __cut, __tm, __derivatives) = ctx.assembly_parts_mut::<#store_ty>();
+                self.__gh_indexed_in(params, grad, vals, positions, __stores, __cut, __tm, __derivatives)
             }
             fn collect_hessian_cells(&self, out: &mut std::vec::Vec<(u32, u32)>, ctx: &mut arael::threads::Context) {
                 self.__blocks_in(ctx);
@@ -10988,7 +11025,7 @@ pub const LOSS_ARG_SYM: &str = "__block_cost";
 /// symbols, its robust loss rho(s) in terms of [`LOSS_ARG_SYM`], its
 /// components' substitutions and its atom caches (see
 /// `ConstraintCtx::atom_caches`).
-type BodyParts = (Vec<E>, Vec<String>, Option<E>, Vec<(E, E)>, Vec<(String, E)>);
+type BodyParts = (Vec<E>, Vec<String>, Option<E>, Substitutions, Vec<(String, E)>);
 
 /// Interpret a constraint body into its [`BodyParts`].
 fn interpret_constraint_body(
@@ -12291,6 +12328,7 @@ mod wide_scope_tests {
         let subs = Substitutions {
             subs: vec![(entry.clone(), plain.clone())],
             wide: vec![(plain, wide(symbol("cam.ea.rotation_matrix_wide[0].x")))],
+            host: HashMap::new(),
         };
         (with_wide(entry.clone() * symbol("p") - symbol("d")) + entry * symbol("q"), subs)
     }
@@ -12299,6 +12337,24 @@ mod wide_scope_tests {
         let mut n = 0;
         e.for_each_node(&mut |node| n += with_wide_arg(node).is_some() as usize);
         n
+    }
+
+    #[test]
+    fn only_host_code_reads_derivatives_through_the_solve_context() {
+        let mut subs = Substitutions::default();
+        let column = subs.derivative("pose.q", "rotation_matrix_deriv", "[0][1].y");
+        let (inters, values) = arael_sym::cse_scoped_wide(&[column], "f64");
+        let (_, host) = subs.host_reads(&inters, &values);
+        assert_eq!(values[0].to_rust(""), "pose.q.rotation_matrix_deriv[0][1].y");
+        assert_eq!(host[0].to_rust(""), "pose.q.__rotation_matrix_deriv(__arael_derivatives)[0][1].y");
+
+        // Make an unsimplified addition as it could appear after CSE.
+        let p = symbol("p");
+        let sum = (values[0].clone() + p.clone()).map_nodes(&mut |e| {
+            (e == &p).then(|| arael_sym::constant(0.0))
+        });
+        let (_, reads) = subs.host_reads(&[], &[sum]);
+        assert!(matches!(reads[0].as_ref(), arael_sym::Expr::Add(_, _)));
     }
 
     #[test]

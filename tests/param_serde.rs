@@ -222,8 +222,7 @@ fn unitvec_param_round_trips_with_its_caches_rebuilt() {
     assert!((b.unit - a.unit).norm() < 1e-15, "direction must survive");
     assert!((b.unit.norm() - 1.0).abs() < 1e-12, "and stay a unit vector");
 
-    // The chart matrix and the Jacobian cache are derived; both must come
-    // back matching what a fresh construction produces.
+    // The chart matrix and direction derivatives must survive the round trip.
     for r in 0..3 {
         for c in 0..3 {
             assert!((b.rot[r][c] - a.rot[r][c]).abs() < 1e-15,
@@ -235,11 +234,9 @@ fn unitvec_param_round_trips_with_its_caches_rebuilt() {
     let ident = matrix3d::identity();
     let differs = (0..3).any(|r| (0..3).any(|c| (b.rot[r][c] - ident[r][c]).abs() > 1e-9));
     assert!(differs, "the chart was not rebuilt from the direction");
-    // unit_d is solve-time state: it is filled only once the delta has an
-    // index, so it is zero here and matching zero proves nothing. The solve
-    // round trip below is what covers it.
     for k in 0..2 {
-        assert!((b.unit_d[k] - a.unit_d[k]).norm() < 1e-15);
+        assert!((b.unit_d()[k].norm() - 1.0).abs() < 1e-14);
+        assert!((b.unit_d()[k] - a.unit_d()[k]).norm() < 1e-15);
     }
 }
 

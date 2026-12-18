@@ -5,7 +5,7 @@
 // macro output) so that arael can ship it without expanding its own macro
 // on itself. This test is the proof that the hand-written version and what
 // the macro would generate are the same thing: identical solve, identical
-// cached values, identical cached Jacobians.
+// working values, identical Jacobians.
 
 use arael::matrix::{matrix3d, matrix3f};
 use arael::model::{Component, CrossBlock, Param, SelfBlock};
@@ -256,14 +256,29 @@ fn builtin_matches_the_macro_component() {
 
     for (i, (fb, fm)) in b.frames.iter().zip(m.frames.iter()).enumerate() {
         assert!((fb.r2w.translation - fm.r2w.translation).norm() < 1e-12, "translation[{}]", i);
+        let dr = fb.r2w.rotation_matrix_dw();
+        let dd = fb.r2w.translation_dd();
+        let dw = fb.r2w.translation_dw();
         for r in 0..3 {
             assert!((fb.r2w.rotation_matrix[r] - fm.r2w.rotation_matrix[r]).norm() < 1e-12, "rotation_matrix[{}] row {}", i, r);
+            // The macro twin leaves its inline caches untouched on fixed frames.
+            if !fb.r2w.optimize_rotation {
+                let axis = matrix3d::identity()[r];
+                assert!((dd[r] - fb.r2w.rotation_matrix * axis).norm() < 1e-12);
+                assert_eq!(dw[r].norm(), 0.0);
+                for k in 0..3 {
+                    let e = matrix3d::identity()[k];
+                    let expected = fb.r2w.rotation_matrix * (axis % e);
+                    assert!((dr[r] * e - expected).norm() < 1e-12);
+                }
+                continue;
+            }
             for k in 0..3 {
-                assert!((fb.r2w.rotation_matrix_dw[r][k] - fm.r2w.rotation_matrix_dw[r][k]).norm() < 1e-12,
+                assert!((dr[r][k] - fm.r2w.rotation_matrix_dw[r][k]).norm() < 1e-12,
                     "rotation_matrix_dw[{}][{}] row {}", i, r, k);
             }
-            assert!((fb.r2w.translation_dd[r] - fm.r2w.translation_dd[r]).norm() < 1e-12, "translation_dd[{}][{}]", i, r);
-            assert!((fb.r2w.translation_dw[r] - fm.r2w.translation_dw[r]).norm() < 1e-12, "translation_dw[{}][{}]", i, r);
+            assert!((dd[r] - fm.r2w.translation_dd[r]).norm() < 1e-12, "translation_dd[{}][{}]", i, r);
+            assert!((dw[r] - fm.r2w.translation_dw[r]).norm() < 1e-12, "translation_dw[{}][{}]", i, r);
         }
     }
 }

@@ -280,7 +280,7 @@ fn field_accessors(
                 rw(out, &format!("{js}Unit"), &conv(v3).unwrap(), &format!("e.{name}.unit"));
                 rw(out, &format!("{js}Optimize"), &conv("bool").unwrap(), &format!("e.{name}.optimize"));
                 for i in 0..2 {
-                    ro(out, &format!("{js}UnitD{i}"), &conv(v3).unwrap(), &format!("e.{name}.unit_d[{i}]"));
+                    ro(out, &format!("{js}UnitD{i}"), &conv(v3).unwrap(), &format!("e.{name}.unit_d()[{i}]"));
                 }
             }
             "AngleParam" | "AngleParamF" => {

@@ -809,7 +809,7 @@ fn field_accessors(
                     out.push_str(&format!(
 "#[no_mangle]
 pub unsafe extern \"C\" fn {fn_prefix}_{name}_unit_d{i}(p: *const {ptr_ty}) -> {v3} {{
-    {access}.{name}.unit_d[{i}].into()
+    {access}.{name}.unit_d()[{i}].into()
 }}
 "));
                 }

@@ -11,6 +11,11 @@
 //! name. [`Jacobian`] and [`JacobianModel`] are the `jacobian` root's
 //! diagnostics.
 
+pub(crate) mod derivatives;
+#[doc(hidden)]
+pub use derivatives::Derivatives;
+use derivatives::Slot;
+
 // ---------------------------------------------------------------------------
 // ParamType -- types that can be optimization parameters
 // ---------------------------------------------------------------------------
@@ -161,6 +166,12 @@ impl<T: ParamType> Param<T> {
         Param { optimize: false, value, work: T::default(), index: u32::MAX }
     }
 
+    pub(crate) fn at<F: crate::utils::Float>(&self, data: &[F]) -> T {
+        if self.index == u32::MAX { return self.value; }
+        let i = self.index as usize;
+        T::read_from(&data[i..i + T::SIZE])
+    }
+
     /// Return the current working-copy value (set during `update_params`).
     pub fn work(&self) -> T { self.work }
     /// Return a mutable reference to the current working-copy value.
@@ -219,11 +230,13 @@ pub trait Model {
     fn update_params<F: crate::utils::Float>(&mut self, _data: &[F]) {}
     fn update_self(&mut self) {}
 
-    /// Refresh working values for a generated sweep. Cost evaluation and
-    /// device packing can skip derivative caches. Hand-written models
-    /// keep their normal update unless they opt into the distinction.
+    /// Count active derivative rows before the first host assembly.
     #[doc(hidden)]
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
+    fn __count_derivatives<F: crate::utils::Float>(&self, _data: &[F], _store: &mut Derivatives) {}
+
+    /// Update the model and collect derivatives for one host assembly.
+    #[doc(hidden)]
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], _store: &mut Derivatives) {
         self.update_params(data);
     }
 
@@ -555,12 +568,7 @@ impl<T: ParamType> Model for Param<T> {
     }
 
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        if self.index != u32::MAX {
-            let i = self.index as usize;
-            self.work = T::read_from(&data[i..i + T::SIZE]);
-        } else {
-            self.work = self.value;
-        }
+        self.work = self.at(data);
     }
 
     fn update_self(&mut self) {
@@ -611,10 +619,7 @@ pub struct SimpleEulerAngleParam<T: crate::utils::Float> {
     work: vect3<T>,
     index: u32,
     #[doc(hidden)] pub rotation_matrix: matrix3<T>,
-    /// Precomputed d(rotation_matrix)/d(value.{x,y,z}) -- the pose rotation
-    /// Jacobian, so constraints that differentiate through the rotation read it
-    /// once per pose instead of rebuilding it per observation.
-    #[doc(hidden)] pub rotation_matrix_deriv: [matrix3<T>; 3],
+    derivative_slot: Slot,
 }
 
 impl<T: crate::utils::Float> Default for SimpleEulerAngleParam<T> {
@@ -625,9 +630,7 @@ impl<T: crate::utils::Float> Default for SimpleEulerAngleParam<T> {
             work: vect3::<T>::default(),
             index: u32::MAX,
             rotation_matrix: matrix3::<T>::identity(),
-            rotation_matrix_deriv: [matrix3::<T>::identity(),
-                                    matrix3::<T>::identity(),
-                                    matrix3::<T>::identity()],
+            derivative_slot: Slot::default(),
         }
     }
 }
@@ -647,19 +650,47 @@ impl<T: crate::utils::Float> SimpleEulerAngleParam<T> {
     pub fn index(&self) -> u32 { self.index }
     /// Write per-component indices into `out`, or `u32::MAX` if fixed.
     pub fn write_indices(&self, out: &mut [u32]) { ParamSlot::write_param_indices(self, out) }
-    /// Precompute the rotation matrix and its derivative from current work value.
+    /// Derivatives of the working rotation matrix with respect to the three angles.
     #[doc(hidden)]
-    pub fn __precompute(&mut self) {
-        self.precompute::<true>();
+    pub fn rotation_matrix_deriv(&self) -> [matrix3<T>; 3] {
+        let (s, c) = self.work.sincos();
+        self.derivatives(s, c)
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
+    fn derivatives(&self, s: vect3<T>, c: vect3<T>) -> [matrix3<T>; 3] {
+        matrix3::<T>::rotation_from_euler_angles_sincos_deriv(s, c)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __rotation_matrix_deriv<'a>(&self, store: &'a Derivatives) -> &'a [matrix3<T>; 3] {
+        store.columns::<T>().rotation.get(self.derivative_slot)
+    }
+
+    #[doc(hidden)]
+    pub fn __precompute(&mut self) {
+        self.precompute(None);
+    }
+
+    #[inline]
+    fn update_from<F: crate::utils::Float>(&mut self, data: &[F], store: Option<&mut Derivatives>)
+    where vect3<T>: ParamType {
+        if self.index != u32::MAX {
+            let i = self.index as usize;
+            self.work = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
+        } else { self.work = self.value; }
+        self.precompute(store);
+    }
+
+    #[inline]
+    fn precompute(&mut self, store: Option<&mut Derivatives>) {
         let (s, c) = self.work.sincos();
         self.rotation_matrix = matrix3::<T>::rotation_from_euler_angles_sincos(s, c);
-        if !DERIVATIVES { return; }
-        // Pose rotation Jacobian: dR/d(value.k), read once per pose by the
-        // constraint Jacobian instead of rebuilt from sincos per observation.
-        self.rotation_matrix_deriv = matrix3::<T>::rotation_from_euler_angles_sincos_deriv(s, c);
+        if let Some(store) = store {
+            self.derivative_slot = store.columns_mut::<T>().rotation.push(
+                self.index != u32::MAX, || self.derivatives(s, c),
+            );
+        }
     }
 }
 
@@ -730,14 +761,13 @@ impl<T: crate::utils::Float> Model for SimpleEulerAngleParam<T> where vect3<T>: 
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        self.update_from(data, None);
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        if self.index != u32::MAX {
-            let i = self.index as usize;
-            self.work = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
-        } else { self.work = self.value; }
-        self.precompute::<DERIVATIVES>();
+    fn __count_derivatives<F: crate::utils::Float>(&self, _data: &[F], store: &mut Derivatives) {
+        store.columns_mut::<T>().rotation.count(self.index != u32::MAX);
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        self.update_from(data, Some(store));
     }
     fn update_self(&mut self) {
         self.work = self.value;
@@ -779,11 +809,7 @@ pub struct EulerAngleParam<T: crate::utils::Float> {
     #[doc(hidden)] pub ref_rotation: matrix3<T>,
     #[doc(hidden)] pub delta: vect3<T>,
     #[doc(hidden)] pub rotation_matrix: matrix3<T>,
-    /// Precomputed d(rotation_matrix)/d(delta.{x,y,z}) -- the pose rotation
-    /// Jacobian, so constraints that differentiate through the rotation read it
-    /// once per pose instead of rebuilding R_ref * dR(delta)/ddelta per
-    /// observation.
-    #[doc(hidden)] pub rotation_matrix_deriv: [matrix3<T>; 3],
+    derivative_slot: Slot,
 }
 
 impl<T: crate::utils::Float> Default for EulerAngleParam<T> {
@@ -795,9 +821,7 @@ impl<T: crate::utils::Float> Default for EulerAngleParam<T> {
             ref_rotation: matrix3::<T>::identity(),
             delta: vect3::<T>::default(),
             rotation_matrix: matrix3::<T>::identity(),
-            rotation_matrix_deriv: [matrix3::<T>::identity(),
-                                    matrix3::<T>::identity(),
-                                    matrix3::<T>::identity()],
+            derivative_slot: Slot::default(),
         }
     }
 }
@@ -824,24 +848,49 @@ impl<T: crate::utils::Float> EulerAngleParam<T> {
         self.ref_rotation = compose_reference(self.ref_rotation, self.delta);
         self.delta = vect3::<T>::default();
     }
-    /// Precompute the composed rotation and its derivatives.
+    /// Derivatives of the working rotation matrix with respect to the three local increments.
     #[doc(hidden)]
-    pub fn __precompute(&mut self) {
-        self.precompute::<true>();
+    pub fn rotation_matrix_deriv(&self) -> [matrix3<T>; 3] {
+        let (s, c) = self.delta.sincos();
+        self.derivatives(s, c)
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
+    fn derivatives(&self, s: vect3<T>, c: vect3<T>) -> [matrix3<T>; 3] {
+        matrix3::<T>::rotation_from_euler_angles_sincos_deriv(s, c)
+            .map(|dr| self.ref_rotation * dr)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __rotation_matrix_deriv<'a>(&self, store: &'a Derivatives) -> &'a [matrix3<T>; 3] {
+        store.columns::<T>().rotation.get(self.derivative_slot)
+    }
+
+    #[doc(hidden)]
+    pub fn __precompute(&mut self) {
+        self.precompute(None);
+    }
+
+    #[inline]
+    fn update_from<F: crate::utils::Float>(&mut self, data: &[F], store: Option<&mut Derivatives>)
+    where vect3<T>: ParamType {
+        if self.index != u32::MAX {
+            let i = self.index as usize;
+            self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
+        } else { self.delta = vect3::<T>::default(); }
+        self.precompute(store);
+    }
+
+    #[inline]
+    fn precompute(&mut self, store: Option<&mut Derivatives>) {
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<T>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix = self.ref_rotation * dea_rot;
-        if !DERIVATIVES { return; }
-        // Pose rotation Jacobian: the composed rotation is linear in the delta
-        // rotation, so d(R_ref*R(d))/dd.k = R_ref * dR(d)/dd.k. Read once per
-        // pose by the constraint Jacobian instead of composed per observation.
-        let dea_rot_deriv = matrix3::<T>::rotation_from_euler_angles_sincos_deriv(s, c);
-        self.rotation_matrix_deriv = [self.ref_rotation * dea_rot_deriv[0],
-                                      self.ref_rotation * dea_rot_deriv[1],
-                                      self.ref_rotation * dea_rot_deriv[2]];
+        if let Some(store) = store {
+            self.derivative_slot = store.columns_mut::<T>().rotation.push(
+                self.index != u32::MAX, || self.derivatives(s, c),
+            );
+        }
     }
 }
 
@@ -916,14 +965,13 @@ impl<T: crate::utils::Float> Model for EulerAngleParam<T> where vect3<T>: ParamT
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        self.update_from(data, None);
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        if self.index != u32::MAX {
-            let i = self.index as usize;
-            self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
-        } else { self.delta = vect3::<T>::default(); }
-        self.precompute::<DERIVATIVES>();
+    fn __count_derivatives<F: crate::utils::Float>(&self, _data: &[F], store: &mut Derivatives) {
+        store.columns_mut::<T>().rotation.count(self.index != u32::MAX);
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        self.update_from(data, Some(store));
     }
     fn update_self(&mut self) {
         self.ref_rotation = matrix3::<T>::rotation_from_euler_angles(self.value);
@@ -1020,8 +1068,7 @@ pub struct MixedEulerAngleParam<T: crate::utils::Float, H: crate::utils::Wide<T>
     /// The composed rotation in `H`, and narrowed to `T`.
     #[doc(hidden)] pub rotation_matrix_wide: matrix3<H>,
     #[doc(hidden)] pub rotation_matrix: matrix3<T>,
-    /// d(rotation_matrix)/d(delta.{x,y,z}), composed in `H` and narrowed.
-    #[doc(hidden)] pub rotation_matrix_deriv: [matrix3<T>; 3],
+    derivative_slot: Slot,
 }
 
 /// `v` with every component narrowed to `T`.
@@ -1044,9 +1091,7 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Default for MixedEulerAng
             delta: vect3::<H>::default(),
             rotation_matrix_wide: matrix3::<H>::identity(),
             rotation_matrix: matrix3::<T>::identity(),
-            rotation_matrix_deriv: [matrix3::<T>::identity(),
-                                    matrix3::<T>::identity(),
-                                    matrix3::<T>::identity()],
+            derivative_slot: Slot::default(),
         }
     }
 }
@@ -1072,24 +1117,50 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> MixedEulerAngleParam<T, H
         self.ref_rotation = compose_reference(self.ref_rotation, self.delta);
         self.delta = vect3::<H>::default();
     }
-    /// Precompute the wide and narrow rotation matrices and the narrow Jacobian.
+    /// Derivatives of the working rotation matrix with respect to the three local increments.
     #[doc(hidden)]
-    pub fn __precompute(&mut self) {
-        self.precompute::<true>();
+    pub fn rotation_matrix_deriv(&self) -> [matrix3<T>; 3] {
+        let (s, c) = self.delta.sincos();
+        self.derivatives(s, c)
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
+    fn derivatives(&self, s: vect3<H>, c: vect3<H>) -> [matrix3<T>; 3] {
+        matrix3::<H>::rotation_from_euler_angles_sincos_deriv(s, c)
+            .map(|dr| narrow_matrix3(self.ref_rotation * dr))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __rotation_matrix_deriv<'a>(&self, store: &'a Derivatives) -> &'a [matrix3<T>; 3] {
+        store.columns::<T>().rotation.get(self.derivative_slot)
+    }
+
+    #[doc(hidden)]
+    pub fn __precompute(&mut self) {
+        self.precompute(None);
+    }
+
+    #[inline]
+    fn update_from<F: crate::utils::Float>(&mut self, data: &[F], store: Option<&mut Derivatives>)
+    where vect3<H>: ParamType {
+        if self.index != u32::MAX {
+            let i = self.index as usize;
+            self.delta = <vect3<H> as ParamType>::read_from(&data[i..i + 3]);
+        } else { self.delta = vect3::<H>::default(); }
+        self.precompute(store);
+    }
+
+    #[inline]
+    fn precompute(&mut self, store: Option<&mut Derivatives>) {
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<H>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix_wide = self.ref_rotation * dea_rot;
         self.rotation_matrix = narrow_matrix3(self.rotation_matrix_wide);
-        if !DERIVATIVES { return; }
-        // d(R_ref*R(d))/dd.k = R_ref * dR(d)/dd.k, composed in H and
-        // narrowed once per pose.
-        let dea_rot_deriv = matrix3::<H>::rotation_from_euler_angles_sincos_deriv(s, c);
-        self.rotation_matrix_deriv = [narrow_matrix3(self.ref_rotation * dea_rot_deriv[0]),
-                                      narrow_matrix3(self.ref_rotation * dea_rot_deriv[1]),
-                                      narrow_matrix3(self.ref_rotation * dea_rot_deriv[2])];
+        if let Some(store) = store {
+            self.derivative_slot = store.columns_mut::<T>().rotation.push(
+                self.index != u32::MAX, || self.derivatives(s, c),
+            );
+        }
     }
 }
 
@@ -1166,14 +1237,13 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Model for MixedEulerAngle
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        self.update_from(data, None);
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        if self.index != u32::MAX {
-            let i = self.index as usize;
-            self.delta = <vect3<H> as ParamType>::read_from(&data[i..i + 3]);
-        } else { self.delta = vect3::<H>::default(); }
-        self.precompute::<DERIVATIVES>();
+    fn __count_derivatives<F: crate::utils::Float>(&self, _data: &[F], store: &mut Derivatives) {
+        store.columns_mut::<T>().rotation.count(self.index != u32::MAX);
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        self.update_from(data, Some(store));
     }
     fn update_self(&mut self) {
         self.ref_rotation = matrix3::<H>::rotation_from_euler_angles(self.value);
@@ -1239,10 +1309,7 @@ pub struct QuaternionParam<T: crate::utils::Float> {
     #[doc(hidden)] pub ref_rotation: matrix3<T>,
     #[doc(hidden)] pub delta: vect3<T>,
     #[doc(hidden)] pub rotation_matrix: matrix3<T>,
-    /// Precomputed d(rotation_matrix)/d(delta.{x,y,z}) -- the pose rotation
-    /// Jacobian, so constraints that differentiate through the retraction read
-    /// it once per pose instead of recomputing it per observation.
-    #[doc(hidden)] pub rotation_matrix_deriv: [matrix3<T>; 3],
+    derivative_slot: Slot,
 }
 
 impl<T: crate::utils::Float> Default for QuaternionParam<T> {
@@ -1255,9 +1322,7 @@ impl<T: crate::utils::Float> Default for QuaternionParam<T> {
             ref_rotation: matrix3::<T>::identity(),
             delta: vect3::<T>::default(),
             rotation_matrix: matrix3::<T>::identity(),
-            rotation_matrix_deriv: [matrix3::<T>::identity(),
-                                    matrix3::<T>::identity(),
-                                    matrix3::<T>::identity()],
+            derivative_slot: Slot::default(),
         }
     }
 }
@@ -1336,23 +1401,45 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
         let f = |v: T| v.to_f64().unwrap();
         [f(q.t), f(q.v.x), f(q.v.y), f(q.v.z)]
     }
-    /// Precompute the composed rotation R_ref * R(delta) and its Jacobian.
+    /// Derivatives of the working rotation matrix with respect to the three local increments.
     #[doc(hidden)]
-    pub fn __precompute(&mut self) {
-        self.precompute::<true>();
+    pub fn rotation_matrix_deriv(&self) -> [matrix3<T>; 3] {
+        derivatives::rotation(self.ref_rotation, self.delta)
     }
 
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
-        let dea_rot = matrix3::<T>::from_rotation_vector_small(self.delta);
-        self.rotation_matrix = self.ref_rotation * dea_rot;
-        if !DERIVATIVES { return; }
-        // Compose the retraction's Jacobian with the reference: the composed
-        // rotation is linear in the retraction, so d(R_ref*R(d))/dd.k =
-        // R_ref * dR(d)/dd.k. Read once per pose by the constraint Jacobian.
-        let d = matrix3::<T>::from_rotation_vector_small_deriv(self.delta);
-        self.rotation_matrix_deriv = [self.ref_rotation * d[0],
-                                      self.ref_rotation * d[1],
-                                      self.ref_rotation * d[2]];
+    #[doc(hidden)]
+    #[inline]
+    pub fn __rotation_matrix_deriv<'a>(&self, store: &'a Derivatives) -> &'a [matrix3<T>; 3] {
+        store.columns::<T>().rotation.get(self.derivative_slot)
+    }
+
+    #[doc(hidden)]
+    pub fn __precompute(&mut self) {
+        self.precompute(None);
+    }
+
+    #[inline]
+    fn update_from<F: crate::utils::Float>(&mut self, data: &[F], store: Option<&mut Derivatives>)
+    where vect3<T>: ParamType {
+        if self.index != u32::MAX {
+            let i = self.index as usize;
+            self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
+        } else { self.delta = vect3::<T>::default(); }
+        self.precompute(store);
+    }
+
+    #[inline]
+    fn precompute(&mut self, store: Option<&mut Derivatives>) {
+        self.rotation_matrix = if derivatives::zero(self.delta) {
+            self.ref_rotation
+        } else {
+            self.ref_rotation * matrix3::<T>::from_rotation_vector_small(self.delta)
+        };
+        if let Some(store) = store {
+            self.derivative_slot = store.columns_mut::<T>().rotation.push(
+                self.index != u32::MAX, || self.rotation_matrix_deriv(),
+            );
+        }
     }
 }
 
@@ -1432,14 +1519,13 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
         }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        self.update_from(data, None);
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        if self.index != u32::MAX {
-            let i = self.index as usize;
-            self.delta = <vect3<T> as ParamType>::read_from(&data[i..i + 3]);
-        } else { self.delta = vect3::<T>::default(); }
-        self.precompute::<DERIVATIVES>();
+    fn __count_derivatives<F: crate::utils::Float>(&self, _data: &[F], store: &mut Derivatives) {
+        store.columns_mut::<T>().rotation.count(self.index != u32::MAX);
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        self.update_from(data, Some(store));
     }
     fn update_self(&mut self) {
         self.ref_value = Self::reference(self.value);
@@ -1527,10 +1613,13 @@ macro_rules! impl_model_collection {
                 for item in self.$iter_mut() { item.deserialize_params(data); }
             }
             fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-                self.__update_params::<F, true>(data);
+                for item in self.$iter_mut() { item.update_params(data); }
             }
-            fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-                for item in self.$iter_mut() { item.__update_params::<F, DERIVATIVES>(data); }
+            fn __count_derivatives<F: crate::utils::Float>(&self, data: &[F], store: &mut Derivatives) {
+                for item in self.iter() { item.__count_derivatives(data, store); }
+            }
+            fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+                for item in self.$iter_mut() { item.__linearize(data, store); }
             }
             fn update_self(&mut self) {
                 for item in self.$iter_mut() { item.update_self(); }
@@ -1567,10 +1656,13 @@ impl<T: Model> Model for crate::refs::Arena<T> {
         for item in self.iter_mut() { item.deserialize_params(data); }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        for item in self.iter_mut() { item.update_params(data); }
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        for item in self.iter_mut() { item.__update_params::<F, DERIVATIVES>(data); }
+    fn __count_derivatives<F: crate::utils::Float>(&self, data: &[F], store: &mut Derivatives) {
+        for item in self.iter() { item.__count_derivatives(data, store); }
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        for item in self.iter_mut() { item.__linearize(data, store); }
     }
     fn update_self(&mut self) {
         for item in self.iter_mut() { item.update_self(); }
@@ -1600,10 +1692,13 @@ impl<T: Model> Model for Option<T> {
         if let Some(inner) = self { inner.deserialize_params(data); }
     }
     fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
+        if let Some(inner) = self { inner.update_params(data); }
     }
-    fn __update_params<F: crate::utils::Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
-        if let Some(inner) = self { inner.__update_params::<F, DERIVATIVES>(data); }
+    fn __count_derivatives<F: crate::utils::Float>(&self, data: &[F], store: &mut Derivatives) {
+        if let Some(inner) = self { inner.__count_derivatives(data, store); }
+    }
+    fn __linearize<F: crate::utils::Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        if let Some(inner) = self { inner.__linearize(data, store); }
     }
     fn update_self(&mut self) {
         if let Some(inner) = self { inner.update_self(); }

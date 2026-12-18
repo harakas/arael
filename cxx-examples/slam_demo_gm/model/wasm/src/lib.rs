@@ -1107,11 +1107,11 @@ impl PointLandmark {
     }
     #[wasm_bindgen(getter, js_name = "dirUnitD0")]
     pub fn dir_unit_d0(&self) -> Result<JsValue, JsValue> {
-        self.with(|e| vect3_to_js(e.dir.unit_d[0]))
+        self.with(|e| vect3_to_js(e.dir.unit_d()[0]))
     }
     #[wasm_bindgen(getter, js_name = "dirUnitD1")]
     pub fn dir_unit_d1(&self) -> Result<JsValue, JsValue> {
-        self.with(|e| vect3_to_js(e.dir.unit_d[1]))
+        self.with(|e| vect3_to_js(e.dir.unit_d()[1]))
     }
     #[wasm_bindgen(getter, js_name = "rho")]
     pub fn rho(&self) -> Result<f64, JsValue> {

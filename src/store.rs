@@ -250,6 +250,7 @@ impl Context {
     /// on a GPU starts so, and builds none.
     pub fn clear_blocks(&mut self) {
         self.blocks = None;
+        self.derivatives = None;
         self.blocks_len = 0;
         self.shape.clear();
         self.keep = 0;
@@ -279,6 +280,7 @@ impl Context {
     /// front of the list. The two come together because a build needs
     /// both and taking them one at a time would borrow the context twice.
     pub fn stores_mut<S: BlockStore>(&mut self, n: usize) -> (&mut [S], &Cut) {
+        if let Some(rows) = &mut self.derivatives { rows.reset_shape(); }
         let n = n.max(1);
         let Context { blocks, blocks_len, cut, .. } = self;
         let v = ensure::<S>(blocks, blocks_len, n);
@@ -296,6 +298,23 @@ impl Context {
         let Context { blocks, blocks_len, cut, sweeps, .. } = self;
         let v = ensure::<S>(blocks, blocks_len, n);
         (&mut v[..n], &*cut, sweeps)
+    }
+
+    /// The stores and the single set of derivative rows for a host assembly.
+    #[doc(hidden)]
+    pub fn assembly_parts_mut<S: BlockStore>(&mut self)
+        -> (&mut [S], &Cut, &mut ParTiming, &mut crate::model::Derivatives)
+    {
+        let n = self.blocks_len.max(1);
+        let Context { blocks, blocks_len, cut, sweeps, derivatives, .. } = self;
+        let v = ensure::<S>(blocks, blocks_len, n);
+        (&mut v[..n], &*cut, sweeps, derivatives.get_or_insert_with(Default::default))
+    }
+
+    /// Allocated bytes in the built-in host derivative arrays, including unused capacity.
+    #[doc(hidden)]
+    pub fn derivative_bytes(&self) -> usize {
+        self.derivatives.as_ref().map_or(0, |d| d.bytes())
     }
 
     /// How this solve's walks are divided among its stores.

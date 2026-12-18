@@ -23,7 +23,7 @@
 //! (see `examples/plane_slam_demo.rs` for that form); this is the
 //! hand-written in-tree version.
 
-use crate::model::{Component, Model, Param, ParamType};
+use crate::model::{Component, Derivatives, Model, Param, ParamType, derivatives::Slot};
 use crate::matrix::matrix3;
 use crate::quatern::quatern;
 use crate::utils::Float;
@@ -52,10 +52,7 @@ where
     /// read it after `deserialize`. During a solve it holds the embed at the
     /// current delta, refreshed by the update paths.
     pub unit: vect3<T>,
-    /// Jacobian cache `[d(unit)/d(d.x), d(unit)/d(d.y)]`, read by constraint
-    /// Jacobians; refreshed with `unit` (skipped while the direction is
-    /// frozen).
-    pub unit_d: [vect3<T>; 2],
+    derivative_slot: Slot,
 }
 
 /// Shorthand for the f32 instantiation; `UnitVecParam<f32>` works
@@ -79,7 +76,7 @@ where
             rot: matrix3::identity(),
             d: Param::new(vect2::new(T::zero(), T::zero())),
             unit: dir,
-            unit_d: [vect3::new(T::zero(), T::zero(), T::zero()); 2],
+            derivative_slot: Slot::default(),
         };
         Component::start(&mut p);
         p.__precompute_symbolic();
@@ -110,16 +107,8 @@ where
         [f(q.t), f(q.v.x), f(q.v.y), f(q.v.z)]
     }
 
-    /// The hand-written twin of the generated symbolic precompute: the
-    /// chart embed at the current delta into `unit`, and its Jacobian into
-    /// `unit_d` (skipped while the delta has no slot -- nothing reads it
-    /// then).
     #[doc(hidden)]
     pub fn __precompute_symbolic(&mut self) {
-        self.precompute::<true>();
-    }
-
-    fn precompute<const DERIVATIVES: bool>(&mut self) {
         let d = self.d.work();
         let u = d.x * d.x + d.y * d.y;
         let s2 = T::one() + u * c(0.25);
@@ -129,21 +118,31 @@ where
             -d.x / s2,
         );
         self.unit = self.rot * local;
-        if DERIVATIVES && self.d.index() != u32::MAX {
-            let inv2 = T::one() / (s2 * s2);
-            let half = c::<T>(0.5);
-            let dlocal_dx = vect3::new(
-                -d.x * inv2,
-                -(d.x * d.y * half) * inv2,
-                -(s2 - d.x * d.x * half) * inv2,
-            );
-            let dlocal_dy = vect3::new(
-                -d.y * inv2,
-                (s2 - d.y * d.y * half) * inv2,
-                (d.x * d.y * half) * inv2,
-            );
-            self.unit_d = [self.rot * dlocal_dx, self.rot * dlocal_dy];
-        }
+    }
+
+    /// The two derivatives of the working direction with respect to the tangent step.
+    pub fn unit_d(&self) -> [vect3<T>; 2] {
+        let d = self.d.work();
+        let s2 = T::one() + (d.x * d.x + d.y * d.y) * c(0.25);
+        let inv2 = T::one() / (s2 * s2);
+        let half = c::<T>(0.5);
+        let dlocal_dx = vect3::new(
+            -d.x * inv2,
+            -(d.x * d.y * half) * inv2,
+            -(s2 - d.x * d.x * half) * inv2,
+        );
+        let dlocal_dy = vect3::new(
+            -d.y * inv2,
+            (s2 - d.y * d.y * half) * inv2,
+            (d.x * d.y * half) * inv2,
+        );
+        [self.rot * dlocal_dx, self.rot * dlocal_dy]
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __unit_d<'a>(&self, store: &'a Derivatives) -> &'a [vect3<T>; 2] {
+        store.columns::<T>().direction.get(self.derivative_slot)
     }
 }
 
@@ -217,11 +216,17 @@ where
         Model::update_self(self);
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
-        self.__update_params::<F, true>(data);
-    }
-    fn __update_params<F: Float, const DERIVATIVES: bool>(&mut self, data: &[F]) {
         Model::update_params(&mut self.d, data);
-        self.precompute::<DERIVATIVES>();
+        self.__precompute_symbolic();
+    }
+    fn __count_derivatives<F: Float>(&self, _data: &[F], store: &mut Derivatives) {
+        store.columns_mut::<T>().direction.count(self.d.index() != u32::MAX);
+    }
+    fn __linearize<F: Float>(&mut self, data: &[F], store: &mut Derivatives) {
+        self.update_params(data);
+        self.derivative_slot = store.columns_mut::<T>().direction.push(
+            self.d.index() != u32::MAX, || self.unit_d(),
+        );
     }
     fn update_self(&mut self) {
         Model::update_self(&mut self.d);
@@ -306,17 +311,12 @@ mod tests {
     }
 
     #[test]
-    fn jacobian_cache_matches_finite_differences() {
+    fn derivatives_match_finite_differences() {
         let mut p = UnitVecParam::<f64>::new(vect3::new(0.3, -0.8, 0.51));
-        // A serialize pass assigns the delta its live index, so the guarded
-        // cache fills.
-        Model::serialize_params(&mut p, &mut std::vec::Vec::<f64>::new());
-        // Drive the proper cycle: value -> update_self syncs the working
-        // copy and refreshes unit + unit_d.
         let at = |p: &mut UnitVecParam<f64>, dx: f64, dy: f64| -> (vect3<f64>, [vect3<f64>; 2]) {
             p.d.value = vect2::new(dx, dy);
             Model::update_self(p);
-            (p.unit, p.unit_d)
+            (p.unit, p.unit_d())
         };
         for (dx, dy) in [(0.0, 0.0), (0.15, -0.35)] {
             let (_, cache) = at(&mut p, dx, dy);
@@ -334,9 +334,8 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// serde: the direction, and whether it is optimized. The chart quaternion,
-// its matrix, the tangent delta and the Jacobian cache are all rebuilt from
-// the direction on load -- the delta is zero at rest, and the rest follow.
+// Serialize the direction and its flag. Rebuild the chart on load
+// and start with a zero tangent step.
 // ---------------------------------------------------------------------------
 
 impl<T: Float> serde::Serialize for UnitVecParam<T>

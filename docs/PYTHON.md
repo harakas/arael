@@ -308,6 +308,13 @@ vn.h = [[1.0, 0.5, 0.0, -0.2], [0.0, 1.0, 0.3, 0.4]]
 vn.h[1][3]                   # 0.4
 ```
 
+### Unit directions
+
+A `UnitVecParam` field named `dir` exposes two read-only properties,
+`landmark.dir_unit_d0` and `landmark.dir_unit_d1`. Each computes one
+direction derivative at the current tangent step. These properties
+also work when the direction is fixed.
+
 ### Transforms
 
 A `TransformParam` or `ScaledTransformParam` field is reachable two

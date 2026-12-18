@@ -5,9 +5,9 @@
 //! A [`Context`] is what a caller holds across solves
 //! ([`LmSession`](crate::simple_lm::LmSession),
 //! [`lm_solve_with_context`](crate::simple_lm::lm_solve_with_context)):
-//! it owns one block store per thread, type-erased, so the root carries
-//! no field for them, and the [`SweepReport`] a solve's result carries
-//! comes from it. The stores themselves, the cut that divides the walks
+//! it owns one block store per thread and one set of built-in derivative
+//! rows shared by the threads. It also provides the [`SweepReport`] in a
+//! solve's result. The stores themselves, the cut that divides the walks
 //! among them and the accessors the generated code uses are the inner
 //! API in [`crate::store`]. Without the `threads` feature, or with
 //! `seq`, a solve has one store and it is the whole model.
@@ -158,6 +158,8 @@ pub struct Context {
     /// says how much of it this solve uses.
     pub(crate) blocks: Option<Box<dyn AnyStore>>,
     pub(crate) blocks_len: usize,
+    /// Host derivative rows are shared by all workers and rebuilt every assembly.
+    pub(crate) derivatives: Option<Box<crate::model::Derivatives>>,
     /// The shape the stores were built for: the model's count per
     /// block array, as the generated `__shape` reads it. A direct call
     /// with a model of another shape trips on it.
@@ -226,6 +228,7 @@ impl Clone for Context {
             runtime_coo: self.runtime_coo,
             blocks: self.blocks.as_ref().map(|b| b.store_clone()),
             blocks_len: self.blocks_len,
+            derivatives: None,
             shape: self.shape.clone(),
             keep: self.keep,
             whole: self.whole,
@@ -247,6 +250,7 @@ impl Context {
         Context {
             threads: 1, timing: false, runtime_coo: false,
             blocks: None, blocks_len: 0, shape: Vec::new(), keep: 0, whole: StoreFootprint::default(),
+            derivatives: None,
             cut: Cut::new(), sweeps: ParTiming::default(),
         }
     }

@@ -221,8 +221,10 @@ views are named by their container's nature: `PathPosesDeque`,
   `QuaternionParam`); `TransformParam` exposes translation, rotation,
   and per-half optimize flags, `ScaledTransformParam` those plus
   `scale` and `optimize_scale`; `UnitVecParam` exposes `unit`, its
-  `optimize` flag and the read-only chart basis `unit_d0`/`unit_d1`
-  (for covariance Jacobians); `AngleParam` exposes `<f>_angle` (read/write + optimize)
+  `optimize` flag and two read-only direction derivatives. For a field
+  named `dir`, `dir_unit_d0()` and `dir_unit_d1()` compute the current
+  tangent basis for covariance calculations, including fixed directions.
+  `AngleParam` exposes `<f>_angle` (read/write + optimize)
   and the read-only `<f>_rotation_matrix`. User `#[arael(component)]` structs surface like nested
   sub-models: their fields (set-before / read-after values included)
   behind an accessor. Entity wrappers carry

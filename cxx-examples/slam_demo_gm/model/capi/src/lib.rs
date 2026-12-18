@@ -3218,11 +3218,11 @@ pub unsafe extern "C" fn path_point_landmark_dir_set_optimize(p: *mut PointLandm
 }
 #[no_mangle]
 pub unsafe extern "C" fn path_point_landmark_dir_unit_d0(p: *const PointLandmark) -> CVec3F64 {
-    (*p).dir.unit_d[0].into()
+    (*p).dir.unit_d()[0].into()
 }
 #[no_mangle]
 pub unsafe extern "C" fn path_point_landmark_dir_unit_d1(p: *const PointLandmark) -> CVec3F64 {
-    (*p).dir.unit_d[1].into()
+    (*p).dir.unit_d()[1].into()
 }
 #[no_mangle]
 pub unsafe extern "C" fn path_point_landmark_rho(p: *const PointLandmark) -> f64 {
