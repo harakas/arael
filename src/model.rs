@@ -847,6 +847,13 @@ impl<T: crate::utils::Float> EulerAngleParam<T> {
     }
 
     fn precompute<const DERIVATIVES: bool>(&mut self) {
+        if zero_step(self.delta) {
+            self.rotation_matrix = self.ref_rotation;
+            if DERIVATIVES {
+                self.rotation_matrix_deriv = zero_step_rotation_deriv(self.ref_rotation);
+            }
+            return;
+        }
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<T>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix = self.ref_rotation * dea_rot;
@@ -969,6 +976,26 @@ impl<T: crate::utils::Float> Model for EulerAngleParam<T> where vect3<T>: ParamT
             self.delta = vect3::<T>::default();
         }
     }
+}
+
+/// Whether a step is exactly zero. Every linearization of a solve is at a
+/// zero step: an accepted step is folded into the reference first.
+#[inline]
+pub(crate) fn zero_step<T: crate::utils::Float>(v: vect3<T>) -> bool {
+    v.x == T::zero() && v.y == T::zero() && v.z == T::zero()
+}
+
+/// The derivatives of `r * R(step)` by the step's three components at a
+/// zero step, for the Euler-angle and the rotation-vector `R` alike: `r`
+/// times the cross-product matrix of each basis vector, whose columns are
+/// `r`'s columns with signs.
+#[inline]
+pub(crate) fn zero_step_rotation_deriv<T: crate::utils::Float>(r: matrix3<T>) -> [matrix3<T>; 3] {
+    let [x, y, z] = r.transpose().rows;
+    let o = vect3::<T>::default();
+    [matrix3::from_cols(o, z, -y),
+     matrix3::from_cols(-z, o, x),
+     matrix3::from_cols(y, -x, o)]
 }
 
 /// An Euler-angle reference rotation moved by the step `delta`: `r
@@ -1095,6 +1122,14 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> MixedEulerAngleParam<T, H
     }
 
     fn precompute<const DERIVATIVES: bool>(&mut self) {
+        if zero_step(self.delta) {
+            self.rotation_matrix_wide = self.ref_rotation;
+            self.rotation_matrix = narrow_matrix3(self.ref_rotation);
+            if DERIVATIVES {
+                self.rotation_matrix_deriv = zero_step_rotation_deriv(self.ref_rotation).map(narrow_matrix3);
+            }
+            return;
+        }
         let (s, c) = self.delta.sincos();
         let dea_rot = matrix3::<H>::rotation_from_euler_angles_sincos(s, c);
         self.rotation_matrix_wide = self.ref_rotation * dea_rot;
@@ -1359,6 +1394,13 @@ impl<T: crate::utils::Float> QuaternionParam<T> {
     }
 
     fn precompute<const DERIVATIVES: bool>(&mut self) {
+        if zero_step(self.delta) {
+            self.rotation_matrix = self.ref_rotation;
+            if DERIVATIVES {
+                self.rotation_matrix_deriv = zero_step_rotation_deriv(self.ref_rotation);
+            }
+            return;
+        }
         let dea_rot = matrix3::<T>::from_rotation_vector_small(self.delta);
         self.rotation_matrix = self.ref_rotation * dea_rot;
         if !DERIVATIVES { return; }

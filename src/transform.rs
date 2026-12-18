@@ -65,7 +65,7 @@
 //! have.
 
 use crate::matrix::matrix3;
-use crate::model::{Component, Model, Param, ParamType};
+use crate::model::{Component, Model, Param, ParamType, zero_step, zero_step_rotation_deriv};
 use crate::quatern::quatern;
 use crate::twist::{carry, twist3};
 use crate::utils::Float;
@@ -183,33 +183,58 @@ where
 
     fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (w, d) = (self.w.work(), self.d.work());
-        self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
-        self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
+        (self.rotation_matrix, self.translation) = pose_at(self.ref_rotation, self.ref_translation, w, d);
         if !DERIVATIVES { return; }
         if self.w.index() != u32::MAX {
-            // The composed rotation is linear in the retraction, so
-            // d(R_ref R(w))/dw.k = R_ref dR(w)/dw.k -- the same identity
-            // QuaternionParam uses.
-            let dr = matrix3::<T>::from_rotation_vector_small_deriv(w);
-            self.rotation_matrix_dw = [self.ref_rotation * dr[0],
-                            self.ref_rotation * dr[1],
-                            self.ref_rotation * dr[2]];
-            // d(carry)/dw.k = (e_k x d)/2 + (e_k x (w x d) + w x (e_k x d))/6
-            let wxd = w % d;
-            for k in 0..3 {
-                let e = basis::<T>(k);
-                let t = (e % d) * cf::<T>(0.5)
-                    + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0);
-                self.translation_dw[k] = self.ref_rotation * t;
-            }
+            self.rotation_matrix_dw = rotation_dw(self.ref_rotation, w);
+            self.translation_dw = translation_dw(self.ref_rotation, w, d);
         }
         if self.d.index() != u32::MAX {
-            // d(carry)/dd.k is the carry applied to the basis vector.
-            for k in 0..3 {
-                self.translation_dd[k] = self.ref_rotation * carry(w, basis::<T>(k));
-            }
+            self.translation_dd = translation_dd(self.ref_rotation, w);
         }
     }
+}
+
+/// The rotation and translation at the step `(w, d)` from the reference
+/// `(r, t)`.
+fn pose_at<T: Float>(r: matrix3<T>, t: vect3<T>, w: vect3<T>, d: vect3<T>) -> (matrix3<T>, vect3<T>) {
+    if zero_step(w) && zero_step(d) {
+        return (r, t);
+    }
+    (r * matrix3::<T>::from_rotation_vector_small(w), t + r * carry(w, d))
+}
+
+/// `d(rotation)/dw` at the step `w`. The composed rotation is linear in
+/// the retraction, so `d(R_ref R(w))/dw.k = R_ref dR(w)/dw.k` -- the same
+/// identity QuaternionParam uses.
+fn rotation_dw<T: Float>(r: matrix3<T>, w: vect3<T>) -> [matrix3<T>; 3] {
+    if zero_step(w) {
+        return zero_step_rotation_deriv(r);
+    }
+    matrix3::<T>::from_rotation_vector_small_deriv(w).map(|dr| r * dr)
+}
+
+/// `d(translation)/dw` at the step `(w, d)`:
+/// `d(carry)/dw.k = (e_k x d)/2 + (e_k x (w x d) + w x (e_k x d))/6`.
+/// Every term has a factor `d`.
+fn translation_dw<T: Float>(r: matrix3<T>, w: vect3<T>, d: vect3<T>) -> [vect3<T>; 3] {
+    if zero_step(d) {
+        return [vect3::new(T::zero(), T::zero(), T::zero()); 3];
+    }
+    let wxd = w % d;
+    std::array::from_fn(|k| {
+        let e = basis::<T>(k);
+        r * ((e % d) * cf::<T>(0.5) + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0))
+    })
+}
+
+/// `d(translation)/dd` at the step `w`: the carry applied to each basis
+/// vector, which at a zero `w` is the basis vector itself.
+fn translation_dd<T: Float>(r: matrix3<T>, w: vect3<T>) -> [vect3<T>; 3] {
+    if zero_step(w) {
+        return r.transpose().rows;
+    }
+    std::array::from_fn(|k| r * carry(w, basis::<T>(k)))
 }
 
 fn cf<T: Float>(x: f64) -> T {
@@ -390,6 +415,8 @@ mod tests {
         };
         for (w0, d0) in [
             (vect3::new(0.0, 0.0, 0.0), vect3::new(0.0, 0.0, 0.0)),
+            (vect3::new(0.0, 0.0, 0.0), vect3::new(0.3, -0.2, 0.15)),
+            (vect3::new(0.08, -0.05, 0.11), vect3::new(0.0, 0.0, 0.0)),
             (vect3::new(0.08, -0.05, 0.11), vect3::new(0.3, -0.2, 0.15)),
         ] {
             at(&mut p, w0, d0);
@@ -416,6 +443,37 @@ mod tests {
                 let tm = p.translation;
                 let fd = (tp - tm) * (1.0 / (2.0 * eps));
                 assert!((tr_dd[k] - fd).norm() < 1e-6, "translation_dd[{}]", k);
+            }
+        }
+    }
+
+    /// A step with a zero half takes a shorter path. Its results must equal
+    /// the general formulas evaluated at that step.
+    #[test]
+    fn zero_steps_equal_the_general_formulas() {
+        let mut p = sample();
+        let zero = vect3::new(0.0, 0.0, 0.0);
+        let (w1, d1) = (vect3::new(0.08, -0.05, 0.11), vect3::new(0.3, -0.2, 0.15));
+        let parts = |v: vect3<f64>| [v.x, v.y, v.z];
+        for (w, d) in [(zero, zero), (zero, d1), (w1, zero), (w1, d1)] {
+            p.w.value = w;
+            p.d.value = d;
+            Model::update_self(&mut p);
+            let r = p.ref_rotation;
+            let rotation = r * matrix3::from_rotation_vector_small(w);
+            let dr = matrix3::from_rotation_vector_small_deriv(w);
+            let wxd = w % d;
+            assert_eq!(parts(p.translation), parts(p.ref_translation + r * carry(w, d)));
+            for k in 0..3 {
+                assert_eq!(parts(p.rotation_matrix[k]), parts(rotation[k]));
+                let dk = r * dr[k];
+                for row in 0..3 {
+                    assert_eq!(parts(p.rotation_matrix_dw[k][row]), parts(dk[row]));
+                }
+                let e = basis::<f64>(k);
+                let t = (e % d) * 0.5 + ((e % wxd) + (w % (e % d))) * (1.0 / 6.0);
+                assert_eq!(parts(p.translation_dw[k]), parts(r * t));
+                assert_eq!(parts(p.translation_dd[k]), parts(r * carry(w, e)));
             }
         }
     }
@@ -700,27 +758,15 @@ where
 
     fn precompute<const DERIVATIVES: bool>(&mut self) {
         let (w, d) = (self.w.work(), self.d.work());
-        self.rotation_matrix = self.ref_rotation * matrix3::<T>::from_rotation_vector_small(w);
-        self.translation = self.ref_translation + self.ref_rotation * carry(w, d);
+        (self.rotation_matrix, self.translation) = pose_at(self.ref_rotation, self.ref_translation, w, d);
         self.scale_factor = self.log_s.work().exp();
         if !DERIVATIVES { return; }
         if self.w.index() != u32::MAX {
-            let dr = matrix3::<T>::from_rotation_vector_small_deriv(w);
-            self.rotation_matrix_dw = [self.ref_rotation * dr[0],
-                            self.ref_rotation * dr[1],
-                            self.ref_rotation * dr[2]];
-            let wxd = w % d;
-            for k in 0..3 {
-                let e = basis::<T>(k);
-                let t = (e % d) * cf::<T>(0.5)
-                    + ((e % wxd) + (w % (e % d))) * cf::<T>(1.0 / 6.0);
-                self.translation_dw[k] = self.ref_rotation * t;
-            }
+            self.rotation_matrix_dw = rotation_dw(self.ref_rotation, w);
+            self.translation_dw = translation_dw(self.ref_rotation, w, d);
         }
         if self.d.index() != u32::MAX {
-            for k in 0..3 {
-                self.translation_dd[k] = self.ref_rotation * carry(w, basis::<T>(k));
-            }
+            self.translation_dd = translation_dd(self.ref_rotation, w);
         }
     }
 }
