@@ -4,8 +4,8 @@
 # Two panels side by side -- landmark SLAM at 1200 poses and bundle adjustment on
 # Ladybug-372, both on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4090 --
 # each a group of bars per system: one complete iteration at 1, 2, 4 and 8
-# threads, light to dark, and for arael a fifth bar, the GPU with 8 host
-# threads. The number after the darkest bar and after the GPU bar is its
+# threads, light to dark, and a fifth bar, the GPU with 8 host threads
+# (arael's GPU route; Ceres's CUDA_SPARSE factorization). The number after the darkest bar and after the GPU bar is its
 # speedup over one thread. The Benchmarks text of README.md and src/lib.rs
 # quotes the speedups at 8 threads and on the GPU: update it with the data.
 # Update the data after re-running the benchmarks (the commands are with each
@@ -23,30 +23,34 @@ THREADS = [1, 2, 4, 8]
 # kind: "arael" the blue ramp, "other" the neutral ramp. gpu_ms: the full
 # iteration on the GPU with 8 host threads, None for a system without one.
 #
-# Every run: ROUNDS=12 BENCH_PIN=0 BENCH_NO_MEM=1, BENCH_THREADS=n with
-# OPENBLAS_NUM_THREADS=n OMP_NUM_THREADS=n; the GPU rows add ARAEL_GPU=cuda
-# and --features gpu-cuda at BENCH_THREADS=8.
+# Every run: ROUNDS=12 BENCH_NO_MEM=1 BENCH_THREADS=n CERES_BUILD=build-cuda,
+# pinned to n cores (the harness default) with idle library threads asleep.
+# The GPU runs add ARAEL_GPU=cuda and --features gpu-cuda at BENCH_THREADS=8,
+# with Ceres's cuda row (benchmarks/README.md, "Ceres with CUDA").
 #
-# The data: 2026-12-05, arael 0.10.0-dev (afe0b1be), rustc 1.99.1 with the
-# repository's flags, Ceres 2.2.0, CUDA 12.9; one run of each. full-iter's
-# standard error is at most 2.3% in every cell.
+# The data: 2026-12-18, arael 0.11.0-dev (b6f2f316), rustc 1.99.1 with the
+# repository's flags, Ceres master bda17cf3 (unreleased) with SuiteSparse
+# 7.6.1, OpenBLAS 0.3.26 and cuDSS 1.0.0, CUDA 12.9; one run of each.
+# full-iter's standard error is at most 1.0% in every cell.
 PANELS = [
     # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
-    # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky'.
+    # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky$', on the
+    # GPU 'arael LM f64$,arael LM f32$,ceres sparse_cholesky cuda$'.
     # Ceres is sparse_cholesky, its best validated configuration on this scene.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [257.38, 150.17, 95.05, 69.71], "arael", 17.23),
-        ("arael (f32)", [187.61, 113.40, 64.44, 47.00], "arael", 4.48),
-        ("Ceres (LM)", [946.81, 648.08, 506.08, 454.46], "other", None),
+        ("arael (f64)", [264.34, 146.78, 86.18, 59.20], "arael", 17.25),
+        ("arael (f32)", [193.67, 106.95, 60.84, 41.15], "arael", 4.46),
+        ("Ceres (LM)", [963.14, 654.87, 493.85, 412.30], "other", 78.90),
     ]),
     # benchmarks/bal: BAL_ONLY=372
-    # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur'.
+    # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur$',
+    # on the GPU 'arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur cuda$'.
     # arael is its Schur route, Ceres sparse_schur; the iterative rows are
     # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [174.78, 105.58, 66.69, 45.86], "arael", 9.18),
-        ("arael (f32)", [114.13, 68.44, 42.74, 28.73], "arael", 2.73),
-        ("Ceres (LM)", [286.77, 176.84, 106.05, 98.03], "other", None),
+        ("arael (f64)", [178.10, 100.36, 62.64, 44.39], "arael", 9.12),
+        ("arael (f32)", [117.59, 65.09, 40.13, 28.10], "arael", 2.49),
+        ("Ceres (LM)", [253.04, 166.40, 91.54, 60.87], "other", 92.60),
     ]),
 ]
 
@@ -62,7 +66,9 @@ FOOT = [
     ("The number after the 8-thread bar and after the GPU bar is the speedup "
      "over one thread."),
     ("One complete iteration: the second of each solve, the median over 12 "
-     "rounds, unpinned."),
+     "rounds; n threads run on n cores."),
+    ("Ceres: master bda17cf3 (unreleased). On the GPU it factors with cuDSS "
+     "and does the rest on the host."),
     ("Time excludes setup -- assembly, ordering and symbolic factorization -- "
      "which every system pays once, in its first iteration."),
     ("Every bar reaches its problem's common optimum, cross-validated "
@@ -212,7 +218,8 @@ def legend(s, c):
 
 
 def arael_version():
-    """Read the workspace version, so the stamp cannot drift from the code."""
+    """The workspace version ("0.11.0-dev"), read so the stamp cannot drift
+    from the code."""
     import os, re
     here = os.path.dirname(os.path.abspath(__file__))
     root = here
@@ -224,7 +231,7 @@ def arael_version():
             if 'name = "arael"' in text:
                 m = re.search(r'^version = "([^"]+)"', text, re.M)
                 if m:
-                    return m.group(1).removesuffix("-dev")
+                    return m.group(1)
         root = os.path.dirname(root)
     raise SystemExit("cannot find the arael version in any parent Cargo.toml")
 
@@ -262,7 +269,8 @@ def render(theme):
 def main():
     import os
     here = os.path.dirname(os.path.abspath(__file__))
-    out = os.path.join(here, "charts", f"v{arael_version()}")
+    # The directory is the release the chart is for: 0.11.0-dev goes to v0.11.0.
+    out = os.path.join(here, "charts", f"v{arael_version().removesuffix('-dev')}")
     os.makedirs(out, exist_ok=True)
     for theme in THEMES:
         path = os.path.join(out, f"threads-{theme}.svg")
