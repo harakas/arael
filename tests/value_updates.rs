@@ -9,6 +9,7 @@ use arael::model::{
 use arael::quatern::quaternd;
 use arael::refs;
 use arael::simple_lm::{LmProblem, LmProblemInternals, RootProblem};
+use arael::threads::Context;
 use arael::transform::{ScaledTransformParam, TransformParam};
 use arael::unitvec::UnitVecParam;
 use arael::vect::vect3d;
@@ -250,4 +251,27 @@ fn nested_collections_forward_values_and_preserve_manual_updates() {
     let mut manual = vec![Some(Manual::default()), None];
     manual.__update_params::<_, false>(&x);
     assert_eq!(manual[0].as_ref().unwrap().0, 1);
+}
+
+#[test]
+fn a_cost_on_a_fresh_context_leaves_the_structure_to_the_next_assembly() {
+    let mut m = Rotations { items: refs::Vec::new() };
+    m.items.push(Rotation::default());
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = 0.02 * (i + 1) as f64;
+    }
+    let mut ctx = Context::new();
+    let trial = m.calc_cost_with_context(&x, &mut ctx);
+    assert_eq!(trial, m.calc_cost(&x));
+    assert!(!ctx.has_blocks(), "a cost alone builds no block structure");
+    let n = x.len();
+    let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+    let full = m.calc_grad_hessian_dense_with_context(&x, &mut g, &mut h, &mut ctx);
+    let (mut g0, mut h0) = (vec![0.0; n], vec![0.0; n * n]);
+    assert_eq!(full, m.calc_grad_hessian_dense(&x, &mut g0, &mut h0));
+    assert_eq!((g, h), (g0, h0));
+    assert!(ctx.has_blocks());
+    assert_eq!(m.calc_cost_with_context(&x, &mut ctx), trial);
 }

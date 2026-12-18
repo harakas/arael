@@ -10892,6 +10892,10 @@ pub fn generate_root_methods(
                 #set_whole
             }
             fn calc_cost_with_context(&mut self, params: &[#prec_type], ctx: &mut arael::threads::Context) -> #prec_type {
+                // An empty store would look like a built structure to the next assembly.
+                if !ctx.has_blocks() {
+                    return arael::simple_lm::LmProblem::calc_cost(self, params);
+                }
                 let (__stores, __cut, __tm) = ctx.sweep_parts_mut::<#store_ty>();
                 self.__cost_in(params, __stores, __cut, __tm)
             }
