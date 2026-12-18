@@ -10963,10 +10963,6 @@ pub fn generate_root_methods(
             fn device_unsupported(&self) -> Option<&'static str> {
                 #device_why
             }
-            fn update_params(&mut self, params: &[#prec_type]) {
-                #update_values
-                #extended_update_call
-            }
             #device_accessor
         }
     });

@@ -473,10 +473,15 @@ impl<T: crate::utils::Float> DeviceWriter<'_, T> {
 pub trait DeviceRoot<T> {
     /// The root's layout.
     fn device_shape(&self) -> DeviceShape;
+    /// Bring the model's working copies to `params`: what the structure
+    /// and values walks read. Derivative caches are left as they are; the
+    /// walks do not read them.
+    fn device_update(&mut self, params: &[T]);
     /// The structure: every entity table's indices in slot order (the slots
     /// the block markers hold, which the walk checks), every constraint's
     /// guards and its kept instances' slots. The model's working copies
-    /// must be current (a guard may read them).
+    /// must be current (a guard may read them): see
+    /// [`device_update`](Self::device_update).
     fn device_structure(&self, s: &mut DeviceStructure);
     /// The values: every entity's fixed values, references and data, the
     /// root's data, every kept instance's data (`keep` from
@@ -2458,7 +2463,7 @@ where
         problem.calc_grad_hessian_sparse_indexed(x, &mut grad, &mut vals, &positions, &mut ctx)
     }));
     // the device laid out from the model at x0
-    problem.update_params(x0);
+    problem.device_root_mut().expect("the root has a device assembly").device_update(x0);
     let host_cost = host_cost?.to_f64().unwrap();
     let root = problem.device_root().expect("the root has a device assembly");
     // H's cells from the device structure are the block stores': a block no
@@ -2568,7 +2573,7 @@ where
     let partition = crate::store::block_partition_from_spans(&spans, n);
     let part = crate::simple_lm::partition_idx(&partition);
     let hsym = arael_faer::bsc::SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| (cells[k].0 as usize, cells[k].1 as usize));
-    problem.update_params(x);
+    problem.device_root_mut().expect("the root has a device assembly").device_update(x);
     let root = problem.device_root().expect("the root has a device assembly");
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let mut asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, AssemblyForms::default()).expect("lay the root out on the device");

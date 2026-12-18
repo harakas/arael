@@ -468,7 +468,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         // ends
         r.live = false;
         if r.stale {
-            problem.update_params(params);
+            problem.device_root_mut().expect("a device route's problem has a device root").device_update(params);
             on_device(r.asm.refresh(problem.device_root().expect("a device route's problem has a device root")), "upload of the model's data")?;
             r.stale = false;
         }

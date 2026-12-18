@@ -1426,6 +1426,10 @@ pub(crate) fn device_root(
                     }
                 }
 
+                fn device_update(&mut self, __params: &[#scalar]) {
+                    arael::model::Model::__update_params::<_, false>(self, __params);
+                }
+
                 #[allow(unused_variables, clippy::all)]
                 fn device_structure(&self, __s: &mut ::arael::__gpu::DeviceStructure) {
                     use arael::utils::{Float as _, SelectIndex as _};

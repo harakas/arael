@@ -66,7 +66,10 @@ fn trial_cost_and_device_packing_skip_rotation_jacobians() {
         let cost = m.calc_cost(&x);
         assert!(cost.is_finite() && cost > 0.0);
         assert_eq!(cost, m.calc_cost_table(&x)["rot"]);
-        LmProblemInternals::update_params(&mut m, &x);
+        #[cfg(feature = "gpu")]
+        LmProblemInternals::device_root_mut(&mut m)
+            .expect("the root has a device form")
+            .device_update(&x);
         let r = &m.items[0usize];
         assert!(samples(r).into_iter().all(f64::is_nan));
         assert_eq!(r.yaw, r.q.rotation_matrix.get_euler_angles().z);

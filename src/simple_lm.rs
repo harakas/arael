@@ -1362,13 +1362,6 @@ pub trait LmProblemInternals<T>: LmProblem<T> {
     fn device_unsupported(&self) -> Option<&'static str> {
         Some("the problem is not an #[arael(root)] model")
     }
-
-    /// Bring the working copies to `params`, as the start of every cost or
-    /// assembly does: what a device assembly reads the model's data from
-    /// when it is refreshed between solves.
-    fn update_params(&mut self, params: &[T]) {
-        let _ = self.calc_cost(params);
-    }
 }
 
 /// Adapter: wrap two closures into an LmProblem (dense only).
@@ -7968,7 +7961,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
     fn device_cells(&mut self, problem: &mut dyn LmProblemInternals<T>, params: &[T], cells: &mut Vec<(u32, u32)>, ctx: &crate::threads::Context) -> bool {
         #[cfg(feature = "gpu")]
         if !ctx.has_blocks() && self.may_assemble_on_gpu(&*problem) {
-            problem.update_params(params);
+            problem.device_root_mut().expect("checked above").device_update(params);
             let root = problem.device_root().expect("checked above");
             let st = crate::device::structure_of(root);
             crate::device::cells_of(&root.device_shape(), &st, cells, (self.ctx.threads(), crate::device::PAR_MIN));
@@ -8065,7 +8058,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         if self.gpu.reduces() {
             match &self.host_assembly {
                 None => {
-                    problem.update_params(params);
+                    problem.device_root_mut().expect("a device root").device_update(params);
                     let root = problem.device_root().expect("a device root");
                     let built = self.gpu.solver_mut().build_route(
                         root, &hsym, &self.bdiag_pos, ctx.threads(),
