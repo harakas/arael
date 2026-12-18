@@ -911,6 +911,31 @@ fn euler_scene_f32() -> ESceneF {
     ESceneF { cameras, points, observations }
 }
 
+/// An accepted last step can leave the loop before another assembly. The
+/// rotation a solve returns is the one the next solve starts from, on the
+/// same solver and on a new one: the angles written back keep the
+/// reference they were read from.
+#[test]
+fn an_f32_euler_last_step_survives_warm_and_cold_restarts() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let cfg = LmConfig::<f32> { max_accepted_iters: Some(1), ..Default::default() };
+    for device in f32_devices() {
+        let opts = options(Some(&device), true);
+        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
+        let mut scene = euler_scene_f32();
+        let first = session.solve(&mut scene, &cfg).unwrap();
+        assert!(looped(first.gpu.clone()));
+        assert_eq!(first.accepted_iterations, 1);
+        let mut copy = scene.clone();
+        let warm = session.solve(&mut scene, &cfg).unwrap();
+        let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+        for result in [warm, cold] {
+            assert!(looped(result.gpu));
+            assert_eq!(first.end_cost, result.start_cost, "{}", label(&device));
+        }
+    }
+}
+
 /// The parameter values of an [`EScene`], the rotations as their angles.
 fn euler_state(s: &EScene) -> Vec<f64> {
     let mut v = Vec::new();
@@ -6484,6 +6509,30 @@ fn an_f32_plane_world_assembles_and_solves_on_the_device_as_on_the_cpu() {
         let mut s = plane_world_f32(30, 9);
         let r = s.solve_with(&mut SparseFaer::<f32>::from_options(&whole_options(Some(&d))), &to_the_optimum()).unwrap();
         left_behind_costs(&mut s, &r, &format!("{what} {}", label(&d)));
+    }
+}
+
+/// An accepted last step can leave the loop before another assembly. The
+/// poses and normals a solve returns are the ones the next solve starts
+/// from, on the same solver and on a new one.
+#[test]
+fn an_f32_plane_world_last_step_survives_warm_and_cold_restarts() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let cfg = LmConfig::<f32> { max_accepted_iters: Some(1), ..Default::default() };
+    for device in f32_devices() {
+        let opts = whole_options(Some(&device));
+        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
+        let mut world = plane_world_f32(30, 9);
+        let first = session.solve(&mut world, &cfg).unwrap();
+        assert!(looped(first.gpu.clone()));
+        assert_eq!(first.accepted_iterations, 1);
+        let mut copy = world.clone();
+        let warm = session.solve(&mut world, &cfg).unwrap();
+        let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+        for result in [warm, cold] {
+            assert!(looped(result.gpu));
+            assert_eq!(first.end_cost, result.start_cost, "{}", label(&device));
+        }
     }
 }
 

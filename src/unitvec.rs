@@ -19,11 +19,15 @@
 //! re-centers to zero. Constraint bodies read `.unit`, which carries the
 //! embed and its exact Jacobian.
 //!
+//! An f32 reference is built and moved in f64 (the wide scalar on a GPU)
+//! and rounded once. It is kept from one solve to the next while `unit`
+//! is the direction it holds.
+//!
 //! Equivalent to a user-defined `#[arael(component)]` with the same fields
 //! (see `examples/plane_slam_demo.rs` for that form); this is the
 //! hand-written in-tree version.
 
-use crate::model::{Component, Model, Param, ParamType};
+use crate::model::{Component, Model, Param, ParamType, reference_quaternion, retract_quaternion};
 use crate::matrix::matrix3;
 use crate::quatern::quatern;
 use crate::utils::Float;
@@ -101,6 +105,15 @@ where
         self.rot = self.ref_q.rotation_matrix();
     }
 
+    /// The reference moved by the delta, a body-frame rotation about y
+    /// and z, as [`retract_quaternion`] moves it: not at all at a zero
+    /// delta, and an f32 one by the product normalized in f64.
+    #[inline]
+    fn moved(&self) -> quatern<T> {
+        let d = self.d.value;
+        retract_quaternion(self.ref_q, vect3::new(T::zero(), d.x, d.y))
+    }
+
     /// The reference quaternion (w, x, y, z) in f64: what the device
     /// assembly's pack walk reads.
     #[doc(hidden)]
@@ -163,21 +176,25 @@ where
     Param<vect2<T>>: Model,
 {
     fn start(&mut self) {
-        self.unit = self.unit.unit();
-        self.ref_q = quatern::from_two_vectors(Self::ex(), self.unit);
-        self.refresh();
+        // A reference that holds `unit` is kept: a solve that follows
+        // another starts from the direction that one ended at. A `unit`
+        // set since then takes a new reference.
+        let (u, r) = (self.unit, self.rot);
+        if u.x != r[0].x || u.y != r[1].x || u.z != r[2].x {
+            // Built in f64: towards -x the rotation from the x-axis is
+            // found from a short vector, and f32 loses the direction there.
+            let unit = self.unit.cast::<f64>().unit();
+            self.unit = unit.cast();
+            self.ref_q = reference_quaternion(quatern::from_two_vectors(vect3::new(1.0, 0.0, 0.0), unit).cast());
+            self.refresh();
+        }
         self.d.value = vect2::new(T::zero(), T::zero());
         // The flag is the single source of truth for whether it moves.
         self.d.optimize = self.optimize;
     }
 
     fn update(&mut self) {
-        let dq = quatern::from_rotation_vector_small(vect3::new(
-            T::zero(),
-            self.d.value.x,
-            self.d.value.y,
-        ));
-        self.ref_q = (self.ref_q * dq).unit();
+        self.ref_q = self.moved();
         self.refresh();
         self.d.value = vect2::new(T::zero(), T::zero());
     }
@@ -186,12 +203,7 @@ where
         // The delta is normally zero here (advance re-centres on every
         // accepted step); fold it anyway so a hand-driven deserialize is
         // exact too.
-        let dq = quatern::from_rotation_vector_small(vect3::new(
-            T::zero(),
-            self.d.value.x,
-            self.d.value.y,
-        ));
-        self.unit = (self.ref_q * dq).rotate(Self::ex());
+        self.unit = self.moved().rotate(Self::ex());
     }
 }
 

@@ -318,11 +318,13 @@ DEVICE void euler_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT
 // EulerAngleParam::advance does after an accepted step (compose_reference,
 // src/model.rs): m = refr R(delta), then refr = m (3 I - m^T m) / 2, one
 // Newton step towards the nearest rotation, so the composition's rounding
-// does not build up; T as euler_values'.
+// does not build up; a zero step leaves the reference as it is. T as
+// euler_values'.
 template <typename T>
 DEVICE void euler_advance(GLOBAL T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at, u32 n, u32 e) {
     if (e >= n) return;
     u32 a = at[e];
+    if (ev[a] == 0.0f && ev[a + 1] == 0.0f && ev[a + 2] == 0.0f) return;
     T d[9];
     euler_matrix((T)ev[a], (T)ev[a + 1], (T)ev[a + 2], d);
     u32 r0 = e * 9;
@@ -517,9 +519,8 @@ DEVICE void rotvec_apply(THREAD const T* m, T vx, T vy, T vz, GLOBAL W* RESTRICT
     }
 }
 
-// q = unit(q unit(1, v / 2)): a reference quaternion moved by a
-// rotation-vector step, as QuaternionParam::advance and the components'
-// updates do.
+// q = unit(q unit(1, v / 2)), computed in T and stored in S: a reference
+// quaternion moved by a rotation-vector step.
 template <typename S, typename T>
 DEVICE void quat_advance(GLOBAL S* RESTRICT q, T vx, T vy, T vz) {
     T one_half = 0.5f, one = 1.0f;
@@ -539,6 +540,17 @@ DEVICE void quat_advance(GLOBAL S* RESTRICT q, T vx, T vy, T vz) {
     q[1] = (S)(nx * r);
     q[2] = (S)(ny * r);
     q[3] = (S)(nz * r);
+}
+
+// A reference quaternion moved by an accepted rotation-vector step, as
+// retract_quaternion does (src/model.rs) for QuaternionParam, the
+// transforms and UnitVecParam: left as it is at a zero step, else composed
+// and normalized in W and rounded once to V. A trial reads R(q) R(v); the
+// product rounded and normalized again in f32 is a rotation far enough
+// from it to move a cost when the step is accepted.
+DEVICE void reference_advance(GLOBAL V* RESTRICT q, F vx, F vy, F vz) {
+    if (vx == 0.0f && vy == 0.0f && vz == 0.0f) return;
+    quat_advance(q, (W)vx, (W)vy, (W)vz);
 }
 
 // A QuaternionParam: its reference a unit quaternion (4 values), its step
@@ -571,11 +583,7 @@ KERNEL_THREADS(256) void k_quat_advance(GLOBAL V* RESTRICT refr, GLOBAL const F*
     u32 e = global_x();
     if (e >= n) return;
     u32 a = at[e];
-#if VALUES_F32
-    if (ev[a] == 0.0f && ev[a + 1] == 0.0f && ev[a + 2] == 0.0f) return;
-#endif
-    // Keep the f32 reference in place and round only after normalization.
-    quat_advance(refr + e * 4, (W)ev[a], (W)ev[a + 1], (W)ev[a + 2]);
+    reference_advance(refr + e * 4, ev[a], ev[a + 1], ev[a + 2]);
 }
 
 // carry(w, d) = d + (w x d) / 2 + (w x (w x d)) / 6, the translation of a
@@ -660,8 +668,8 @@ KERNEL_THREADS(256) void k_transform_derivatives(GLOBAL const V* RESTRICT refr, 
 }
 
 // The reference moved by the step, as TransformParam's update: the
-// translation by R(q_ref) carry(w, d) (the rotation before the move), then
-// the rotation by w.
+// translation by R(q_ref) carry(w, d) (the rotation before the move), as
+// transform_compose computes it for a trial, then the rotation by w.
 KERNEL_THREADS(256) void k_transform_advance(GLOBAL V* RESTRICT refr, GLOBAL const F* RESTRICT ev,
                                              GLOBAL const u32* RESTRICT at, u32 n) {
     u32 e = global_x();
@@ -677,7 +685,7 @@ KERNEL_THREADS(256) void k_transform_advance(GLOBAL V* RESTRICT refr, GLOBAL con
     mat_vec(m, c, mc);
 #pragma unroll
     for (u32 i = 0; i < 3; i++) r[4 + i] += mc[i];
-    quat_advance(r, w[0], w[1], w[2]);
+    reference_advance(r, ev[a], ev[a + 1], ev[a + 2]);
 }
 
 // A UnitVecParam, as UnitVecParam::__precompute_symbolic: its reference a
@@ -739,7 +747,7 @@ KERNEL_THREADS(256) void k_unitvec_advance(GLOBAL V* RESTRICT refr, GLOBAL const
     u32 e = global_x();
     if (e >= n) return;
     u32 a = at[e];
-    quat_advance(refr + e * 4, (V)0.0f, (V)ev[a], (V)ev[a + 1]);
+    reference_advance(refr + e * 4, (F)0.0f, ev[a], ev[a + 1]);
 }
 
 // n values of x zeroed: an assembly's targets before the sums add into them

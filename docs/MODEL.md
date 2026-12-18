@@ -25,10 +25,22 @@ treated as a constant.
 | `SimpleEulerAngleParam<T>` | 3 | three independent Euler angles (roll, pitch, yaw) stored directly |
 | `EulerAngleParam<T>` | 3 | "universal" Euler angles: parameters are a delta composed with a fixed reference rotation, avoiding parameterisation singularities for large-angle motion |
 | `MixedEulerAngleParam<T, H = f64>` | 3 | An Euler rotation with its value, reference and composed matrix in the root's wide scalar `H`. A `with_wide` scope reads the wide matrix. Ordinary reads and the Jacobian use `T`. |
-| `QuaternionParam<T>` | 3 | a rotation-vector delta composed with a unit-quaternion reference. For f32 parameters, the update and normalization use f64 on the CPU and the GPU's wide scalar (f64 or DF32) on a device. The reference stays in f32. |
+| `QuaternionParam<T>` | 3 | a rotation-vector delta composed with a unit-quaternion reference |
 | `TransformParam<T>` | 6 | a rigid transform, such as a robot pose: a translation and a rotation moved together; the optimized delta is a twist (`twist3`), so a rotation correction carries the translation with it. Clear `optimize_translation` or `optimize_rotation` to hold either half |
 | `ScaledTransformParam<T>` | 7 | a similarity transform (Sim(3)): `TransformParam` plus a uniform scale, acting on a point as `s * (R * x) + t` -- the state of monocular loop closing. Bodies read `scale_factor`; the scale is optimized as its logarithm, so it stays positive and a scale-difference residual is linear. Clear `optimize_scale` to fix the scale (stereo/RGB-D) |
 | `UnitVecParam<T>` | 2 | a direction on the unit sphere, such as the normal of a mapped plane landmark: read and write `unit`, which stays unit length because the two parameters rotate a reference direction rather than move its components; clear `optimize` to hold it |
+
+`QuaternionParam`, `TransformParam`, `ScaledTransformParam` and
+`UnitVecParam` keep their rotation as a unit quaternion in `T`. An
+accepted step moves it. For f32 the product and its normalization use
+f64 on the CPU and the GPU's wide scalar (f64 or df32) on a device, and
+the result is rounded once.
+
+No rotation moves at a zero step, so a held half of a transform stays
+where it is. A solve that follows another starts from the rotations
+that one ended at. An Euler-angle parameter and a `UnitVecParam` keep
+their internal rotation while `value` or `unit` is what the solve wrote
+there; a value set since then replaces it.
 
 Each pose computes its rotation matrix once per update and shares it
 across observations. The linearization also computes the rotation

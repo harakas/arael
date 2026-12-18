@@ -39,6 +39,12 @@
 //! freeze either half on its own with `optimize_translation` /
 //! `optimize_rotation`.
 //!
+//! The rotation is kept as a unit quaternion; one given that is not unit
+//! is normalized. An accepted step moves it as
+//! [`QuaternionParam`](crate::model::QuaternionParam)'s: an f32 rotation
+//! in f64 on the CPU and in the wide scalar on a GPU, rounded once. A
+//! held rotation does not move.
+//!
 //! In a constraint body the field is a transform value with the algebra
 //! of a transform. With `r2w` the robot pose (`R`, `t`) and `c2r` a
 //! camera mounted on the robot:
@@ -65,9 +71,9 @@
 //! have.
 
 use crate::matrix::matrix3;
-use crate::model::{Component, Model, Param, ParamType, zero_step, zero_step_rotation_deriv};
+use crate::model::{Component, Model, Param, ParamType, reference_quaternion, retract_quaternion, zero_step, zero_step_rotation_deriv};
 use crate::quatern::quatern;
-use crate::twist::{carry, twist3};
+use crate::twist::carry;
 use crate::utils::Float;
 use crate::vect::vect3;
 
@@ -201,7 +207,27 @@ fn pose_at<T: Float>(r: matrix3<T>, t: vect3<T>, w: vect3<T>, d: vect3<T>) -> (m
     if zero_step(w) && zero_step(d) {
         return (r, t);
     }
-    (r * matrix3::<T>::from_rotation_vector_small(w), t + r * carry(w, d))
+    (r * matrix3::<T>::from_rotation_vector_small(w), translation_at(r, t, w, d))
+}
+
+/// The translation at the step `(w, d)` from the reference `(r, t)`: what
+/// a trial reads, and what an accepted step keeps.
+#[inline]
+fn translation_at<T: Float>(r: matrix3<T>, t: vect3<T>, w: vect3<T>, d: vect3<T>) -> vect3<T> {
+    if zero_step(w) && zero_step(d) {
+        return t;
+    }
+    t + r * carry(w, d)
+}
+
+/// The reference `(q, t)`, `r` the matrix of `q`, moved by the step
+/// `(w, d)`. The step is in the pose's own frame, so the translation moves
+/// by the rotation before the step. The rotation moves as
+/// [`retract_quaternion`] moves it: not at all at a zero `w`, and an f32
+/// one by the product normalized in f64.
+#[inline]
+fn moved<T: Float>(q: quatern<T>, r: matrix3<T>, t: vect3<T>, w: vect3<T>, d: vect3<T>) -> (quatern<T>, vect3<T>) {
+    (retract_quaternion(q, w), translation_at(r, t, w, d))
 }
 
 /// `d(rotation)/dw` at the step `w`. The composed rotation is linear in
@@ -265,7 +291,7 @@ where
     Param<vect3<T>>: Model,
 {
     fn start(&mut self) {
-        self.ref_value = self.rotation.unit();
+        self.ref_value = reference_quaternion(self.rotation);
         self.ref_translation = self.translation;
         self.refresh();
         let zero = vect3::new(T::zero(), T::zero(), T::zero());
@@ -277,11 +303,9 @@ where
     }
 
     fn update(&mut self) {
-        // The accepted step folds into the reference. The step is in the
-        // pose's own frame, so its translation is taken there too.
-        let (t, q) = twist3::new(self.d.value, self.w.value).translation_rotation();
-        self.ref_translation = self.ref_translation + self.ref_rotation * t;
-        self.ref_value = (self.ref_value * q).unit();
+        // The accepted step folds into the reference.
+        (self.ref_value, self.ref_translation) =
+            moved(self.ref_value, self.ref_rotation, self.ref_translation, self.w.value, self.d.value);
         self.refresh();
         let zero = vect3::new(T::zero(), T::zero(), T::zero());
         self.w.value = zero;
@@ -292,9 +316,8 @@ where
         // The step is normally zero here (advance re-centres on every
         // accepted step); fold it anyway so a hand-driven deserialize is
         // exact too.
-        let (t, q) = twist3::new(self.d.value, self.w.value).translation_rotation();
-        self.translation = self.ref_translation + self.ref_rotation * t;
-        self.rotation = (self.ref_value * q).unit();
+        (self.rotation, self.translation) =
+            moved(self.ref_value, self.ref_rotation, self.ref_translation, self.w.value, self.d.value);
         self.rotation_matrix = self.rotation.rotation_matrix();
     }
 }
@@ -607,7 +630,7 @@ where
                 }
                 let translation = t.unwrap_or_else(||
                     vect3::new(U::zero(), U::zero(), U::zero()));
-                let rotation = r.unwrap_or_else(quatern::<U>::identity).unit();
+                let rotation = reference_quaternion(r.unwrap_or_else(quatern::<U>::identity));
                 let mut p = TransformParam::new(translation, rotation);
                 // Set before re-centring: the flags decide which half of the
                 // step is live, and the caches follow from that.
@@ -826,7 +849,7 @@ where
         }
         fn flag_on() -> bool { true }
         let raw = Raw::<vect3<T>, quatern<T>, T>::deserialize(d)?;
-        let mut p = ScaledTransformParam::new(raw.translation, raw.rotation.unit(), raw.scale);
+        let mut p = ScaledTransformParam::new(raw.translation, reference_quaternion(raw.rotation), raw.scale);
         // set before re-centring: the flags decide which parts of the step
         // are live, and the caches follow from that
         p.optimize_translation = raw.optimize_translation;
@@ -844,7 +867,7 @@ where
     Param<vect3<T>>: Model,
 {
     fn start(&mut self) {
-        self.ref_value = self.rotation.unit();
+        self.ref_value = reference_quaternion(self.rotation);
         self.ref_translation = self.translation;
         self.refresh();
         let zero = vect3::new(T::zero(), T::zero(), T::zero());
@@ -858,9 +881,8 @@ where
     }
 
     fn update(&mut self) {
-        let (t, q) = twist3::new(self.d.value, self.w.value).translation_rotation();
-        self.ref_translation = self.ref_translation + self.ref_rotation * t;
-        self.ref_value = (self.ref_value * q).unit();
+        (self.ref_value, self.ref_translation) =
+            moved(self.ref_value, self.ref_rotation, self.ref_translation, self.w.value, self.d.value);
         self.refresh();
         let zero = vect3::new(T::zero(), T::zero(), T::zero());
         self.w.value = zero;
@@ -869,9 +891,8 @@ where
     }
 
     fn finish(&mut self) {
-        let (t, q) = twist3::new(self.d.value, self.w.value).translation_rotation();
-        self.translation = self.ref_translation + self.ref_rotation * t;
-        self.rotation = (self.ref_value * q).unit();
+        (self.rotation, self.translation) =
+            moved(self.ref_value, self.ref_rotation, self.ref_translation, self.w.value, self.d.value);
         self.rotation_matrix = self.rotation.rotation_matrix();
         self.scale = self.log_s.value.exp();
         self.scale_factor = self.scale;
