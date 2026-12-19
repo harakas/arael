@@ -381,6 +381,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.schur.as_ref().is_some_and(|s| s.f32_reduction())
     }
 
+    fn cut_tiles(&self) -> (u32, u32) {
+        self.schur.as_ref().map_or((0, 0), |s| s.cut_tiles())
+    }
+
     fn solve_reduced(&mut self, hvals: &[T], grad: &[T], delta: &mut [T]) -> Result<Option<SolveStats>, DeviceFailure> {
         let dev = self.dev.clone();
         let _scope = Scope::new(&*dev, "solve_reduced");

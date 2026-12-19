@@ -10060,6 +10060,10 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         // First numeric fill. Everything above it in this call was analysis.
         if vb && self.gpu.reduces() {
             info!("gpu: the reduction's plan {:.1} ms", ms(planned));
+            #[cfg(feature = "gpu")]
+            if let Some((tiles, parts)) = self.gpu.solver.as_ref().map(|g| g.cut_tiles()).filter(|c| c.0 > 0) {
+                info!("gpu: {tiles} tiles of the reduced system are formed in {parts} parts (more pairs than a block takes)");
+            }
         }
         self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)
     }

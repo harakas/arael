@@ -41,7 +41,7 @@ use arael_faer::schur::{SchurReal, SchurSymbolic};
 
 use crate::plan::SparseIndex;
 use crate::supernodal::GpuFactor;
-use crate::{Arg, Device, GpuError, Launch, Layout, Scope, Section, Values, WIDE, Wide, define_u32s};
+use crate::{Arg, Device, GpuError, Lane, Launch, Layout, Scope, Section, Values, WIDE, Wide, define_u32s};
 
 /// No kept-kept tile behind a tile of S.
 const NONE: u32 = u32::MAX;
@@ -126,6 +126,30 @@ pub(crate) const KT_DIMS: usize = 1;
 pub(crate) const KT_X_OFF: usize = 2;
 pub(crate) const KT_REC: usize = 3;
 
+// A tile of S of more pairs than a block forms beside the others
+// ([`GpuSchurParams::part_pairs`]) is cut into parts, ranges of its pairs,
+// a block of `k_schur_tile_parts` each, which leaves the part's sums in a
+// scratch array; `k_schur_tile_finish` adds a cut tile's parts and writes
+// the tile of S. Both read tables of [`GpuSchur`]'s build ([`tile_parts`]).
+// The words of a part's record:
+/// Its tile.
+pub(crate) const PT_TILE: usize = 0;
+/// Its first pair and the end of its pairs, among the pairs' records.
+pub(crate) const PT_Q0: usize = 1;
+pub(crate) const PT_Q1: usize = 2;
+/// The value offset of its sums in the scratch array: the tile's rows
+/// times its columns, column-major as the tile.
+pub(crate) const PT_OUT: usize = 3;
+pub(crate) const PT_REC: usize = 4;
+// The words of a cut tile's record:
+/// The tile.
+pub(crate) const PC_TILE: usize = 0;
+/// The value offset of its first part's sums; its parts follow each other.
+pub(crate) const PC_OUT: usize = 1;
+/// Its parts.
+pub(crate) const PC_PARTS: usize = 2;
+pub(crate) const PC_REC: usize = 3;
+
 // The words of an eliminated block's record ([`SE`]). A kernel that walks
 // the blocks reads one table, not an array per field.
 /// The value offset of its diagonal tile in h.
@@ -195,11 +219,17 @@ fn kt_dims(wr: u32, wc: u32, trans: bool, diag: bool) -> u32 {
 /// a default `tile_groups`; a value set here that does not fit makes the
 /// constructor return [`GpuError::Limit`].
 ///
+/// A tile of more than [`part_pairs`](GpuSchurParams::part_pairs) pairs is
+/// cut into parts, a block each, formed beside the other tiles and added
+/// by a kernel of their own: the tile of two cameras that share their
+/// intrinsics has a pair for every point both see, and one block would
+/// keep the whole launch waiting for it.
+///
 /// ```
 /// use arael_gpu::GpuSchurParams;
 /// // one lane group per unit, the rest as the device has it
 /// let params = GpuSchurParams { tile_groups: Some(1), ..Default::default() };
-/// assert_eq!(params.split_pairs, 128);
+/// assert_eq!((params.split_pairs, params.part_pairs), (128, 4096));
 /// ```
 ///
 /// [`Arch::warp`]: crate::Arch::warp
@@ -216,6 +246,12 @@ pub struct GpuSchurParams {
     /// several ([`tile_warps`](Self::tile_warps)); a tile with more takes a
     /// whole block. Default 128.
     pub split_pairs: u32,
+    /// The most pairs a tile may have and be formed by one block. A tile
+    /// with more is cut into parts of about equal size, at most this many
+    /// pairs each: a block a part, run beside the other tiles' blocks, and
+    /// a kernel of its own adds the parts' sums in their order. 0 cuts no
+    /// tile. Default 4096.
+    pub part_pairs: u32,
     /// Lane groups per unit: 1, 2, 4 or 8. Each group sums different pairs
     /// of the tile, and the groups' sums are added at the tile's end. More
     /// groups leave fewer lanes idle on small tiles (a 6 x 6 tile on 32
@@ -291,7 +327,7 @@ impl GpuSchurParams {
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
     }
 }
 
@@ -834,6 +870,8 @@ struct Kernels<K> {
     pairs: K,
     kobs: K,
     kt: K,
+    tile_parts: K,
+    tile_finish: K,
 }
 
 /// W is live from k_schur_w through k_schur_tiles. A device assembly
@@ -853,6 +891,8 @@ struct Sections {
     z: usize,
     w: WStorage,
     s: usize,
+    /// The sums of the cut tiles' parts ([`PT_OUT`]).
+    part_sums: usize,
     rhs_kept: usize,
     x_kept: usize,
     x_prev: usize,
@@ -994,6 +1034,13 @@ pub struct GpuSchur<D: Device> {
     tile_groups: u32,
     tile_blocks: u32,
     tile_shared: u32,
+    /// The parts of the tiles cut ([`GpuSchurParams::part_pairs`]) and
+    /// those tiles, with their tables' byte offsets in `ints`
+    /// ([`PT_REC`] and [`PC_REC`] words a record).
+    parts: u32,
+    cut_tiles: u32,
+    parts_at: usize,
+    cut_at: usize,
     /// Threads per observer in `k_schur_w`.
     w_rows: u32,
     nk: u32,
@@ -1113,12 +1160,13 @@ impl<D: Device> GpuSchur<D> {
             defines(&p, lanes, tile_warps, tile_groups)
         );
         let mut words = p.words;
-        let blocks = tile_blocks(&words, p.nt as usize, tile_warps as usize, params.split_pairs);
+        let cut = tile_parts(&words, p.nt as usize, params.part_pairs)?;
+        let blocks = tile_blocks(&words, p.nt as usize, tile_warps as usize, params.split_pairs, params.part_pairs);
         let tile_blocks = (blocks.len() / (tile_warps as usize + 1)) as u32;
-        // the tile blocks, a word holding 1 and the kept blocks' tile lists
-        // follow the plan's words, each from a 256-byte boundary, in a tail
-        // written apart from them: appending to the plan's words would
-        // reallocate them
+        // the tile blocks, a word holding 1, the kept blocks' tile lists
+        // and the cut tiles' tables follow the plan's words, each from a
+        // 256-byte boundary, in a tail written apart from them: appending
+        // to the plan's words would reallocate them
         let base = words.len();
         let mut tail: Vec<u32> = Vec::new();
         let mut put = |v: &[u32]| {
@@ -1131,6 +1179,8 @@ impl<D: Device> GpuSchur<D> {
         let on = 4 * put(&[1]);
         let kt_ptr = 4 * put(&kt_ptr_words);
         let kt_list = 4 * put(&kt_words);
+        let parts_at = 4 * put(&cut.parts);
+        let cut_at = 4 * put(&cut.tiles);
         words[SB_ITEMS] = at_blocks as u32;
         let mut ints = dev.alloc(4 * (base + tail.len()))?;
         dev.write(&mut ints, 0, bytemuck::cast_slice(&words))?;
@@ -1148,6 +1198,7 @@ impl<D: Device> GpuSchur<D> {
                 WStorage::Work { at: l.take(p.w_len * elem) }
             },
             s: l.take(p.s_len * elem),
+            part_sums: l.take(cut.values * elem),
             rhs_kept: l.take(p.nks * elem),
             x_kept: l.take(p.nks * elem),
             x_prev: l.take(p.nks * elem),
@@ -1156,10 +1207,17 @@ impl<D: Device> GpuSchur<D> {
             bytes: l.bytes(),
         };
         let work = dev.alloc(sec.bytes)?;
-        let entries = ["k_zero_u32", "k_schur_elim", "k_schur_w", "k_schur_tiles", "k_schur_rhs", "k_scatter_kept", "k_schur_backsub", "k_symv_sub", "k_copy_r", "k_refine_start", "k_refine_apply", "k_refine_judge", "k_refine_revert", "k_schur_pairs", "k_schur_kobs", "k_schur_kt"];
-        let [zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt]: [D::Kernel; 16] =
+        let entries = [
+            "k_zero_u32", "k_schur_elim", "k_schur_w", "k_schur_tiles", "k_schur_rhs", "k_scatter_kept", "k_schur_backsub", "k_symv_sub", "k_copy_r",
+            "k_refine_start", "k_refine_apply", "k_refine_judge", "k_refine_revert", "k_schur_pairs", "k_schur_kobs", "k_schur_kt", "k_schur_tile_parts",
+            "k_schur_tile_finish",
+        ];
+        let [zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt, tile_parts, tile_finish]: [D::Kernel; 18] =
             dev.compile_static(&[WIDE, SHARED, SOURCE], &defines, &entries)?.try_into().ok().expect("a kernel per entry point");
-        let k = Kernels { zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt };
+        let k = Kernels {
+            zero_u32, elim, w, tiles, rhs, scatter_kept, backsub, symv_sub, copy, refine_start, refine_apply, refine_judge, refine_revert, pairs, kobs, kt,
+            tile_parts, tile_finish,
+        };
         let header: [u32; SHEADER] = words[..SHEADER].try_into().expect("the plan's header");
         // the expanded records of the pairs, the kept blocks' observers and
         // the kept blocks' tile entries, written on the device from the
@@ -1198,6 +1256,12 @@ impl<D: Device> GpuSchur<D> {
                 Section::u32s("on", on, 1).doc("a word holding 1: the gate of kernels that always run"),
                 Section::u32s("kt_ptr", kt_ptr, kt_ptr_words.len()).doc("per kept block: where its tiles of S start in kt"),
                 Section::u32s("kt", kt_list, kt_words.len()).doc("the tiles of S touching each kept block (tile index * 2, +1 when the block is the tile's column)"),
+                Section::u32s("tile_parts", parts_at, cut.parts.len())
+                    .record(PT_REC)
+                    .doc("k_schur_tile_parts' blocks: per part of a cut tile its tile, its first pair and its pairs' end, the value offset of its sums in part_sums"),
+                Section::u32s("cut_tiles", cut_at, cut.tiles.len())
+                    .record(PC_REC)
+                    .doc("k_schur_tile_finish's blocks: per cut tile the tile, the value offset of its first part's sums and its parts"),
             ]);
             v
         });
@@ -1229,6 +1293,7 @@ impl<D: Device> GpuSchur<D> {
             }
             sections.extend([
                 r("s", sec.s, p.s_len).doc("S's tile values: the reduced system"),
+                r("part_sums", sec.part_sums, cut.values).doc("per part of a cut tile: W_oa C_ob^T summed over its pairs, the tile's rows x columns"),
                 r("rhs_kept", sec.rhs_kept, p.nks).doc("the reduced right-hand side"),
                 r("x_kept", sec.x_kept, p.nks).doc("the kept blocks' solution"),
                 r("x_prev", sec.x_prev, p.nks).doc("the refinement's previous iterate"),
@@ -1272,6 +1337,10 @@ impl<D: Device> GpuSchur<D> {
             tile_groups,
             tile_blocks,
             tile_shared,
+            parts: (cut.parts.len() / PT_REC) as u32,
+            cut_tiles: (cut.tiles.len() / PC_REC) as u32,
+            parts_at,
+            cut_at,
             w_rows,
             nk: p.nk,
             n: p.n,
@@ -1298,6 +1367,12 @@ impl<D: Device> GpuSchur<D> {
     /// to fit its shared memory.
     pub fn tile_warps(&self) -> u32 {
         self.tile_warps
+    }
+
+    /// The tiles of S formed by parts ([`GpuSchurParams::part_pairs`]) and
+    /// their parts in all; zeros when no tile has that many pairs.
+    pub fn cut_tiles(&self) -> (u32, u32) {
+        (self.cut_tiles, self.parts)
     }
 
     /// The device the reduction runs on; its factor runs there too.
@@ -1526,7 +1601,20 @@ impl<D: Device> GpuSchur<D> {
         self.run(&self.k.elim, self.ne.div_ceil(THREADS), THREADS, &elim)?;
         self.run(&self.k.w, (self.no * self.w_rows).div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.dfac), coupling, Arg::U32(self.no)])?;
         let (pairs, kobs) = (Arg::Block(&self.expanded, 0), Arg::Block(&self.expanded, self.kobs_at));
-        self.run_shared(&self.k.tiles, self.tile_blocks, self.lanes * self.tile_warps, self.tile_shared, &[plan, hd, pairs, w(s.h), coupling, w(s.s)])?;
+        let tile_block = [self.lanes * self.tile_warps, 1, 1];
+        // the cut tiles' parts on the side stream, beside the other tiles;
+        // their sums added once both are done
+        if self.parts > 0 {
+            self.dev.fork()?;
+            let launch = Launch { grid: [self.parts, 1, 1], block: tile_block, shared_bytes: self.tile_shared };
+            let args = [plan, hd, Arg::Block(&self.ints, self.parts_at), pairs, w(s.h), coupling, w(s.part_sums)];
+            self.dev.launch_on(Lane::Side, &self.k.tile_parts, launch, &args)?;
+        }
+        self.run_shared(&self.k.tiles, self.tile_blocks, tile_block[0], self.tile_shared, &[plan, hd, pairs, w(s.h), coupling, w(s.s)])?;
+        if self.parts > 0 {
+            self.dev.join()?;
+            self.run(&self.k.tile_finish, self.cut_tiles, PLANE, &[plan, hd, Arg::Block(&self.ints, self.cut_at), w(s.h), w(s.part_sums), w(s.s)])?;
+        }
         self.run(&self.k.rhs, self.nk, self.rhs_threads, &[plan, hd, kobs, w(s.h), w(s.rhs), w(s.z), w(s.rhs_kept)])
     }
 
@@ -1887,24 +1975,78 @@ fn tiles_by_kept_block(p: &SchurPlan) -> (Vec<u32>, Vec<u32>) {
     (ptr, tiles)
 }
 
+/// Whether a tile of `pairs` pairs is cut into parts
+/// ([`GpuSchurParams::part_pairs`]; 0 cuts none).
+fn is_cut(pairs: u32, part_pairs: u32) -> bool {
+    part_pairs != 0 && pairs > part_pairs
+}
+
+/// The tables of the tiles cut into parts ([`tile_parts`]).
+#[derive(Default)]
+struct CutTiles {
+    /// A record of [`PT_REC`] words a part: a block of `k_schur_tile_parts`.
+    parts: Vec<u32>,
+    /// A record of [`PC_REC`] words a cut tile: a block of
+    /// `k_schur_tile_finish`.
+    tiles: Vec<u32>,
+    /// The parts' sums in all: per part its tile's rows times its columns.
+    values: usize,
+}
+
+/// The plan's tiles (`words`, `nt` of them) of more than `part_pairs`
+/// pairs, each cut into the fewest parts of at most `part_pairs` pairs,
+/// the parts of about equal size and in the order of the tile's pairs.
+/// [`GpuError::Limit`] when the parts' sums do not fit 32-bit offsets.
+///
+/// ```ignore
+/// // a tile of 10 pairs from pair 100 on, at 4 pairs a part: 3 parts
+/// // [100, 104), [104, 107), [107, 110)
+/// ```
+fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, GpuError> {
+    let at = |slot: usize, n: usize| &words[words[slot] as usize..][..n];
+    let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
+    let mut cut = CutTiles::default();
+    for t in 0..nt {
+        let (p0, pairs) = (ptr[t], ptr[t + 1] - ptr[t]);
+        if !is_cut(pairs, part_pairs) {
+            continue;
+        }
+        let n = pairs.div_ceil(part_pairs);
+        let values = (wr[t] * wc[t]) as usize;
+        let end = cut.values + n as usize * values;
+        if end > u32::MAX as usize {
+            return Err(GpuError::Limit(format!("the sums of the reduction's cut tiles take {end} values and more, more than u32 addresses")));
+        }
+        cut.tiles.extend_from_slice(&[t as u32, cut.values as u32, n]);
+        for k in 0..n {
+            // part k of n takes the pairs from k pairs / n to (k + 1) pairs / n
+            let q = |k: u32| p0 + (k as u64 * pairs as u64 / n as u64) as u32;
+            cut.parts.extend_from_slice(&[t as u32, q(k), q(k + 1), (cut.values + k as usize * values) as u32]);
+        }
+        cut.values = end;
+    }
+    Ok(cut)
+}
+
 /// The blocks of `k_schur_tiles` of `units` units over the plan's `nt`
 /// tiles (`words`, its pair pointers at `ST_PAIR_PTR`), `units` + 1 words
 /// each: a tile of more than `split_pairs` pairs alone on a block (word 0
 /// one), the others `units` to a block (word 0 zero, idle units NONE), the
 /// tiles by pair count, most first, so the longest work starts first and a
 /// block's units finish together. One unit: a block per tile, in storage
-/// order.
-fn tile_blocks(words: &[u32], nt: usize, units: usize, split_pairs: u32) -> Vec<u32> {
+/// order. The tiles of more than `part_pairs` pairs are left out: they are
+/// formed by parts ([`tile_parts`]).
+fn tile_blocks(words: &[u32], nt: usize, units: usize, split_pairs: u32, part_pairs: u32) -> Vec<u32> {
     let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
     let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
-    let mut order: Vec<u32> = (0..nt as u32).collect();
+    let mut order: Vec<u32> = (0..nt as u32).filter(|&t| !is_cut(pairs(t), part_pairs)).collect();
     if units == 1 {
         // a block per tile, in storage order: nothing to split or group
         return order.iter().flat_map(|&t| [0, t]).collect();
     }
     order.sort_by_key(|&t| std::cmp::Reverse(pairs(t)));
     let split = order.iter().take_while(|&&t| pairs(t) > split_pairs).count();
-    let mut out = Vec::with_capacity((split + (nt - split).div_ceil(units)) * (units + 1));
+    let mut out = Vec::with_capacity((split + (order.len() - split).div_ceil(units)) * (units + 1));
     for &t in &order[..split] {
         out.extend_from_slice(&[1, t]);
         out.extend(std::iter::repeat_n(NONE, units - 1));
@@ -2089,6 +2231,15 @@ fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32) -> Stri
             ("SK_ORIG_OFF", SK_ORIG_OFF),
             ("SK_W", SK_W),
             ("SB_ITEMS", SB_ITEMS),
+            ("PT_REC", PT_REC),
+            ("PT_TILE", PT_TILE),
+            ("PT_Q0", PT_Q0),
+            ("PT_Q1", PT_Q1),
+            ("PT_OUT", PT_OUT),
+            ("PC_REC", PC_REC),
+            ("PC_TILE", PC_TILE),
+            ("PC_OUT", PC_OUT),
+            ("PC_PARTS", PC_PARTS),
             ("R_BNORM", ST_BNORM),
             ("R_TOL", ST_TOL),
             ("R_RNORM", ST_RNORM),
@@ -2105,7 +2256,7 @@ mod tests {
     use super::*;
     use crate::GpuPrecision;
     use crate::TestDevice;
-    use crate::test_util::{ba_ill_conditioned, ba_like, precisions, rel_residual, wide, wides};
+    use crate::test_util::{ba_ill_conditioned, ba_like, ba_like_shared, precisions, rel_residual, wide, wides};
     use arael_faer::schur::{SchurContext, schur_reduce, schur_symbolic};
     use arael_faer::supernodal::{SupernodalParams, SupernodalSymbolic, nd_block_order};
 
@@ -2308,6 +2459,152 @@ mod tests {
         assert_eq!(g32.h_values().unwrap(), h64, "{wide:?}: H in f32");
         let es = err_max(&g32.download().unwrap().0, &s64);
         assert!(es < 1e-13, "{wide:?}: S from f32 values, err/max {es} against the wide inputs'");
+    }
+
+    /// The tiles of more than `part_pairs` pairs are cut into parts: a cut
+    /// tile's parts cover its pairs once and in order, none of more than
+    /// `part_pairs` pairs and no two of sizes more than one apart, their
+    /// sums side by side; the other tiles' blocks hold every tile not cut
+    /// and none that is. 0 cuts none.
+    #[test]
+    fn a_tile_of_many_pairs_is_cut_into_parts() {
+        let (h, _, _, elim) = ba_like_shared(40, 300, 2, 5);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let nt = p.nt as usize;
+        let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
+        let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
+        let pairs = |t: usize| ptr[t + 1] - ptr[t];
+        let most = (0..nt).map(pairs).max().unwrap();
+        assert_eq!(most, 300, "the shared block's own tile has a pair a landmark");
+        for part_pairs in [1, 2, 7, 50, 299, 300] {
+            let cut = tile_parts(&p.words, nt, part_pairs).unwrap();
+            let mut covered = vec![0u32; nt];
+            let mut values = 0usize;
+            let mut part = cut.parts.chunks(PT_REC);
+            for c in cut.tiles.chunks(PC_REC) {
+                let (t, n) = (c[PC_TILE] as usize, c[PC_PARTS]);
+                assert!(pairs(t) > part_pairs, "tile {t} of {} pairs cut at {part_pairs}", pairs(t));
+                assert_eq!(n, pairs(t).div_ceil(part_pairs), "the fewest parts");
+                assert_eq!(c[PC_OUT] as usize, values, "a tile's sums follow the tile's before it");
+                let mut q = ptr[t];
+                let (mut least, mut largest) = (u32::MAX, 0);
+                for k in 0..n {
+                    let r = part.next().expect("a part's record");
+                    assert_eq!((r[PT_TILE] as usize, r[PT_Q0]), (t, q), "part {k} of tile {t} starts where the last ended");
+                    assert_eq!(r[PT_OUT] as usize, values, "part {k} of tile {t}: its sums");
+                    let size = r[PT_Q1] - r[PT_Q0];
+                    (least, largest) = (least.min(size), largest.max(size));
+                    q = r[PT_Q1];
+                    values += (wr[t] * wc[t]) as usize;
+                }
+                assert_eq!(q, ptr[t + 1], "the parts end at the tile's last pair");
+                assert!(least >= 1 && largest <= part_pairs && largest - least <= 1, "tile {t}: parts of {least} to {largest} pairs at {part_pairs}");
+                covered[t] += 1;
+            }
+            assert!(part.next().is_none(), "no part without its tile");
+            assert_eq!(cut.values, values);
+            for units in [1, 4] {
+                let mut seen = covered.clone();
+                for item in tile_blocks(&p.words, nt, units, 20, part_pairs).chunks(units + 1) {
+                    let tiles = if item[0] != 0 { &item[1..2] } else { &item[1..] };
+                    tiles.iter().filter(|&&t| t != NONE).for_each(|&t| seen[t as usize] += 1);
+                }
+                assert!(seen.iter().all(|&c| c == 1), "at {part_pairs} pairs a part, {units} units: every tile cut or in a block, not both");
+            }
+            assert_eq!(cut.tiles.is_empty(), part_pairs >= most, "at {part_pairs}: the largest tile has {most} pairs");
+        }
+        let none = tile_parts(&p.words, nt, 0).unwrap();
+        assert!(none.parts.is_empty() && none.tiles.is_empty() && none.values == 0, "0 cuts no tile");
+    }
+
+    /// Tiles cut into parts reduce as the CPU, and as the same tiles on one
+    /// block each: a system with a kept block every landmark observes (its
+    /// own tile has a pair a landmark, its tiles with the poses are 6 x 2),
+    /// at parts of one pair up to parts that leave that tile alone cut, on
+    /// one unit a block and on several, with one lane group and two, in
+    /// every wide scalar; a solve through the cut tiles, run twice (the
+    /// second replays the first's graph), solves the system.
+    #[test]
+    fn cut_tiles_reduce_as_the_cpu() {
+        let dev = device();
+        let (h, dense, rhs, elim) = ba_like_shared(40, 300, 2, 5);
+        let n = h.symbolic().ncols();
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let sn = SupernodalSymbolic::new(&sym.s, Some(&nd_block_order(&sym.s)), &SupernodalParams::default()).unwrap();
+        let mut s_cpu = sym.alloc_s::<f64>();
+        let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+        schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+        for wide in wides(&*dev) {
+            for (warps, groups) in [(None, None), (Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(1))] {
+                let with = |part_pairs: u32| {
+                    let params = GpuSchurParams { part_pairs, tile_warps: warps, tile_groups: groups, ..Default::default() };
+                    GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap()
+                };
+                let mut whole = with(0);
+                assert_eq!((whole.parts, whole.cut_tiles), (0, 0), "0 cuts no tile");
+                whole.reduce(h.vals(), &rhs).unwrap();
+                let s_whole = whole.download().unwrap().0;
+                for part_pairs in [1, 3, 50, 299, 4096] {
+                    let at = (wide, warps, groups, part_pairs);
+                    let mut g = with(part_pairs);
+                    match part_pairs {
+                        4096 => assert_eq!((g.parts, g.cut_tiles), (0, 0), "{at:?}: no tile has that many pairs"),
+                        299 => assert_eq!((g.parts, g.cut_tiles), (2, 1), "{at:?}: the shared block's tile alone, in two parts"),
+                        50 => assert_eq!((g.parts, g.cut_tiles), (6, 1), "{at:?}: the shared block's tile alone, in six parts"),
+                        _ => assert!(g.cut_tiles > 100 && g.parts > 2 * g.cut_tiles, "{at:?}: {} parts of {} tiles", g.parts, g.cut_tiles),
+                    }
+                    g.reduce(h.vals(), &rhs).unwrap();
+                    let (s, r) = g.download().unwrap();
+                    let (es, er) = (err_max(&s, s_cpu.vals()), err_max(&r, &rhs_cpu));
+                    assert!(es < 1e-12 && er < 1e-12, "{at:?}: against the CPU, S err/max {es}, rhs err/max {er}");
+                    let ew = err_max(&s, &s_whole);
+                    assert!(ew < 1e-13, "{at:?}: against the tiles on one block each, S err/max {ew}");
+                    if part_pairs == 50 {
+                        for (precision, refine, tol) in solve_settings(&dev) {
+                            let mut f = factor(&dev, precision, &sn, &sym.s, wide);
+                            let mut first = vec![0.0f64; n];
+                            g.solve(&mut f, h.vals(), &rhs, refine, &mut first).unwrap();
+                            let res = rel_residual(&dense, n, &first, &rhs);
+                            assert!(res < tol, "{at:?}, {precision:?} factor: residual {res}");
+                            let mut again = vec![0.0f64; n];
+                            g.solve(&mut f, h.vals(), &rhs, refine, &mut again).unwrap();
+                            let res = rel_residual(&dense, n, &again, &rhs);
+                            assert!(res < tol, "{at:?}, {precision:?} factor, the graph replayed: residual {res}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The f32 reduction's cut tiles hold f32 values, the exact reduction's
+    /// to single precision.
+    #[test]
+    fn cut_tiles_reduce_in_f32() {
+        let dev = device();
+        let (h, _, rhs, elim) = ba_like_shared(40, 300, 2, 5);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let h32: Vec<f32> = h.vals().iter().map(|&v| v as f32).collect();
+        let r32: Vec<f32> = rhs.iter().map(|&v| v as f32).collect();
+        let h64 = Matrix::new(h.symbolic().clone(), h32.iter().map(|&v| v as f64).collect());
+        let r64: Vec<f64> = r32.iter().map(|&v| v as f64).collect();
+        let mut s_exact = sym.alloc_s::<f64>();
+        let mut rhs_exact = vec![0.0f64; sym.kept_size()];
+        schur_reduce(&sym, &h64, &r64, &mut SchurContext::new(), &mut s_exact, &mut rhs_exact).unwrap();
+        for values in wides(&*dev).into_iter().flat_map(|w| [Values::from(w), Values::f32(w)]) {
+            for (part_pairs, groups) in [(1, 1), (3, 2), (50, 1), (50, 2)] {
+                let params = GpuSchurParams { f32_reduction: true, part_pairs, tile_groups: Some(groups), ..Default::default() };
+                let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), values, &params).unwrap();
+                assert!(g.parts > 0, "a cut tile in the fixture");
+                g.reduce(&h32, &r32).unwrap();
+                let (s, r) = g.download().unwrap();
+                let at = (values, part_pairs, groups);
+                assert!(s.iter().chain(&r).all(|&v| v as f32 as f64 == v), "{at:?}: S and the right-hand side hold f32 values");
+                let (es, er) = (err_max(&s, s_exact.vals()), err_max(&r, &rhs_exact));
+                assert!(es < 1e-6 && er < 1e-6, "{at:?}: against the exact reduction, S err/max {es}, rhs err/max {er}");
+            }
+        }
     }
 
     /// Point blocks of condition numbers near 1e8, a direction of each
@@ -2818,7 +3115,7 @@ mod tests {
         let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
         let split_pairs = 20;
         let units = 4;
-        let blocks = tile_blocks(&p.words, p.nt as usize, units, split_pairs);
+        let blocks = tile_blocks(&p.words, p.nt as usize, units, split_pairs, 0);
         let mut seen = vec![0u32; p.nt as usize];
         let mut order = Vec::new();
         for item in blocks.chunks(units + 1) {
@@ -2838,7 +3135,7 @@ mod tests {
         assert!(order.windows(2).all(|x| x[0] >= x[1]), "tiles by pair count, most first");
         assert!(blocks.chunks(units + 1).any(|it| it[0] != 0), "a split tile in the fixture");
         // one unit: a block per tile, in storage order
-        let one = tile_blocks(&p.words, p.nt as usize, 1, split_pairs);
+        let one = tile_blocks(&p.words, p.nt as usize, 1, split_pairs, 0);
         assert_eq!(one, (0..p.nt).flat_map(|t| [0, t]).collect::<Vec<u32>>());
     }
 

@@ -162,14 +162,30 @@ pub fn rel_residual(dense: &[f64], n: usize, x: &[f64], rhs: &[f64]) -> f64 {
 /// orientations. Returns the matrix (upper stored), its dense twin, a
 /// right-hand side, and the landmark block ids to eliminate (ascending).
 pub fn ba_like(np: usize, nl: usize, seed: u64) -> (SparseBlockColMat<SparseIndex, f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
+    ba_like_shared(np, nl, 0, seed)
+}
+
+/// [`ba_like`] with one more kept block when `shared` is not 0: the last
+/// block, `shared` columns wide, coupled to every landmark and every pose,
+/// as the intrinsics of a camera all images share. Its tile of S has a
+/// pair a landmark, and its tiles with the poses are not square.
+pub fn ba_like_shared(np: usize, nl: usize, shared: usize, seed: u64) -> (SparseBlockColMat<SparseIndex, f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
     let half = nl / 2;
-    // block ids: landmarks 0..half, poses half..half+np, landmarks half+np..
-    let nblk = np + nl;
-    let is_landmark = |b: usize| b < half || b >= half + np;
+    // block ids: landmarks 0..half, poses half..half+np, landmarks half+np..,
+    // then the shared block
+    let nblk = np + nl + (shared != 0) as usize;
+    let shared_id = np + nl;
+    let is_landmark = |b: usize| b < half || (b >= half + np && b < shared_id);
     let landmark_index = |b: usize| if b < half { b } else { b - np };
     let pose_id = |p: usize| half + p;
     let width = |b: usize| -> usize {
-        if is_landmark(b) { if landmark_index(b) % 7 == 3 { 2 } else { 3 } } else { 6 }
+        if b == shared_id {
+            shared
+        } else if is_landmark(b) {
+            if landmark_index(b) % 7 == 3 { 2 } else { 3 }
+        } else {
+            6
+        }
     };
     let mut part = vec![0u32];
     for b in 0..nblk {
@@ -183,6 +199,9 @@ pub fn ba_like(np: usize, nl: usize, seed: u64) -> (SparseBlockColMat<SparseInde
     }
     for p in 0..np.saturating_sub(1) {
         cells.push((pose_id(p), pose_id(p + 1)));
+    }
+    if shared != 0 {
+        cells.extend((0..shared_id).map(|b| (b, shared_id)));
     }
     for b in 0..nblk {
         if !is_landmark(b) {
@@ -224,9 +243,12 @@ pub fn ba_like(np: usize, nl: usize, seed: u64) -> (SparseBlockColMat<SparseInde
             }
         }
     }
-    // dominance: a pose sees up to 4 * nl / np landmarks of width 3 plus two poses
-    let boost = 6.0 * (4.0 * nl as f64 / np.max(1) as f64 * 3.0 + 12.0 + 6.0);
+    // dominance: a pose sees up to 4 * nl / np landmarks of width 3 plus two
+    // poses, and every block the shared one; the shared block every block
+    let boost = 6.0 * (4.0 * nl as f64 / np.max(1) as f64 * 3.0 + 12.0 + 6.0) + shared as f64;
+    let shared_boost = n as f64;
     for j in 0..asym.nblk_cols() {
+        let boost = if shared != 0 && j == shared_id { shared_boost } else { boost };
         let b = asym.col_range(j).find(|&b| asym.blk_row(b) == j).unwrap();
         let (w, _) = asym.block_dims(b);
         let base = asym.val_range(b).start;

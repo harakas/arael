@@ -4634,6 +4634,92 @@ fn the_f32_mixed_form_assembles_and_solves_on_the_device_as_on_the_cpu() {
     f32_twin_assembles_and_solves(pose_world, pose_world_f32, whole_options, "f32, the pose two levels up");
 }
 
+/// The mixed form with one camera for its three images, each seeing every
+/// one of `points` points.
+fn one_camera_parts<T: Float>(points: usize) -> ImgParts<T> {
+    let f = |v: f64| T::from(v).unwrap();
+    let mut rng = Lcg(33);
+    let (tp, tc): (Vec<P2>, f64) = ((0..3).map(|i| (0.4 * i as f64, -0.2 * i as f64 + 0.1)).collect(), 1.5);
+    let tk: Vec<P2> = (0..points).map(|k| (1.0 + 0.003 * (k % 97) as f64, 0.5 - 0.002 * (k / 97) as f64)).collect();
+    let mut poses = refs::Vec::new();
+    for (i, &(x, y)) in tp.iter().enumerate() {
+        poses.push(PoseM { t: Param::new(vect2::new(f(x + 0.07), f(y - 0.05 * i as f64))), px: f(x), py: f(y), hb: SelfBlock::new() });
+    }
+    let mut cams = refs::Vec::new();
+    cams.push(CamM { f: Param::new(f(tc * 1.1)), pf: f(tc), hb: SelfBlock::new() });
+    let mut pts = refs::Vec::new();
+    for &(x, y) in &tk {
+        pts.push(PointM { p: Param::new(vect2::new(f(x - 0.06), f(y + 0.04))), px: f(x), py: f(y), hb: SelfBlock::new() });
+    }
+    let images = tp
+        .iter()
+        .enumerate()
+        .map(|(i, &(px, py))| ImageM {
+            pose: poses.ref_at(i),
+            cam: cams.ref_at(0),
+            obs: tk
+                .iter()
+                .enumerate()
+                .map(|(k, &(x, y))| ImgObs {
+                    point: pts.ref_at(k),
+                    m: vect2::new(f(tc * (x - px) + 0.05 * rng.uniform()), f(tc * (y - py) + 0.05 * rng.uniform())),
+                    on: true,
+                    hb_point_pose: CrossBlock::new(),
+                    hb_point_cam: CrossBlock::new(),
+                })
+                .collect(),
+            hb_pose_cam: CrossBlock::new(),
+        })
+        .collect();
+    (poses, cams, pts, images)
+}
+
+/// A camera shared by images that see the same points: its own tile of
+/// the reduced system has a pair a point, and so have the poses' tiles
+/// here. With more points than a block of the device takes pairs
+/// (arael-gpu's `GpuSchurParams::part_pairs`, 4096) those tiles are formed
+/// in parts. The device's f64 solve is the host's, with the assembly on
+/// the device and on the host, and its f32 solve the f64 solution to
+/// single precision.
+#[test]
+fn tiles_of_more_pairs_than_a_block_takes_solve_as_on_the_host() {
+    use arael::simple_lm::{LmConfig, SparseFaer};
+    const POINTS: usize = 4500;
+    let cfg = LmConfig::well_conditioned().with_max_iters(3);
+    let (poses, cams, points, images) = one_camera_parts::<f64>(POINTS);
+    let scene = ImgWorld { poses, cams, points, images };
+    let start = 2 * scene.poses.len() + scene.cams.len();
+    let range = start..start + 2 * POINTS;
+    let reference = scene.clone().solve_with(&mut SparseFaer::from_options(&options(None, true).with_marginalize(range.clone())), &cfg).unwrap();
+    assert!(reference.accepted_iterations > 0 && reference.end_cost < reference.start_cost);
+    for gpu in devices() {
+        for assembly in [true, false] {
+            let opts = options(Some(&gpu), assembly).with_marginalize(range.clone());
+            let result = scene.clone().solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+            let at = format!("{}, device assembly {assembly}", label(&gpu));
+            assert!(solves_on_device(result.gpu), "{at}");
+            assert_eq!(result.accepted_iterations, reference.accepted_iterations, "{at}");
+            for (&x, &y) in result.x.iter().zip(&reference.x) {
+                assert!((x - y).abs() <= 1e-9 * (1.0 + y.abs()), "{at}: {x} vs {y}");
+            }
+        }
+    }
+    // the f32 model against the f64 solution: the host's f32 solve is
+    // further from it after three steps than the device's
+    let (poses, cams, points, images) = one_camera_parts::<f32>(POINTS);
+    let scene = ImgWorldF { poses, cams, points, images };
+    let cfg = LmConfig::<f32>::well_conditioned().with_max_iters(3);
+    for gpu in f32_devices() {
+        let opts = options(Some(&gpu), true).with_marginalize(range.clone());
+        let result = scene.clone().solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+        assert!(solves_on_device(result.gpu), "{}", label(&gpu));
+        assert!(result.accepted_iterations > 0 && result.end_cost < result.start_cost, "{}", label(&gpu));
+        for (&x, &y) in result.x.iter().zip(&reference.x) {
+            assert!((x as f64 - y).abs() <= 2e-4 * (1.0 + y.abs()), "{}, f32: {x} vs the f64 solve's {y}", label(&gpu));
+        }
+    }
+}
+
 /// A sample of a line `y = a x + b` whose parameters are the root's: the
 /// sample writes the root's self block, the root the one entity of its
 /// table.

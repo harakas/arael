@@ -87,6 +87,10 @@ pub(crate) trait GpuSolver<T>: Send {
     /// Whether the reduction computes in f32
     /// (`GpuSchurParams::f32_reduction`).
     fn f32_reduction(&self) -> bool;
+    /// The tiles of the reduced system the reduction forms by parts and
+    /// their parts in all (`GpuSchur::cut_tiles`); zeros without a
+    /// reduction.
+    fn cut_tiles(&self) -> (u32, u32);
     /// One damped solve on the device from the damped H's tile values and
     /// the gradient, the step into `delta`, with what it took; `None` when
     /// an eliminated block or S is not positive definite.

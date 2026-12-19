@@ -19,7 +19,8 @@
 // of an observer's (SO_*, SO_REC, at SO) and of the expanded records of a
 // pair, of a kept block's observer
 // and of a kept block's tile entry (PX_*, PX_REC, KO_*, KO_REC, KT_*,
-// KT_REC, in a block of their own), the refinement
+// KT_REC, in a block of their own), of a part of a cut tile and of a cut
+// tile (PT_*, PT_REC, PC_*, PC_REC, tables of their own), the refinement
 // state's words (R_*) and flags (F_*) come from schur.rs as
 // #defines. Kernels launched with THREADS threads per block, or PLANE where
 // said.
@@ -396,6 +397,148 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
             u32 i = x - j * wr;
             if (i > j) s[val + x] = R(0.0f);
         }
+    }
+}
+
+// Stage 3 for a tile of more pairs than one block forms beside the others
+// (schur.rs, tile_parts: the tile of two cameras with shared intrinsics
+// has a pair a point): the tile's pairs are cut into parts, and a block of
+// this kernel, shaped as k_schur_tiles', sums one part (`parts`, PT_REC
+// words a block: the tile, the part's pairs [PT_Q0, PT_Q1), the value
+// offset of its sums). Its units take every TILE_WARPS-th step of the
+// part, as the units of a heavy tile there, and the first unit writes the
+// sum of W_oa C_ob^T over the part's pairs to `sums`, the entry (i, j) at
+// PT_OUT + i + j wr (a diagonal tile's upper entries only): neither H's
+// tile nor S is touched. k_schur_tile_finish adds a tile's parts. The
+// steps are k_schur_tiles': change both together.
+TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT parts, GLOBAL const u32* RESTRICT pairs, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT sums) {
+    DYNAMIC_SHARED(R, ws_all);
+    SHARED_PTR R* cs_all = ws_all + TILE_WARPS * TILE_GROUPS * KW * EW;
+#if TILE_WARPS > 1
+    SHARED_PTR R* red = cs_all + TILE_WARPS * TILE_GROUPS * KW * EW;
+#endif
+    u32 lane = thread_x() % TILE_LANES;
+    u32 g = lane % TILE_GROUPS;
+    u32 l = lane / TILE_GROUPS;
+    u32 unit = warp_uniform(thread_x() / TILE_LANES);
+    GLOBAL const u32* part = parts + PT_REC * block_x();
+    u32 t = warp_uniform(part[PT_TILE]);
+    SHARED_PTR R* ws = ws_all + (unit * TILE_GROUPS + g) * KW * EW;
+    SHARED_PTR R* cs = cs_all + (unit * TILE_GROUPS + g) * KW * EW;
+    u32 wr = plan[H.w[ST_WR] + t];
+    u32 wc = plan[H.w[ST_WC] + t];
+    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
+    u32 p0 = part[PT_Q0];
+    u32 p1 = part[PT_Q1];
+    u32 out = part[PT_OUT];
+    u32 n = diag ? wr * (wr + 1) / 2 : wr * wc;
+    R acc[ACC];
+    u32 ij[ACC];
+#pragma unroll
+    for (u32 m = 0; m < ACC; m++) {
+        acc[m] = 0.0f;
+        u32 ent = l + GROUP_LANES * m;
+        u32 i = 0;
+        u32 j = 0;
+        if (ent < n) {
+            if (diag) {
+                while ((j + 1) * (j + 2) / 2 <= ent) j++;
+                i = ent - j * (j + 1) / 2;
+            } else {
+                j = ent / wr;
+                i = ent - j * wr;
+            }
+        }
+        ij[m] = i | (j << 16);
+    }
+    u32 stride = TILE_WARPS * TILE_GROUPS;
+    for (u32 q = p0 + unit * TILE_GROUPS; q < p1; q += stride) {
+        u32 p = q + g;
+        u32 we = 0u;
+        u32 woff = 0u;
+        u32 cb = 0u;
+        u32 tb = 0u;
+        u32 wb = 0u;
+        if (p < p1) {
+            u32 pr = PX_REC * p;
+            woff = pairs[pr + PX_W_OFF];
+            cb = pairs[pr + PX_C_OFF];
+            u32 db = pairs[pr + PX_DIMS];
+            we = DIMS_WE(db);
+            tb = DIMS_TRANS(db);
+            wb = wc;
+        }
+        u32 wu = we;
+#pragma unroll
+        for (u32 o = 1; o < TILE_GROUPS; o <<= 1) {
+            u32 x = shfl_xor(wu, o);
+            wu = x > wu ? x : wu;
+        }
+        wu = warp_uniform(wu);
+        UNIT_BARRIER();
+        for (u32 x = l; x < wr * we; x += GROUP_LANES) ws[x] = w[woff + x];
+        for (u32 x = l; x < wc * we; x += GROUP_LANES) cs[x] = to_r(h[cb + x]);
+        UNIT_BARRIER();
+        u32 cj = tb != 0 ? we : 1u;
+        u32 ck = tb != 0 ? 1u : wb;
+        if (wu == EWX) tile_products<EWX>(acc, ij, n, wu, we, cj, ck, ws, cs);
+        else tile_products<0>(acc, ij, n, wu, we, cj, ck, ws, cs);
+    }
+    // the groups' sums, in every lane
+#pragma unroll
+    for (u32 m = 0; m < ACC; m++) {
+#pragma unroll
+        for (u32 o = 1; o < TILE_GROUPS; o <<= 1) acc[m] += shfl_xor(acc[m], o);
+    }
+#if TILE_WARPS > 1
+    // the units' sums, added in unit order by the first unit
+    if (g == 0) {
+#pragma unroll
+        for (u32 m = 0; m < ACC; m++) red[(unit * ACC + m) * GROUP_LANES + l] = acc[m];
+    }
+    BARRIER();
+    if (unit != 0) return;
+#pragma unroll
+    for (u32 m = 0; m < ACC; m++) {
+        for (u32 u = 1; u < TILE_WARPS; u++) acc[m] += red[(u * ACC + m) * GROUP_LANES + l];
+    }
+#endif
+    if (g == 0) {
+#pragma unroll
+        for (u32 m = 0; m < ACC; m++) {
+            if (l + GROUP_LANES * m < n) sums[out + (ij[m] & 0xffffu) + (ij[m] >> 16) * wr] = acc[m];
+        }
+    }
+}
+
+// A cut tile of S from its parts' sums (k_schur_tile_parts), a block of
+// PLANE threads a tile (`cut`, PC_REC words a block: the tile, the value
+// offset of its first part's sums, its parts), a thread an entry at a
+// time: the kept-kept tile of H (or nothing) minus the parts' sums, added
+// in the parts' order; a diagonal tile's entries below the diagonal are
+// zeros.
+KERNEL_THREADS(PLANE) void k_schur_tile_finish(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT cut, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT sums, GLOBAL R* RESTRICT s) {
+    GLOBAL const u32* c = cut + PC_REC * block_x();
+    u32 t = c[PC_TILE];
+    u32 first = c[PC_OUT];
+    u32 np = c[PC_PARTS];
+    u32 val = plan[H.w[ST_VAL_OFF] + t];
+    u32 wr = plan[H.w[ST_WR] + t];
+    u32 wc = plan[H.w[ST_WC] + t];
+    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
+    u32 copy = plan[H.w[ST_COPY_OFF] + t];
+    u32 n = wr * wc;
+    for (u32 x = thread_x(); x < n; x += PLANE) {
+        u32 j = x / wr;
+        u32 i = x - j * wr;
+        R v = 0.0f;
+        if (!diag || i <= j) {
+            R sum = 0.0f;
+            for (u32 p = 0; p < np; p++) sum += sums[first + p * n + x];
+            R zero = 0.0f;
+            v = (copy != NONE ? to_r(h[copy + x]) : zero) - sum;
+        }
+        s[val + x] = v;
     }
 }
 
