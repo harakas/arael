@@ -127,7 +127,7 @@ pub use cg::{CgStatus, GpuCg, GpuCgParams, GpuCgStats};
 pub use disk::take_cache_failure;
 pub use lm::{LmVectors, Scalars};
 pub use plan::GpuSupernodalParams;
-pub use schur::{GpuSchur, GpuSchurError, GpuSchurParams, GraphKey, RefineStats};
+pub use schur::{GpuSchur, GpuSchurError, GpuSchurParams, GraphKey, RefineStats, TileOrder};
 pub use supernodal::{FactorizeError, GpuFactor, GpuSupernodal};
 
 /// The device this crate's tests run on: CUDA when its runtime is built

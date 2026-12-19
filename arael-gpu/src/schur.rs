@@ -167,7 +167,9 @@ pub(crate) const SE_REC: usize = 6;
 
 // The words of an observer's record ([`SO`]). Five words: `k_schur_backsub`
 // and `k_schur_rhs` in f64 slow down with the record's width.
-/// The value offset of W_o in w.
+/// The value offset of W_o in w. W is laid out by kept block, a block's
+/// observers in the order of [`SK_OBS`] (by eliminated block): the tiles
+/// of a row of S read one stretch of it.
 pub(crate) const SO_W_OFF: usize = 0;
 /// Its sizes ([`so_dims`]).
 pub(crate) const SO_DIMS: usize = 1;
@@ -205,6 +207,23 @@ fn so_dims(wo: u32, we: u32, trans: bool) -> u32 {
 #[cfg(test)]
 fn kt_dims(wr: u32, wc: u32, trans: bool, diag: bool) -> u32 {
     wr | wc << 8 | (trans as u32) << 16 | (diag as u32) << 17
+}
+
+/// The order the blocks that form S take its tiles in
+/// ([`GpuSchurParams::tile_order`]), with several units a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileOrder {
+    /// By pair count, most first: the longest work starts first and a
+    /// block's units finish together.
+    Pairs,
+    /// Column by column of S: the tiles of a column share their eliminated
+    /// blocks, so blocks that run together read the same values of W and
+    /// H. A block that would outlast the blocks after it goes first, so a
+    /// reduction of few blocks is taken about as [`TileOrder::Pairs`]
+    /// takes it. Faster where W and H's coupling tiles are several times
+    /// the device's cache: a bundle adjustment of millions of
+    /// observations.
+    Columns,
 }
 
 /// The settings of a [`GpuSchur`] ([`GpuSchur::with_params`],
@@ -252,6 +271,9 @@ pub struct GpuSchurParams {
     /// a kernel of its own adds the parts' sums in their order. 0 cuts no
     /// tile. Default 4096.
     pub part_pairs: u32,
+    /// The order the blocks take the tiles in, with several units a block.
+    /// `None` (the default) takes the device's ([`Self::tile_order_on`]).
+    pub tile_order: Option<TileOrder>,
     /// Lane groups per unit: 1, 2, 4 or 8. Each group sums different pairs
     /// of the tile, and the groups' sums are added at the tile's end. More
     /// groups leave fewer lanes idle on small tiles (a 6 x 6 tile on 32
@@ -323,11 +345,21 @@ impl GpuSchurParams {
             _ => 4,
         })
     }
+
+    /// The [`tile_order`](Self::tile_order) used on the device `arch`: the
+    /// value set, else [`TileOrder::Columns`] on a discrete GPU and
+    /// [`TileOrder::Pairs`] on an integrated one: an Apple GPU, where the
+    /// columns' order is not measured. The other integrated GPUs and the
+    /// CPU device run one unit a block and take the tiles in storage order
+    /// whatever this says.
+    pub fn tile_order_on(&self, arch: &crate::Arch) -> TileOrder {
+        self.tile_order.unwrap_or(if arch.integrated { TileOrder::Pairs } else { TileOrder::Columns })
+    }
 }
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, tile_order: None, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
     }
 }
 
@@ -393,7 +425,8 @@ struct Elimination<'a> {
 const PLAN_MIN_OBSERVERS: usize = 1 << 15;
 
 /// A range of eliminated blocks of a reduction's plan: its sums, and the
-/// offsets it starts at (the earlier ranges' sums).
+/// offsets it starts at (the earlier ranges' sums). W's offsets are not
+/// among them: W is laid out by kept block ([`SO_W_OFF`]).
 #[derive(Default)]
 struct PlanRange {
     slots: core::ops::Range<usize>,
@@ -405,7 +438,6 @@ struct PlanRange {
     kw_max: usize,
     dfac: u32,
     z: u32,
-    w: u32,
     pairs: u32,
 }
 
@@ -441,10 +473,11 @@ impl PlanRange {
         }
     }
 
-    /// The range's records from its first offsets.
+    /// The range's records from its first offsets; the observers' offsets
+    /// in W ([`SO_W_OFF`]) are left to the pass over the kept blocks.
     fn fill(&self, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, sl: &mut PlanSlices<'_>) {
         let (p, hpart) = (sym.elim_obs_ptr, hsym.col_part());
-        let (mut dfac, mut z, mut w, mut pairs) = (self.dfac, self.z, self.w, self.pairs);
+        let (mut dfac, mut z, mut pairs) = (self.dfac, self.z, self.pairs);
         let (s0, o0) = (self.slots.start, p[self.slots.start] as usize);
         for slot in self.slots.clone() {
             let ls = slot - s0;
@@ -459,8 +492,7 @@ impl PlanRange {
             for o in p[slot] as usize..p[slot + 1] as usize {
                 let wo = sym.obs_w[o];
                 let r = &mut sl.so[SO_REC * (o - o0)..][..SO_REC];
-                (r[SO_W_OFF], r[SO_DIMS], r[SO_CA_OFF], r[SO_E], r[SO_ORIG_OFF]) = (w, so_dims(wo, we, sym.obs_trans[o]), sym.obs_ca_off[o], slot as u32, sym.obs_orig_off[o]);
-                w += wo * we;
+                (r[SO_DIMS], r[SO_CA_OFF], r[SO_E], r[SO_ORIG_OFF]) = (so_dims(wo, we, sym.obs_trans[o]), sym.obs_ca_off[o], slot as u32, sym.obs_orig_off[o]);
                 sl.obs_kept[o - o0] = sym.obs_kept[o];
             }
             let m = p[slot + 1] - p[slot];
@@ -671,7 +703,7 @@ impl SchurPlan {
         let (mut dfac_len, mut z_len, mut w_len, mut pairs) = (0u32, 0u32, 0u32, 0u32);
         let (mut ew_max, mut kw_max) = (1usize, 1usize);
         for r in ranges.iter_mut() {
-            (r.dfac, r.z, r.w, r.pairs) = (dfac_len, z_len, w_len, pairs);
+            (r.dfac, r.z, r.pairs) = (dfac_len, z_len, pairs);
             dfac_len += r.sum_dfac;
             z_len += r.sum_z;
             w_len += r.sum_w;
@@ -716,16 +748,23 @@ impl SchurPlan {
                 (t_val[t], t_wr[t], t_wc[t], t_a[t], t_b[t]) = (ssym.val_range(t).start as u32, wr as u32, wc as u32, ssym.blk_row(t) as u32, bcol as u32);
             }
         }
-        // the kept blocks' observer lists, by the ranges: each counts its
-        // observers per kept block, then places them after the earlier
-        // ranges' of the block
+        // the kept blocks' observer lists and the observers' offsets in W,
+        // which follows the lists' order, by the ranges: each counts its
+        // observers and their values of W per kept block, then places them
+        // after the earlier ranges' of the block
         let kept_of_obs = sym.obs_kept;
         let obs_range = |t: usize| e_obs_ptr[cuts[t]] as usize..e_obs_ptr[cuts[t + 1]] as usize;
-        let mut kat: Vec<Vec<u32>> = vec![Vec::new(); parts];
-        let count = |t: usize, at: &mut Vec<u32>| {
-            at.resize(nk, 0);
-            for &k in &kept_of_obs[obs_range(t)] {
-                at[k as usize] += 1;
+        // per kept block: observers and values of W, then where they start
+        let mut kat: Vec<Vec<[u32; 2]>> = vec![Vec::new(); parts];
+        let count = |t: usize, at: &mut Vec<[u32; 2]>| {
+            at.resize(nk, [0; 2]);
+            for slot in cuts[t]..cuts[t + 1] {
+                let we = sym.elim_w[slot];
+                for o in e_obs_ptr[slot] as usize..e_obs_ptr[slot + 1] as usize {
+                    let a = &mut at[kept_of_obs[o] as usize];
+                    a[0] += 1;
+                    a[1] += sym.obs_w[o] * we;
+                }
             }
         };
         if let [one] = &mut kat[..] {
@@ -733,31 +772,42 @@ impl SchurPlan {
         } else {
             arael_faer::pool::run_over(&mut kat, count);
         }
+        let mut w_at = 0u32;
         for k in 0..nk {
             let mut m = 0u32;
             for at in kat.iter_mut() {
-                let c = at[k];
-                at[k] = k_obs_ptr[k] + m;
+                let [c, w] = at[k];
+                at[k] = [k_obs_ptr[k] + m, w_at];
                 m += c;
+                w_at += w;
             }
             k_obs_ptr[k + 1] = k_obs_ptr[k] + m;
         }
+        assert_eq!(w_at, w_len, "the kept blocks' observers are the eliminated blocks'");
         {
             let out = arael_faer::pool::SharedMut(k_obs.as_mut_ptr());
-            let place = |t: usize, at: &mut Vec<u32>| {
-                for o in obs_range(t) {
-                    let k = kept_of_obs[o] as usize;
-                    // A (range, kept block) pair owns the entries from its
-                    // offset above to the next range's: no two writes
-                    // meet, and every write is below no.
-                    unsafe { *out.ptr().add(at[k] as usize) = o as u32 };
-                    at[k] += 1;
+            let so = arael_faer::cut_slices(so, &cuts.iter().map(|&c| SO_REC * e_obs_ptr[c] as usize).collect::<Vec<_>>());
+            let mut places: Vec<(Vec<[u32; 2]>, &mut [u32])> = kat.into_iter().zip(so).collect();
+            let place = |t: usize, (at, so): &mut (Vec<[u32; 2]>, &mut [u32])| {
+                let o0 = obs_range(t).start;
+                for slot in cuts[t]..cuts[t + 1] {
+                    let we = sym.elim_w[slot];
+                    for o in e_obs_ptr[slot] as usize..e_obs_ptr[slot + 1] as usize {
+                        let a = &mut at[kept_of_obs[o] as usize];
+                        // A (range, kept block) pair owns the entries from
+                        // its offset above to the next range's: no two
+                        // writes meet, and every write is below no.
+                        unsafe { *out.ptr().add(a[0] as usize) = o as u32 };
+                        so[SO_REC * (o - o0) + SO_W_OFF] = a[1];
+                        a[0] += 1;
+                        a[1] += sym.obs_w[o] * we;
+                    }
                 }
             };
-            if let [one] = &mut kat[..] {
+            if let [one] = &mut places[..] {
                 place(0, one);
             } else {
-                arael_faer::pool::run_over(&mut kat, place);
+                arael_faer::pool::run_over(&mut places, place);
             }
         }
         for k in 0..nk {
@@ -1034,6 +1084,7 @@ pub struct GpuSchur<D: Device> {
     tile_groups: u32,
     tile_blocks: u32,
     tile_shared: u32,
+    tile_order: TileOrder,
     /// The parts of the tiles cut ([`GpuSchurParams::part_pairs`]) and
     /// those tiles, with their tables' byte offsets in `ints`
     /// ([`PT_REC`] and [`PC_REC`] words a record).
@@ -1161,7 +1212,10 @@ impl<D: Device> GpuSchur<D> {
         );
         let mut words = p.words;
         let cut = tile_parts(&words, p.nt as usize, params.part_pairs)?;
-        let blocks = tile_blocks(&words, p.nt as usize, tile_warps as usize, params.split_pairs, params.part_pairs);
+        // the blocks of the tile kernel the device runs at once
+        let at_once = dev.arch().multiprocessors.max(1) * (TILE_THREADS_AT_ONCE / (lanes * tile_warps)).max(1);
+        let tile_order = params.tile_order_on(dev.arch());
+        let blocks = tile_blocks(&words, p.nt as usize, p.nk as usize, tile_warps as usize, params.split_pairs, params.part_pairs, tile_order, at_once);
         let tile_blocks = (blocks.len() / (tile_warps as usize + 1)) as u32;
         // the tile blocks, a word holding 1, the kept blocks' tile lists
         // and the cut tiles' tables follow the plan's words, each from a
@@ -1289,7 +1343,7 @@ impl<D: Device> GpuSchur<D> {
                 r("z", sec.z, p.z_len).doc("per eliminated block: z = D^-1 b"),
             ];
             if let WStorage::Work { at } = sec.w {
-                sections.push(r("w", at, p.w_len).doc("per observer: W = C D^-1"));
+                sections.push(r("w", at, p.w_len).doc("per observer, by kept block: W = C D^-1"));
             }
             sections.extend([
                 r("s", sec.s, p.s_len).doc("S's tile values: the reduced system"),
@@ -1337,6 +1391,7 @@ impl<D: Device> GpuSchur<D> {
             tile_groups,
             tile_blocks,
             tile_shared,
+            tile_order,
             parts: (cut.parts.len() / PT_REC) as u32,
             cut_tiles: (cut.tiles.len() / PC_REC) as u32,
             parts_at,
@@ -1367,6 +1422,14 @@ impl<D: Device> GpuSchur<D> {
     /// to fit its shared memory.
     pub fn tile_warps(&self) -> u32 {
         self.tile_warps
+    }
+
+    /// The order the blocks that form S take its tiles in
+    /// ([`GpuSchurParams::tile_order`]), as given or the device's; `None`
+    /// with one unit a block ([`Self::tile_warps`]), where the tiles are
+    /// taken in storage order.
+    pub fn tile_order(&self) -> Option<TileOrder> {
+        (self.tile_warps > 1).then_some(self.tile_order)
     }
 
     /// The tiles of S formed by parts ([`GpuSchurParams::part_pairs`]) and
@@ -2028,35 +2091,126 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
     Ok(cut)
 }
 
+/// The threads of `k_schur_tiles` a multiprocessor
+/// ([`Arch::multiprocessors`](crate::Arch)) is taken to run at once, an
+/// NVIDIA multiprocessor's: the blocks the device runs at once follow from
+/// it ([`long_blocks_first`]).
+const TILE_THREADS_AT_ONCE: u32 = 1536;
+
+/// The part of a launch's time a block may take at the launch's end with
+/// nothing after it, as a divisor ([`long_blocks_first`]).
+const TILE_END_PART: u64 = 64;
+
 /// The blocks of `k_schur_tiles` of `units` units over the plan's `nt`
-/// tiles (`words`, its pair pointers at `ST_PAIR_PTR`), `units` + 1 words
-/// each: a tile of more than `split_pairs` pairs alone on a block (word 0
-/// one), the others `units` to a block (word 0 zero, idle units NONE), the
-/// tiles by pair count, most first, so the longest work starts first and a
-/// block's units finish together. One unit: a block per tile, in storage
-/// order. The tiles of more than `part_pairs` pairs are left out: they are
-/// formed by parts ([`tile_parts`]).
-fn tile_blocks(words: &[u32], nt: usize, units: usize, split_pairs: u32, part_pairs: u32) -> Vec<u32> {
+/// tiles (`words`: its pair pointers at `ST_PAIR_PTR`, its columns' first
+/// tiles at `SK_T_PTR`, `nk` columns), `units` + 1 words each: a tile of
+/// more than `split_pairs` pairs alone on a block (word 0 one), the others
+/// `units` to a block (word 0 zero, idle units NONE). The tiles of more
+/// than `part_pairs` pairs are left out: they are formed by parts
+/// ([`tile_parts`]). One unit: a block per tile, in storage order.
+///
+/// [`TileOrder::Pairs`]: the tiles by pair count, most first, so the
+/// longest work starts first and a block's units finish together.
+///
+/// [`TileOrder::Columns`]: column by column of S, a column's split tiles
+/// in its rows' order, then its other tiles by pair count (those left of
+/// a last block go with the next column's). The blocks the launch would
+/// wait for at its end are then put first ([`long_blocks_first`], by a
+/// block's time: a split tile's pairs over the units, a group's largest
+/// tile, both steps of a unit; `at_once` blocks run at once): every block
+/// of a small reduction, which is then taken longest first, and a few of
+/// the last columns' of a large one.
+#[allow(clippy::too_many_arguments)]
+fn tile_blocks(words: &[u32], nt: usize, nk: usize, units: usize, split_pairs: u32, part_pairs: u32, order: TileOrder, at_once: u32) -> Vec<u32> {
     let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
     let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
-    let mut order: Vec<u32> = (0..nt as u32).filter(|&t| !is_cut(pairs(t), part_pairs)).collect();
+    let uncut = |t: &u32| !is_cut(pairs(*t), part_pairs);
     if units == 1 {
         // a block per tile, in storage order: nothing to split or group
-        return order.iter().flat_map(|&t| [0, t]).collect();
+        return (0..nt as u32).filter(uncut).flat_map(|t| [0, t]).collect();
     }
-    order.sort_by_key(|&t| std::cmp::Reverse(pairs(t)));
-    let split = order.iter().take_while(|&&t| pairs(t) > split_pairs).count();
-    let mut out = Vec::with_capacity((split + (order.len() - split).div_ceil(units)) * (units + 1));
-    for &t in &order[..split] {
+    let rec = units + 1;
+    let alone = |out: &mut Vec<u32>, t: u32| {
         out.extend_from_slice(&[1, t]);
         out.extend(std::iter::repeat_n(NONE, units - 1));
-    }
-    for chunk in order[split..].chunks(units) {
+    };
+    let group = |out: &mut Vec<u32>, tiles: &[u32]| {
         out.push(0);
-        out.extend_from_slice(chunk);
-        out.extend(std::iter::repeat_n(NONE, units - chunk.len()));
+        out.extend_from_slice(tiles);
+        out.extend(std::iter::repeat_n(NONE, units - tiles.len()));
+    };
+    let mut out = Vec::new();
+    if order == TileOrder::Pairs {
+        let mut tiles: Vec<u32> = (0..nt as u32).filter(uncut).collect();
+        tiles.sort_by_key(|&t| std::cmp::Reverse(pairs(t)));
+        let split = tiles.iter().take_while(|&&t| pairs(t) > split_pairs).count();
+        out.reserve((split + (tiles.len() - split).div_ceil(units)) * rec);
+        tiles[..split].iter().for_each(|&t| alone(&mut out, t));
+        tiles[split..].chunks(units).for_each(|c| group(&mut out, c));
+        return out;
     }
-    out
+    let col = &words[words[SK_T_PTR] as usize..][..nk + 1];
+    // each block's time, in steps of a unit
+    let mut time: Vec<u32> = Vec::new();
+    let mut small: Vec<u32> = Vec::new();
+    for k in 0..nk {
+        for t in (col[k]..col[k + 1]).filter(uncut) {
+            if pairs(t) > split_pairs {
+                alone(&mut out, t);
+                time.push(pairs(t).div_ceil(units as u32));
+            } else {
+                small.push(t);
+            }
+        }
+        small.sort_by_key(|&t| std::cmp::Reverse(pairs(t)));
+        let full = if k + 1 == nk { small.len() } else { small.len() / units * units };
+        for tiles in small[..full].chunks(units) {
+            group(&mut out, tiles);
+            time.push(pairs(tiles[0]));
+        }
+        small.drain(..full);
+    }
+    long_blocks_first(&time, at_once).into_iter().flat_map(|i| out[rec * i..rec * (i + 1)].iter().copied()).collect()
+}
+
+/// The order to run blocks of `time` steps each in, on a device that runs
+/// `at_once` of them at once, so that the launch does not wait for a long
+/// block at its end. Returns the blocks' indices.
+///
+/// From the last block back, a block stays in place when its time times
+/// `at_once` is at most the steps of the blocks that stay after it plus
+/// 1/[`TILE_END_PART`] of all blocks' steps. The others are taken out and
+/// put first, the longest first (blocks of one time in their order).
+///
+/// With few steps in all every block is taken out: the order is by time.
+/// With many, the blocks keep their order but for long ones near the end.
+///
+/// ```ignore
+/// // 664 steps: a block of up to 10 / at_once steps may end the launch
+/// let mut time = vec![1; 600];
+/// time.push(64);
+/// // the long last block goes first, the others stay
+/// assert_eq!(long_blocks_first(&time, 8)[..3], [600, 0, 1]);
+/// // 14 steps in all: by time
+/// assert_eq!(long_blocks_first(&[1, 1, 10, 1, 1], 2), [2, 0, 1, 3, 4]);
+/// ```
+fn long_blocks_first(time: &[u32], at_once: u32) -> Vec<usize> {
+    // the steps of the blocks that stay after a block, from a start that
+    // lets a block of a small part of the launch's time end it
+    let mut after = time.iter().map(|&t| t as u64).sum::<u64>() / TILE_END_PART;
+    let mut first: Vec<usize> = Vec::new();
+    let mut moved = vec![false; time.len()];
+    for i in (0..time.len()).rev() {
+        if time[i] as u64 * at_once as u64 > after {
+            first.push(i);
+            moved[i] = true;
+        } else {
+            after += time[i] as u64;
+        }
+    }
+    first.sort_by_key(|&i| (std::cmp::Reverse(time[i]), i));
+    first.extend((0..time.len()).filter(|&i| !moved[i]));
+    first
 }
 
 /// The entries of a tile of S per lane of `k_schur_tiles`, at most, for
@@ -2294,6 +2448,12 @@ mod tests {
         assert_eq!(devices.each_ref().map(|a| unset.tile_warps_on(a)), [4, 8, 1, 1]);
         let set = GpuSchurParams { tile_warps: Some(2), ..unset };
         assert_eq!(devices.each_ref().map(|a| set.tile_warps_on(a)), [2; 4]);
+        // the tiles' order: by columns on a discrete GPU, by pairs on an
+        // integrated one, unless set
+        use TileOrder::{Columns, Pairs};
+        assert_eq!(devices.each_ref().map(|a| unset.tile_order_on(a)), [Columns, Pairs, Pairs, Pairs]);
+        let set = GpuSchurParams { tile_order: Some(Columns), ..unset };
+        assert_eq!(devices.each_ref().map(|a| set.tile_order_on(a)), [Columns; 4]);
     }
 
     /// The factor scalars `dev` computes in, each with its refinement and
@@ -2506,7 +2666,7 @@ mod tests {
             assert_eq!(cut.values, values);
             for units in [1, 4] {
                 let mut seen = covered.clone();
-                for item in tile_blocks(&p.words, nt, units, 20, part_pairs).chunks(units + 1) {
+                for item in tile_blocks(&p.words, nt, p.nk as usize, units, 20, part_pairs, TileOrder::Pairs, 0).chunks(units + 1) {
                     let tiles = if item[0] != 0 { &item[1..2] } else { &item[1..] };
                     tiles.iter().filter(|&&t| t != NONE).for_each(|&t| seen[t as usize] += 1);
                 }
@@ -2516,6 +2676,122 @@ mod tests {
         }
         let none = tile_parts(&p.words, nt, 0).unwrap();
         assert!(none.parts.is_empty() && none.tiles.is_empty() && none.values == 0, "0 cuts no tile");
+    }
+
+    /// A block the launch would wait for at its end goes first, the
+    /// longest first; the others keep their order. Few steps in all: every
+    /// block goes, and the order is by time.
+    #[test]
+    fn long_blocks_go_first() {
+        let seq = |r: std::ops::RangeInclusive<usize>| r.collect::<Vec<usize>>();
+        assert!(long_blocks_first(&[], 8).is_empty());
+        // nothing at once: every block stays
+        assert_eq!(long_blocks_first(&[3, 9, 1, 4], 0), [0, 1, 2, 3]);
+        // few steps in all: by time, blocks of one time in their order
+        assert_eq!(long_blocks_first(&[1, 1, 10, 1, 1], 2), [2, 0, 1, 3, 4]);
+        assert_eq!(long_blocks_first(&[3, 9, 1, 4], 100), [1, 3, 0, 2]);
+        assert_eq!(long_blocks_first(&[2, 7, 7, 2], 100), [1, 2, 0, 3]);
+        // 664 steps, 8 at once: a block of one step may end the launch (8
+        // against 664 / 64), one of 64 may not
+        let mut time = vec![1u32; 600];
+        time.push(64);
+        assert_eq!(long_blocks_first(&time, 8), [vec![600], seq(0..=599)].concat(), "the long last block goes first");
+        // with the short ones after it (600 steps against its 64 x 8) it stays
+        let mut time = vec![64u32];
+        time.extend([1; 600]);
+        assert_eq!(long_blocks_first(&time, 8), seq(0..=600), "the long block stays ahead of 600 short ones");
+        // a long block with 50 steps after it goes, one with 350 stays
+        let time = [vec![64u32], vec![1; 300], vec![64], vec![1; 50]].concat();
+        assert_eq!(long_blocks_first(&time, 2), [vec![301], seq(0..=300), seq(302..=351)].concat());
+        // a block taken out is not work after another: the block of 30
+        // steps has the 64 of the last after it, which goes first itself
+        let mut time = vec![1u32; 2000];
+        time.extend([30, 64]);
+        assert_eq!(long_blocks_first(&time, 2), [vec![2001, 2000], seq(0..=1999)].concat());
+    }
+
+    /// The tiles by columns: every tile not cut is in one block, a tile of
+    /// more than `split_pairs` pairs alone and the others grouped; with no
+    /// block moved the split tiles are in the columns' order, and with the
+    /// device running blocks at once the blocks are the same, reordered as
+    /// `long_blocks_first` orders their times.
+    #[test]
+    fn tiles_by_columns_keep_a_long_block_from_the_end() {
+        let (h, _, _, elim) = ba_like_shared(40, 300, 2, 5);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let (nt, nk) = (p.nt as usize, p.nk as usize);
+        let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
+        let (ptr, tb) = (at(ST_PAIR_PTR, nt + 1), at(ST_B, nt));
+        let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
+        let (units, split_pairs, part_pairs) = (4usize, 20u32, 50u32);
+        let rec = units + 1;
+        let plain = tile_blocks(&p.words, nt, nk, units, split_pairs, part_pairs, TileOrder::Columns, 0);
+        let items: Vec<&[u32]> = plain.chunks(rec).collect();
+        let mut seen = vec![0u32; nt];
+        for item in &items {
+            if item[0] != 0 {
+                assert!(pairs(item[1]) > split_pairs && item[2..].iter().all(|&t| t == NONE), "split item {item:?}");
+            }
+            for &t in item[1..].iter().filter(|&&t| t != NONE) {
+                assert!(item[0] != 0 || pairs(t) <= split_pairs, "tile {t} of {} pairs on one unit", pairs(t));
+                seen[t as usize] += 1;
+            }
+        }
+        for t in 0..nt as u32 {
+            assert_eq!(seen[t as usize], !is_cut(pairs(t), part_pairs) as u32, "tile {t} of {} pairs", pairs(t));
+        }
+        let alone: Vec<u32> = items.iter().filter(|i| i[0] != 0).map(|i| tb[i[1] as usize]).collect();
+        assert!(alone.len() > 50 && alone.windows(2).all(|x| x[0] <= x[1]), "the split tiles by column");
+        // a group's tiles by pair count, from one column or the one before
+        // it (what a column leaves of a last block goes with the next)
+        let groups: Vec<&&[u32]> = items.iter().filter(|i| i[0] == 0).collect();
+        assert!(groups.len() > 20);
+        for g in &groups {
+            let tiles: Vec<u32> = g[1..].iter().copied().filter(|&t| t != NONE).collect();
+            assert!(tiles.windows(2).all(|x| pairs(x[0]) >= pairs(x[1])), "group {g:?}: by pair count");
+        }
+        assert!(groups[..groups.len() - 1].iter().all(|g| g[1..].iter().all(|&t| t != NONE)), "only the last group has idle units");
+        // the blocks' times, and the order with blocks run at once: the
+        // same blocks as `long_blocks_first` orders their times
+        let time: Vec<u32> = items.iter().map(|i| if i[0] != 0 { pairs(i[1]).div_ceil(units as u32) } else { pairs(i[1]) }).collect();
+        for at_once in [1u32, 8, 64, 100_000] {
+            let order = long_blocks_first(&time, at_once);
+            let expect: Vec<u32> = order.iter().flat_map(|&i| items[i].iter().copied()).collect();
+            assert_eq!(tile_blocks(&p.words, nt, nk, units, split_pairs, part_pairs, TileOrder::Columns, at_once), expect, "at {at_once}");
+            if at_once == 100_000 {
+                // the fixture's steps are few against that many at once:
+                // every block is taken out, and the order is by time
+                assert!(order.windows(2).all(|x| time[x[0]] >= time[x[1]]), "by time");
+                assert!(order.iter().enumerate().any(|(k, &i)| k != i), "a block is moved in the fixture");
+            }
+        }
+    }
+
+    /// The tiles reduce as the CPU in either order, by pairs and by
+    /// columns, with split and grouped tiles and with tiles cut into parts.
+    #[test]
+    fn tiles_in_either_order_reduce_as_the_cpu() {
+        let dev = device();
+        let (h, _, rhs, elim) = ba_like_shared(40, 300, 2, 5);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let mut s_cpu = sym.alloc_s::<f64>();
+        let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+        schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+        for wide in wides(&*dev) {
+            for order in [TileOrder::Pairs, TileOrder::Columns] {
+                for (warps, split_pairs, part_pairs) in [(Some(4), 128, 4096), (Some(4), 5, 0), (Some(2), 5, 40), (None, 128, 50)] {
+                    let params = GpuSchurParams { tile_order: Some(order), tile_warps: warps, split_pairs, part_pairs, ..Default::default() };
+                    let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                    // the order taken is the one set, where a block has several units
+                    assert_eq!(g.tile_order(), (g.tile_warps() > 1).then_some(order));
+                    g.reduce(h.vals(), &rhs).unwrap();
+                    let (s, r) = g.download().unwrap();
+                    let (es, er) = (err_max(&s, s_cpu.vals()), err_max(&r, &rhs_cpu));
+                    assert!(es < 1e-12 && er < 1e-12, "{wide:?}, {order:?}, {warps:?} units, split at {split_pairs}, parts of {part_pairs}: S err/max {es}, rhs err/max {er}");
+                }
+            }
+        }
     }
 
     /// Tiles cut into parts reduce as the CPU, and as the same tiles on one
@@ -3077,15 +3353,29 @@ mod tests {
             }
         }
         assert_eq!(se[SE_REC * ne + SE_OBS_PTR] as usize, no, "the record past the last block: the observers' end");
-        let mut w_len = 0;
         for (o, r) in so.chunks_exact(SO_REC).enumerate() {
             let e = r[SO_E] as usize;
             assert!((se[SE_REC * e + SE_OBS_PTR]..se[SE_REC * (e + 1) + SE_OBS_PTR]).contains(&(o as u32)), "observer {o} is one of block {e}'s");
             assert_eq!(r[SO_DIMS], so_dims(sym.obs_w()[o], sym.elim_w()[e], sym.obs_trans()[o]));
-            assert_eq!((r[SO_CA_OFF], r[SO_ORIG_OFF], r[SO_W_OFF]), (sym.obs_ca_off()[o], sym.obs_orig_off()[o], w_len));
-            w_len += sym.obs_w()[o] * sym.elim_w()[e];
+            assert_eq!((r[SO_CA_OFF], r[SO_ORIG_OFF]), (sym.obs_ca_off()[o], sym.obs_orig_off()[o]));
         }
         let at = |slot: usize| &w[w[slot] as usize..];
+        // W by kept block: a block's observers follow each other in it, in
+        // the order of the block's list, which is their eliminated blocks'
+        let (k_ptr, k_obs) = (&at(SK_OBS_PTR)[..p.nk as usize + 1], &at(SK_OBS)[..no]);
+        assert_eq!((k_ptr[0], k_ptr[p.nk as usize] as usize), (0, no));
+        let mut w_len = 0;
+        for k in 0..p.nk as usize {
+            let list = &k_obs[k_ptr[k] as usize..k_ptr[k + 1] as usize];
+            assert!(list.windows(2).all(|x| x[0] < x[1]), "kept block {k}'s observers in their order");
+            for &o in list {
+                let r = &so[SO_REC * o as usize..][..SO_REC];
+                assert_eq!(sym.obs_kept()[o as usize] as usize, k, "observer {o} is one of kept block {k}'s");
+                assert_eq!(r[SO_W_OFF], w_len, "observer {o} of kept block {k}");
+                w_len += sym.obs_w()[o as usize] * sym.elim_w()[r[SO_E] as usize];
+            }
+        }
+        assert_eq!(w_len as usize, p.w_len);
         let (ptr, a, b) = (at(ST_PAIR_PTR), at(ST_A), at(ST_B));
         assert_eq!((ptr[0], ptr[nt] as usize), (0, np));
         let (kept, eptr) = (sym.obs_kept(), sym.elim_obs_ptr());
@@ -3103,9 +3393,9 @@ mod tests {
     }
 
     /// Every tile of S is in one block of `k_schur_tiles`: those of more
-    /// than the split's pairs alone on a block, the others on one unit, the
-    /// tiles by pair count, most first; with one unit a block, a block per
-    /// tile in storage order.
+    /// than the split's pairs alone on a block, the others on one unit, in
+    /// [`TileOrder::Pairs`] the tiles by pair count, most first; with one
+    /// unit a block, a block per tile in storage order.
     #[test]
     fn the_tile_blocks_hold_every_tile_once() {
         let (h, _, _, elim) = ba_like(40, 300, 5);
@@ -3115,7 +3405,7 @@ mod tests {
         let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
         let split_pairs = 20;
         let units = 4;
-        let blocks = tile_blocks(&p.words, p.nt as usize, units, split_pairs, 0);
+        let blocks = tile_blocks(&p.words, p.nt as usize, p.nk as usize, units, split_pairs, 0, TileOrder::Pairs, 0);
         let mut seen = vec![0u32; p.nt as usize];
         let mut order = Vec::new();
         for item in blocks.chunks(units + 1) {
@@ -3135,7 +3425,7 @@ mod tests {
         assert!(order.windows(2).all(|x| x[0] >= x[1]), "tiles by pair count, most first");
         assert!(blocks.chunks(units + 1).any(|it| it[0] != 0), "a split tile in the fixture");
         // one unit: a block per tile, in storage order
-        let one = tile_blocks(&p.words, p.nt as usize, 1, split_pairs, 0);
+        let one = tile_blocks(&p.words, p.nt as usize, p.nk as usize, 1, split_pairs, 0, TileOrder::Pairs, 0);
         assert_eq!(one, (0..p.nt).flat_map(|t| [0, t]).collect::<Vec<u32>>());
     }
 

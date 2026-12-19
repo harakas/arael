@@ -385,6 +385,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.schur.as_ref().map_or((0, 0), |s| s.cut_tiles())
     }
 
+    fn tile_order(&self) -> Option<arael_gpu::TileOrder> {
+        self.schur.as_ref().and_then(|s| s.tile_order())
+    }
+
     fn solve_reduced(&mut self, hvals: &[T], grad: &[T], delta: &mut [T]) -> Result<Option<SolveStats>, DeviceFailure> {
         let dev = self.dev.clone();
         let _scope = Scope::new(&*dev, "solve_reduced");

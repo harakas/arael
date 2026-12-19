@@ -91,6 +91,10 @@ pub(crate) trait GpuSolver<T>: Send {
     /// their parts in all (`GpuSchur::cut_tiles`); zeros without a
     /// reduction.
     fn cut_tiles(&self) -> (u32, u32);
+    /// The order the reduction's blocks take the reduced system's tiles in
+    /// (`GpuSchur::tile_order`); `None` without a reduction, and with one
+    /// unit a block.
+    fn tile_order(&self) -> Option<arael_gpu::TileOrder>;
     /// One damped solve on the device from the damped H's tile values and
     /// the gradient, the step into `delta`, with what it took; `None` when
     /// an eliminated block or S is not positive definite.

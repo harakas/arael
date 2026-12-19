@@ -124,6 +124,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `tile_warps` | units per block forming S, a tile each | 4 discrete, 8 Apple, 1 other integrated |
 | `split_pairs` | a tile of more pairs takes a whole block | 128 |
 | `part_pairs` | a tile of more pairs is formed in parts, a block each, beside the other tiles; 0 never | 4096 |
+| `tile_order` | the order the blocks take the tiles in: `TileOrder::Pairs`, by pair count, or `TileOrder::Columns`, by the columns of S | `Columns` discrete, `Pairs` integrated |
 | `tile_groups` | lane groups per unit: 1, 2, 4 or 8 | 1 or 2, by the tiles |
 | `f32_reduction` | whether the reduction computes in f32 | off |
 | `kept_warps` | warps per kept block in the reduced right-hand side and the residual | by the structure |

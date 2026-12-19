@@ -96,8 +96,9 @@ KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, 
 
 // Stage 2, KW threads per observer, one per row of W_o (those past wo
 // idle): row i of W_o = C_o D_e^-1, row-major wo x we, the row of C_o
-// solved with D's factor (ldlt_solve). Neighbouring threads read and write
-// neighbouring rows.
+// solved with D's factor (ldlt_solve). An observer's threads read and
+// write neighbouring rows; W is laid out by kept block (SO_W_OFF), so the
+// observers of one eliminated block write apart.
 KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT dfac, GLOBAL R* RESTRICT w, u32 no) {
     u32 x = global_x();
     u32 o = x / KW;

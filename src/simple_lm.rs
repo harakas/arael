@@ -10064,6 +10064,12 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             if let Some((tiles, parts)) = self.gpu.solver.as_ref().map(|g| g.cut_tiles()).filter(|c| c.0 > 0) {
                 info!("gpu: {tiles} tiles of the reduced system are formed in {parts} parts (more pairs than a block takes)");
             }
+            #[cfg(feature = "gpu")]
+            match self.gpu.solver.as_ref().and_then(|g| g.tile_order()) {
+                Some(arael_gpu::TileOrder::Columns) => info!("gpu: the reduced system's tiles are formed column by column"),
+                Some(arael_gpu::TileOrder::Pairs) => info!("gpu: the reduced system's tiles are formed by pair count, most first"),
+                None => {}
+            }
         }
         self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)
     }
