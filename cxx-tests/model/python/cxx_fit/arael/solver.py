@@ -661,6 +661,7 @@ class GpuReportRaw(ctypes.Structure):
         ("no_device_form", ctypes.c_char_p),
         ("reserved_bytes", ctypes.c_uint64),
         ("buffers_created", ctypes.c_uint64),
+        ("peak_bytes", ctypes.c_uint64),
     ]
 
 
@@ -691,11 +692,14 @@ class GpuReport:
             in use or free, in bytes.
         buffers_created: the GPU buffers its state has allocated over
             its life; unchanged across a solve that allocated nothing.
+        peak_bytes: the most GPU memory in use at once during the
+            solve, in bytes: what the solve needed.
     """
 
     __slots__ = ("backend", "index", "name", "target", "integrated", "wide",
                  "solve", "f32_system", "work", "host_assembly",
-                 "no_device_form", "reserved_bytes", "buffers_created")
+                 "no_device_form", "reserved_bytes", "buffers_created",
+                 "peak_bytes")
 
     def __init__(self, raw):
         self.backend = GpuBackend(raw.backend)
@@ -711,6 +715,7 @@ class GpuReport:
         self.no_device_form = (raw.no_device_form or b"").decode()
         self.reserved_bytes = raw.reserved_bytes
         self.buffers_created = raw.buffers_created
+        self.peak_bytes = raw.peak_bytes
 
     def __repr__(self):
         return "GpuReport(" + ", ".join(

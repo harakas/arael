@@ -2268,7 +2268,12 @@ fn render_gpu(g: &GpuReport, style: Style) -> String {
         work,
         solve.to_string(),
         format!("system in {}", if g.f32_system { "f32" } else { wide }),
-        format!("{:.1} MB reserved in {} buffers", g.reserved_bytes as f64 / 1e6, g.buffers_created),
+        format!(
+            "{:.1} MB in use at the peak, {:.1} MB reserved in {} buffers",
+            g.peak_bytes as f64 / 1e6,
+            g.reserved_bytes as f64 / 1e6,
+            g.buffers_created
+        ),
     ];
     out.push_str(&format!("            {}\n", style.paint("2", &notes.join(", "))));
     out
@@ -5510,9 +5515,12 @@ impl Default for SchurMethod {
 /// run one after another on one queue, and the memory a solver gives back
 /// is handed out again, so solve after solve of the same structure
 /// allocates nothing ([`buffers_created`](Self::buffers_created) stays the
-/// same). The memory is held until the last clone is dropped. Separately
-/// created values have their own state, and their solves can run at the
-/// same time.
+/// same). A solve that needs larger buffers gives the free ones of 64 MiB
+/// and more back to the driver first, so the state holds little more than
+/// its solves use ([`peak_bytes`](Self::peak_bytes) against
+/// [`reserved_bytes`](Self::reserved_bytes)). What is left is held until
+/// the last clone is dropped. Separately created values have their own
+/// state, and their solves can run at the same time.
 ///
 /// ```ignore
 /// let gpu = GpuDevice::cuda(0);
@@ -5786,6 +5794,72 @@ impl GpuDevice {
         }
     }
 
+    /// Bytes of GPU memory in use: what the solvers of this state asked
+    /// for and hold. The rest of [`reserved_bytes`](Self::reserved_bytes)
+    /// is free for the next solve.
+    pub fn live_bytes(&self) -> usize {
+        match self.backend {
+            #[cfg(feature = "gpu-cuda")]
+            GpuBackend::Cuda => device_stat(&self.cuda, arael_gpu::Device::live_bytes),
+            #[cfg(feature = "gpu-hip")]
+            GpuBackend::Hip => device_stat(&self.hip, arael_gpu::Device::live_bytes),
+            #[cfg(gpu_metal)]
+            GpuBackend::Metal => device_stat(&self.metal, arael_gpu::Device::live_bytes),
+            #[cfg(feature = "gpu-cpu")]
+            GpuBackend::Cpu => device_stat(&self.cpu, arael_gpu::Device::live_bytes),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        }
+    }
+
+    /// The most bytes of GPU memory in use at once since the last solve on
+    /// this state began: what that solve needed. Solves that run at the
+    /// same time on clones of one value share the figure.
+    ///
+    /// ```ignore
+    /// let gpu = GpuDevice::cuda(0);
+    /// model.solve_with(&mut SparseFaer::from_options(&SparseFaerOptions::default().with_gpu(Some(gpu.clone()))), &cfg)?;
+    /// println!("{} MB needed, {} MB reserved", gpu.peak_bytes() >> 20, gpu.reserved_bytes() >> 20);
+    /// ```
+    pub fn peak_bytes(&self) -> usize {
+        match self.backend {
+            #[cfg(feature = "gpu-cuda")]
+            GpuBackend::Cuda => device_stat(&self.cuda, arael_gpu::Device::peak_bytes),
+            #[cfg(feature = "gpu-hip")]
+            GpuBackend::Hip => device_stat(&self.hip, arael_gpu::Device::peak_bytes),
+            #[cfg(gpu_metal)]
+            GpuBackend::Metal => device_stat(&self.metal, arael_gpu::Device::peak_bytes),
+            #[cfg(feature = "gpu-cpu")]
+            GpuBackend::Cpu => device_stat(&self.cpu, arael_gpu::Device::peak_bytes),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        }
+    }
+
+    /// A solve begins: [`peak_bytes`](Self::peak_bytes) counts from the
+    /// bytes in use now.
+    #[cfg(feature = "gpu")]
+    fn mark_peak(&self) {
+        #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
+        fn mark<D: arael_gpu::Device>(slot: &DeviceSlot<D>) {
+            if let Some(d) = slot.lock().unwrap().as_deref() {
+                d.mark_peak();
+            }
+        }
+        match self.backend {
+            #[cfg(feature = "gpu-cuda")]
+            GpuBackend::Cuda => mark(&self.cuda),
+            #[cfg(feature = "gpu-hip")]
+            GpuBackend::Hip => mark(&self.hip),
+            #[cfg(gpu_metal)]
+            GpuBackend::Metal => mark(&self.metal),
+            #[cfg(feature = "gpu-cpu")]
+            GpuBackend::Cpu => mark(&self.cpu),
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
+
     /// GPU buffers the state has allocated over its life. Unchanged across
     /// a solve when the solve allocated nothing.
     pub fn buffers_created(&self) -> usize {
@@ -6046,6 +6120,9 @@ pub struct GpuReport {
     pub f32_system: bool,
     /// How much of the solve ran on the GPU.
     pub work: GpuWork,
+    /// The most GPU memory in use at once during the solve, in bytes
+    /// ([`GpuDevice::peak_bytes`]): what the solve needed.
+    pub peak_bytes: usize,
     /// GPU memory the GPU's state holds after the solve, in use or free,
     /// in bytes ([`GpuDevice::reserved_bytes`]).
     pub reserved_bytes: usize,
@@ -6069,6 +6146,7 @@ pub struct GpuReport {
 ///     solve: Some(GpuSolve::Factor { f32: false }),
 ///     f32_system: false,
 ///     work: GpuWork::Loop,
+///     peak_bytes: 0,
 ///     reserved_bytes: 0,
 ///     buffers_created: 0,
 /// };
@@ -7737,6 +7815,7 @@ impl<T> SparseFaer<T> {
             solve: None,
             f32_system: false,
             work: GpuWork::Unused,
+            peak_bytes: gpu.peak_bytes(),
             reserved_bytes: gpu.reserved_bytes(),
             buffers_created: gpu.buffers_created(),
         };
@@ -8797,6 +8876,12 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         #[cfg(feature = "gpu")]
         if let Some(g) = self.gpu.solver.as_mut() {
             g.mark_stale();
+        }
+        // And the device's peak of memory in use counts from here
+        // (GpuReport::peak_bytes).
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu.given {
+            gpu.mark_peak();
         }
         // The reduction's own threads: 1 without the rayon feature.
         self.ctx.set_threads(crate::threads::pool_size(config.num_threads));

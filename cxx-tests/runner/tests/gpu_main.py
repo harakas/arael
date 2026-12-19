@@ -59,6 +59,8 @@ def show(tag, g):
     pi(tag + "_why", len(g.no_device_form))
     pi(tag + "_reserved", 1 if g.reserved_bytes > 0 else 0)
     pi(tag + "_buffers", 1 if g.buffers_created > 0 else 0)
+    # in use at the peak: some of what is reserved
+    pi(tag + "_peak", 1 if 0 < g.peak_bytes <= g.reserved_bytes else 0)
 
 
 def timing(tag, r):

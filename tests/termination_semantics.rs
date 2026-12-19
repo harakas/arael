@@ -975,6 +975,7 @@ fn the_report_says_what_ran_on_the_gpu() {
         solve: Some(GpuSolve::Factor { f32: true }),
         f32_system: false,
         work: GpuWork::Loop,
+        peak_bytes: 301_200_000,
         reserved_bytes: 412_300_000,
         buffers_created: 57,
     };
@@ -990,7 +991,10 @@ fn the_report_says_what_ran_on_the_gpu() {
     assert!(s.is_ascii() && !s.contains('\x1b'), "{s}");
     assert!(s.contains("  gpu       cuda:1 NVIDIA GeForce RTX 4090 (sm_89), wide df32\n"), "{s}");
     assert!(
-        s.contains("assembly, damped solves and the LM loop on the device, f32 factor, system in df32, 412.3 MB reserved in 57 buffers"),
+        s.contains(
+            "assembly, damped solves and the LM loop on the device, f32 factor, system in df32, \
+             301.2 MB in use at the peak, 412.3 MB reserved in 57 buffers"
+        ),
         "{s}"
     );
     r.gpu = Some(GpuReport {
@@ -1008,7 +1012,7 @@ fn the_report_says_what_ran_on_the_gpu() {
     // conjugate gradients have no factor to name
     r.gpu = Some(GpuReport { solve: Some(GpuSolve::ConjugateGradients), ..gpu.clone() });
     let s = r.report();
-    assert!(s.contains("the LM loop on the device, conjugate gradients, system in df32, 412.3 MB"), "{s}");
+    assert!(s.contains("the LM loop on the device, conjugate gradients, system in df32, 301.2 MB in use at the peak, 412.3 MB"), "{s}");
     assert!(!s.contains("factor"), "{s}");
     r.gpu = Some(GpuReport { work: GpuWork::Solves(HostAssembly::Asked), ..gpu.clone() });
     assert!(r.report().contains("assembly on the host (as asked)"));

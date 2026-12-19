@@ -34,6 +34,8 @@ static void show(const char* tag, const GpuReport& g) {
     std::printf("%s_solve %u\n%s_f32_system %d\n%s_work %u\n%s_host_assembly %u\n%s_why %zu\n", tag, unsigned(g.solve),
         tag, g.f32_system ? 1 : 0, tag, unsigned(g.work), tag, unsigned(g.host_assembly), tag, std::strlen(g.no_device_form));
     std::printf("%s_reserved %d\n%s_buffers %d\n", tag, g.reserved_bytes > 0 ? 1 : 0, tag, g.buffers_created > 0 ? 1 : 0);
+    // in use at the peak: some of what is reserved
+    std::printf("%s_peak %d\n", tag, (g.peak_bytes > 0 && g.peak_bytes <= g.reserved_bytes) ? 1 : 0);
 }
 
 // The timed solve's setup parts and the device's own time.

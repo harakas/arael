@@ -1,6 +1,8 @@
 //! The device's pool (CUDA, else HIP, else the CPU device): a dropped block
-//! is handed out again, zeroed, a fresh one has room for a quarter more, so
-//! solves of a slightly changed structure allocate nothing new.
+//! is handed out again, zeroed, a fresh one below 64 MiB has room for a
+//! quarter more, so solves of a slightly changed structure allocate nothing
+//! new. From 64 MiB on a block has the size asked, and a block a larger
+//! request outgrew goes back to the driver.
 #![cfg(any(feature = "cuda", feature = "hip", feature = "cpu", all(feature = "metal", target_vendor = "apple")))]
 
 use std::sync::Arc;
@@ -48,6 +50,54 @@ fn dropped_blocks_are_reused_zeroed_and_with_room_to_grow() {
     let big = dev.alloc(2 * sizes[3]).unwrap();
     assert_eq!(dev.allocations(), made + 1);
     assert_eq!(big.len(), 2 * sizes[3]);
+}
+
+/// From 64 MiB on a block has the size asked, rounded up to 16 MiB: the
+/// room to spare of blocks of gigabytes is what a device runs out of. A
+/// larger request gives the free large blocks back to the driver, after
+/// the work queued on them has run; a block in use stays.
+#[test]
+fn large_blocks_have_the_size_asked_and_outgrown_ones_go_back() {
+    const MIB: usize = 1 << 20;
+    let dev = Dev::new(0).unwrap();
+    let small = dev.alloc(4096).unwrap();
+    let mut a = dev.alloc(100 * MIB).unwrap();
+    let mut held = dev.alloc(70 * MIB).unwrap();
+    dev.write(&mut held, 0, &[9u8; 64]).unwrap();
+    let base = 5120 + 112 * MIB + 80 * MIB;
+    assert_eq!((dev.allocations(), dev.reserved_bytes()), (3, base));
+    assert_eq!((dev.live_bytes(), dev.peak_bytes()), (4096 + 170 * MIB, 4096 + 170 * MIB));
+
+    // the same size again takes the block
+    drop(a);
+    assert_eq!(dev.live_bytes(), 4096 + 70 * MIB);
+    a = dev.alloc(100 * MIB).unwrap();
+    assert_eq!((dev.allocations(), dev.reserved_bytes()), (3, base));
+
+    // a copy into the block is still queued when a larger request sends it
+    // back to the driver
+    let mut host = dev.alloc_host(100 * MIB).unwrap();
+    dev.host_mut(&mut host).unwrap().fill(7);
+    dev.write_from_host(&mut a, 0, &host, 0..100 * MIB).unwrap();
+    drop(a);
+    let mut b = dev.alloc(200 * MIB).unwrap();
+    assert_eq!((dev.allocations(), dev.reserved_bytes()), (4, 5120 + 80 * MIB + 208 * MIB));
+    assert_eq!((dev.live_bytes(), dev.peak_bytes()), (4096 + 270 * MIB, 4096 + 270 * MIB));
+
+    // the fresh block is zeroed and holds what is written, and the block
+    // in use kept its bytes
+    let mut back = [1u8; 64];
+    for at in [0, 200 * MIB - 64] {
+        dev.read(&b, at, &mut back).unwrap();
+        assert_eq!(back, [0u8; 64], "at {at}");
+    }
+    dev.write(&mut b, 200 * MIB - 64, &[5u8; 64]).unwrap();
+    dev.read(&b, 200 * MIB - 64, &mut back).unwrap();
+    assert_eq!(back, [5u8; 64]);
+    dev.read(&held, 0, &mut back).unwrap();
+    assert_eq!(back, [9u8; 64]);
+    drop((small, b, held));
+    assert_eq!((dev.live_bytes(), dev.peak_bytes()), (0, 4096 + 270 * MIB));
 }
 
 /// A fresh reduction and factor per solve, as a caller solving problem after

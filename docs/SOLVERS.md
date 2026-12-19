@@ -1052,9 +1052,23 @@ A `GpuDevice` value holds its GPU's state, created by the first solve:
 a queue and the GPU memory. Solvers built from clones of one value share
 them, and the memory a solver gives back is handed out again, so solve
 after solve of the same structure allocates nothing
-(`GpuDevice::reserved_bytes`, `buffers_created`). The memory is held
-until the last clone is dropped. Separately created values have their
-own state, and their solves can run at the same time.
+(`GpuDevice::buffers_created` stays the same). Separately created values
+have their own state, and their solves can run at the same time.
+
+The state holds little more memory than its solves use:
+
+| Buffer | Size | Handed out again |
+|---|---|---|
+| below 64 MiB | a quarter more than asked, rounded up to a size class | to any request it holds: a solve of a slightly changed structure allocates nothing |
+| 64 MiB and more | the size asked, rounded up to 16 MiB | to a request at most an eighth smaller |
+
+When no free buffer fits a request of 64 MiB or more, the free buffers of
+that size go back to the driver before the new one is made, so a
+structure that grows from solve to solve leaves nothing behind. When the
+driver refuses a buffer, every free one goes back and it is asked for
+once more. `GpuDevice::peak_bytes` is the most memory in use at once
+since the last solve began, `reserved_bytes` what the state holds, in
+use or free. What is left is held until the last clone is dropped.
 
 ### What runs on the GPU
 
@@ -1153,6 +1167,7 @@ if let Some(gpu) = &r.gpu {
 | `solve` | `Some(GpuSolve::Factor { f32 })` with whether the factor is f32, `Some(GpuSolve::ConjugateGradients)`, or `None` when the GPU was not used |
 | `f32_system` | the system the GPU formed and solved is f32 (see the table under [Precision](#precision)); otherwise it is in the wide scalar |
 | `work` | how much of the solve ran on the GPU (`GpuWork`, below) |
+| `peak_bytes` | the most GPU memory in use at once during the solve: what it needed |
 | `reserved_bytes` | the GPU memory the `GpuDevice`'s state holds, in use or free |
 | `buffers_created` | the GPU buffers the `GpuDevice`'s state has allocated over its life; unchanged across a solve when the solve allocated nothing |
 

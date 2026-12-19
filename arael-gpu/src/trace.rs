@@ -476,6 +476,18 @@ impl<D: Device> Device for Traced<D> {
         self.inner.reserved_bytes()
     }
 
+    fn live_bytes(&self) -> usize {
+        self.inner.live_bytes()
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.inner.peak_bytes()
+    }
+
+    fn mark_peak(&self) {
+        self.inner.mark_peak();
+    }
+
     fn host_allocations(&self) -> usize {
         self.inner.host_allocations()
     }

@@ -867,9 +867,18 @@ pub trait Device: Send + Sync {
 
     /// `bytes` of device memory, zeroed. A block that is dropped goes back
     /// to the device and is handed out again: an allocation takes the
-    /// smallest free block that holds it, and a fresh block has room for a
-    /// quarter more, so a solve of a slightly changed structure allocates
-    /// nothing new.
+    /// smallest free block that fits it, so a solve of the same structure
+    /// allocates nothing new.
+    ///
+    /// A fresh block below 64 MiB has room for a quarter more, and a solve
+    /// of a slightly changed structure allocates nothing either. From
+    /// 64 MiB on a block has the size asked, rounded up to 16 MiB, and
+    /// serves a request at most an eighth smaller. When no free block fits
+    /// such a request, the free blocks of 64 MiB and more go back to the
+    /// driver first, after everything queued has run. When the driver
+    /// refuses a fresh block, every free block goes back and the block is
+    /// asked for once more; the error of a second refusal names the bytes
+    /// asked, in use and reserved.
     fn alloc(&self, bytes: usize) -> Result<Self::Block, GpuError>;
 
     /// Blocks the device has allocated from the driver over its life.
@@ -877,6 +886,23 @@ pub trait Device: Send + Sync {
 
     /// Bytes of device memory the device holds, in blocks in use or free.
     fn reserved_bytes(&self) -> usize;
+
+    /// Bytes of device memory asked for in the blocks in use.
+    fn live_bytes(&self) -> usize;
+
+    /// The most [`live_bytes`](Self::live_bytes) at once since
+    /// [`mark_peak`](Self::mark_peak), or over the device's life.
+    fn peak_bytes(&self) -> usize;
+
+    /// Starts [`peak_bytes`](Self::peak_bytes) again, from the bytes in use
+    /// now. A solve marks its start: the peak is then what it needed.
+    ///
+    /// ```ignore
+    /// dev.mark_peak();
+    /// solve(&dev)?;
+    /// println!("{} bytes of device memory at the most", dev.peak_bytes());
+    /// ```
+    fn mark_peak(&self);
 
     /// Pinned host blocks the device has allocated from the driver over its
     /// life; a dropped one is handed out again, as device blocks are.

@@ -35,7 +35,7 @@ use std::thread::ThreadId;
 
 use crate::disk::DiskCache;
 use crate::modules::{ModuleCache, Source};
-use crate::pool::{Pool, capacity};
+use crate::pool::Pool;
 use crate::{Arch, Arg, Device, GpuError, HEADER, Lane, Launch, MAX_ARGS};
 
 /// The kernels' side of the CPU target, in front of every kernel source.
@@ -165,7 +165,7 @@ impl CpuBlock {
 impl Drop for CpuBlock {
     fn drop(&mut self) {
         if let Some(mem) = self.mem.take() {
-            self.pool.give(mem.cap, mem);
+            self.pool.give(mem.cap, self.len, mem);
         }
     }
 }
@@ -192,7 +192,7 @@ impl CpuHost {
 impl Drop for CpuHost {
     fn drop(&mut self) {
         if let Some(mem) = self.mem.take() {
-            self.pool.give(mem.cap, mem);
+            self.pool.give(mem.cap, self.len, mem);
         }
     }
 }
@@ -371,7 +371,7 @@ impl CpuDevice {
             stream: Mutex::new(()),
             forks: crate::Forks::default(),
             pool: Arc::new(Pool::new()),
-            host_pool: Arc::new(Pool::new()),
+            host_pool: Arc::new(Pool::pinned()),
             // SAFETY: the runtime's table starts with its `current` (cpu.h's Runtime).
             probe: probe.then(|| Mutex::new(crate::cpu_probe::Probe::new(unsafe { *(runtime().expect("checked above").0 as *const unsafe extern "C" fn() -> *const u32) }))),
             timing: std::sync::atomic::AtomicBool::new(false),
@@ -565,6 +565,18 @@ impl Device for CpuDevice {
         self.pool.reserved_bytes()
     }
 
+    fn live_bytes(&self) -> usize {
+        self.pool.live_bytes()
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.pool.peak_bytes()
+    }
+
+    fn mark_peak(&self) {
+        self.pool.mark();
+    }
+
     fn host_allocations(&self) -> usize {
         self.host_pool.allocations()
     }
@@ -572,15 +584,15 @@ impl Device for CpuDevice {
     fn alloc(&self, bytes: usize) -> Result<CpuBlock, GpuError> {
         crate::fault::check("alloc")?;
         self.not_capturing("an allocation")?;
-        let mem = match self.pool.take(bytes) {
-            Some((_, mem)) => mem,
-            None => {
-                let cap = capacity(bytes);
-                let mem = Mem::new(cap)?;
-                self.pool.made(cap);
-                mem
-            }
-        };
+        let mem = self
+            .pool
+            .alloc(bytes, Mem::new, |blocks| {
+                // queued work may still read a block the pool held
+                self.sync()?;
+                drop(blocks);
+                Ok(())
+            })?
+            .mem;
         // SAFETY: the allocation holds at least `bytes`.
         unsafe { core::ptr::write_bytes(mem.ptr.as_ptr(), 0, bytes) };
         if let Some(p) = &self.probe {
@@ -601,15 +613,8 @@ impl Device for CpuDevice {
 
     fn alloc_host(&self, bytes: usize) -> Result<CpuHost, GpuError> {
         crate::fault::check("alloc_host")?;
-        let mem = match self.host_pool.take(bytes) {
-            Some((_, mem)) => mem,
-            None => {
-                let cap = capacity(bytes);
-                let mem = Mem::new(cap)?;
-                self.host_pool.made(cap);
-                mem
-            }
-        };
+        // a pool of pinned memory gives nothing back
+        let mem = self.host_pool.alloc(bytes, Mem::new, |_| Ok(()))?.mem;
         Ok(CpuHost { mem: Some(mem), len: bytes, pool: self.host_pool.clone() })
     }
 

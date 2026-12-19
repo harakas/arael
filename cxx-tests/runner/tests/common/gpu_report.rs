@@ -39,7 +39,7 @@ fn verify_report(text: &str) -> impl Fn(&str) -> f64 + '_ {
         // by an f64 factor (GpuSolve::Factor)
         assert_eq!((v("backend"), v("index"), v("named"), v("wide")), (3.0, 0.0, 1.0, 0.0), "{tag}:\n{text}");
         assert_eq!((v("solve"), v("f32_system")), (1.0, 0.0), "{tag}:\n{text}");
-        assert_eq!((v("reserved"), v("buffers")), (1.0, 1.0), "{tag}:\n{text}");
+        assert_eq!((v("reserved"), v("buffers"), v("peak")), (1.0, 1.0, 1.0), "{tag}:\n{text}");
         // GpuWork::Solves: the fixture has no device form (its `Rig` reads
         // a cache computed from data), so the damped solves alone run on
         // the device

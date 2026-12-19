@@ -5634,6 +5634,30 @@ fn a_user_function_of_rust_code_has_no_device_form() {
     assert!(why.contains("OpaqueE") && why.contains("opaque_dev_eval") && why.contains("no C++ form"), "{why}");
 }
 
+/// The peak of device memory a solve reports is its own: a small solve
+/// after a large one on the same GPU reports what it needed, while the
+/// GPU's state still holds the large solve's buffers.
+#[test]
+fn a_solve_reports_its_own_peak_of_device_memory() {
+    use arael::simple_lm::SparseFaer;
+    for d in devices() {
+        let solve = |nc: usize, np: usize| {
+            let (cameras, points, observations) = consistent_scene_of::<f64>(nc, np, 7);
+            let mut s = Scene { cameras, points, observations };
+            let mut solver = SparseFaer::<f64>::from_options(&options(Some(&d), true));
+            let cfg = arael::simple_lm::LmConfig::<f64> { max_iters: 3, ..Default::default() };
+            s.solve_with(&mut solver, &cfg).unwrap().gpu.expect("a GPU was given")
+        };
+        let large = solve(12, 400);
+        assert!(large.peak_bytes > 0 && large.peak_bytes <= large.reserved_bytes, "{}: {large:?}", label(&d));
+        let small = solve(4, 40);
+        assert!(small.peak_bytes > 0 && 2 * small.peak_bytes < large.peak_bytes, "{}: {small:?} after {large:?}", label(&d));
+        assert_eq!(small.peak_bytes, d.peak_bytes(), "{}", label(&d));
+        assert!(small.reserved_bytes >= large.peak_bytes, "{}: the buffers of the large solve are kept", label(&d));
+        assert_eq!(d.live_bytes(), 0, "{}: the solvers are gone", label(&d));
+    }
+}
+
 /// A solve's GPU report ([`LmResult::gpu`], the solver's `gpu_report`): no
 /// report without a GPU; the device named, with the loop on it and memory
 /// reserved; the assembly on the host as asked; and on the CPU because the
@@ -5659,6 +5683,9 @@ fn a_solve_reports_what_ran_on_its_gpu() {
         assert!(g.solve == Some(arael::simple_lm::GpuSolve::Factor { f32: false }) && !g.f32_system, "{}: an f64 solve", label(&d));
         assert!(g.reserved_bytes > 0 && g.buffers_created > 0, "{}: {g:?}", label(&d));
         assert_eq!(g.reserved_bytes, d.reserved_bytes(), "{}", label(&d));
+        // in use at the peak: some of what is reserved
+        assert!(g.peak_bytes > 0 && g.peak_bytes <= g.reserved_bytes, "{}: {g:?}", label(&d));
+        assert_eq!(g.peak_bytes, d.peak_bytes(), "{}", label(&d));
 
         let g = solve(&options(Some(&d), false)).unwrap();
         assert_eq!(g.work, GpuWork::Solves(HostAssembly::Asked), "{}", label(&d));

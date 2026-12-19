@@ -4,7 +4,7 @@
 
 use crate::disk::DiskCache;
 use crate::modules::{ModuleCache, Source};
-use crate::pool::{Pool, capacity};
+use crate::pool::Pool;
 use crate::{Arch, Arg, Device, GpuError, Lane, Launch, MAX_ARGS};
 use cudarc::driver::sys::{self, CUdevice_attribute, CUfunction_attribute};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, result};
@@ -83,7 +83,7 @@ impl CudaBlock {
 impl Drop for CudaBlock {
     fn drop(&mut self) {
         if let Some(mem) = self.mem.take() {
-            self.pool.give(mem.len(), mem);
+            self.pool.give(mem.len(), self.len, mem);
         }
     }
 }
@@ -338,7 +338,7 @@ impl CudaDevice {
             timer: Mutex::new(timer),
             stamps: Mutex::new(Default::default()),
             pool: Arc::new(Pool::new()),
-            host_pool: Arc::new(Pool::new()),
+            host_pool: Arc::new(Pool::pinned()),
         })
     }
 
@@ -589,7 +589,7 @@ impl Drop for CudaHost {
     fn drop(&mut self) {
         // copies from it may still run: the next taker waits for them
         if let Some(mem) = self.mem.take() {
-            self.pool.give(self.cap, mem);
+            self.pool.give(self.cap, self.len, mem);
         }
     }
 }
@@ -621,6 +621,18 @@ impl Device for CudaDevice {
         self.pool.reserved_bytes()
     }
 
+    fn live_bytes(&self) -> usize {
+        self.pool.live_bytes()
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.pool.peak_bytes()
+    }
+
+    fn mark_peak(&self) {
+        self.pool.mark();
+    }
+
     fn host_allocations(&self) -> usize {
         self.host_pool.allocations()
     }
@@ -628,18 +640,19 @@ impl Device for CudaDevice {
     fn alloc(&self, bytes: usize) -> Result<CudaBlock, GpuError> {
         crate::fault::check("alloc")?;
         self.not_capturing("an allocation")?;
-        let mem = match self.pool.take(bytes) {
-            Some((_, mem)) => mem,
-            None => {
-                let cap = capacity(bytes);
-                // SAFETY: u8 has no invalid values; the bytes asked for are zeroed below.
-                let mem = unsafe { self.stream.alloc::<u8>(cap) }.map_err(driver)?;
-                self.pool.made(cap);
-                mem
-            }
-        };
+        let taken = self.pool.alloc(
+            bytes,
+            // SAFETY: u8 has no invalid values; the bytes asked for are zeroed below.
+            |cap| unsafe { self.stream.alloc::<u8>(cap) }.map_err(driver),
+            |blocks| {
+                // queued work may still read a block the pool held
+                self.sync()?;
+                drop(blocks);
+                Ok(())
+            },
+        )?;
         // back to the pool if the zeroing fails
-        let mut block = CudaBlock { mem: Some(mem), len: bytes, pool: self.pool.clone() };
+        let mut block = CudaBlock { mem: Some(taken.mem), len: bytes, pool: self.pool.clone() };
         if bytes > 0 {
             self.stream.memset_zeros(&mut block.mem_mut().slice_mut(0..bytes)).map_err(driver)?;
         }
@@ -656,19 +669,19 @@ impl Device for CudaDevice {
 
     fn alloc_host(&self, bytes: usize) -> Result<CudaHost, GpuError> {
         crate::fault::check("alloc_host")?;
-        let (cap, mem) = match self.host_pool.take(bytes) {
-            Some(taken) => taken,
-            None => {
-                let cap = capacity(bytes);
-                self.host_pool.made(cap);
+        let taken = self.host_pool.alloc(
+            bytes,
+            |cap| {
                 self.ctx.bind_to_thread().map_err(driver)?;
                 let event = self.ctx.new_event(None).map_err(driver)?;
                 // SAFETY: a fresh allocation, its contents left undefined.
                 let ptr = unsafe { result::malloc_host(cap, 0) }.map_err(driver)?;
-                (cap, PinnedMem { ptr: ptr.cast(), event })
-            }
-        };
-        Ok(CudaHost { mem: Some(mem), cap, len: bytes, pool: self.host_pool.clone() })
+                Ok(PinnedMem { ptr: ptr.cast(), event })
+            },
+            // a pool of pinned memory gives nothing back
+            |_| Ok(()),
+        )?;
+        Ok(CudaHost { mem: Some(taken.mem), cap: taken.cap, len: bytes, pool: self.host_pool.clone() })
     }
 
     fn host_mut<'a>(&self, host: &'a mut CudaHost) -> Result<&'a mut [u8], GpuError> {

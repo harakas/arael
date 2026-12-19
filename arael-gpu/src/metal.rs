@@ -49,7 +49,7 @@ use objc2_metal::{
 };
 
 use crate::modules::{ModuleCache, Source};
-use crate::pool::{Pool, capacity};
+use crate::pool::Pool;
 use crate::{Arch, Arg, Device, GpuError, Lane, Launch, MAX_ARGS};
 use signature::{Entry, Param};
 
@@ -201,7 +201,7 @@ impl MetalBlock {
 impl Drop for MetalBlock {
     fn drop(&mut self) {
         if let Some(mem) = self.mem.take() {
-            self.pool.give(mem.0.length(), mem);
+            self.pool.give(mem.0.length(), self.len, mem);
         }
     }
 }
@@ -242,7 +242,7 @@ impl Drop for MetalHost {
     fn drop(&mut self) {
         // copies from it may still run: the next taker waits for them
         if let Some(mem) = self.mem.take() {
-            self.pool.give(self.cap, mem);
+            self.pool.give(self.cap, self.len, mem);
         }
     }
 }
@@ -620,7 +620,7 @@ impl MetalDevice {
                 modules: ModuleCache::new(),
                 capture: Mutex::new(None),
                 pool: Arc::new(Pool::new()),
-                host_pool: Arc::new(Pool::new()),
+                host_pool: Arc::new(Pool::pinned()),
                 stamps: Mutex::new(Default::default()),
             })
         })
@@ -834,6 +834,18 @@ impl Device for MetalDevice {
         self.pool.reserved_bytes()
     }
 
+    fn live_bytes(&self) -> usize {
+        self.pool.live_bytes()
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.pool.peak_bytes()
+    }
+
+    fn mark_peak(&self) {
+        self.pool.mark();
+    }
+
     fn host_allocations(&self) -> usize {
         self.host_pool.allocations()
     }
@@ -842,16 +854,18 @@ impl Device for MetalDevice {
         crate::fault::check("alloc")?;
         self.not_capturing("an allocation")?;
         autoreleasepool(|_| {
-            let (mem, fresh) = match self.pool.take(bytes) {
-                Some((_, mem)) => (mem, false),
-                None => {
-                    let cap = capacity(bytes);
-                    let mem = self.new_buffer(cap)?;
-                    self.pool.made(cap);
-                    (mem, true)
-                }
-            };
-            let block = MetalBlock { mem: Some(mem), len: bytes, pool: self.pool.clone() };
+            let taken = self.pool.alloc(
+                bytes,
+                |cap| self.new_buffer(cap),
+                |blocks| {
+                    // queued work may still read a buffer the pool held
+                    self.sync()?;
+                    drop(blocks);
+                    Ok(())
+                },
+            )?;
+            let fresh = taken.fresh;
+            let block = MetalBlock { mem: Some(taken.mem), len: bytes, pool: self.pool.clone() };
             // a fresh buffer is zeroed; a reused one may still be read by queued work
             if !fresh && bytes > 0 {
                 let s = &mut self.streams().main;
@@ -893,16 +907,13 @@ impl Device for MetalDevice {
     fn alloc_host(&self, bytes: usize) -> Result<MetalHost, GpuError> {
         crate::fault::check("alloc_host")?;
         autoreleasepool(|_| {
-            let (cap, mem) = match self.host_pool.take(bytes) {
-                Some(taken) => taken,
-                None => {
-                    let cap = capacity(bytes);
-                    let buf = self.new_buffer(cap)?;
-                    self.host_pool.made(cap);
-                    (cap, HostMem { buf, last_use: AtomicU64::new(0) })
-                }
-            };
-            Ok(MetalHost { mem: Some(mem), cap, len: bytes, pool: self.host_pool.clone() })
+            let taken = self.host_pool.alloc(
+                bytes,
+                |cap| Ok(HostMem { buf: self.new_buffer(cap)?, last_use: AtomicU64::new(0) }),
+                // a pool of host memory gives nothing back
+                |_| Ok(()),
+            )?;
+            Ok(MetalHost { mem: Some(taken.mem), cap: taken.cap, len: bytes, pool: self.host_pool.clone() })
         })
     }
 
