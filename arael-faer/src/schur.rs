@@ -341,6 +341,8 @@ pub struct SchurSymbolic<I: Index> {
     /// pair products before each kept column, `nk + 1` entries: what a
     /// column costs, for cutting the columns between threads
     col_pairs: Vec<usize>,
+    /// which structure this is, for what a [`SchurContext`] keeps of one
+    stamp: Stamp,
     /// per tile of S, in storage order: its pairs (see [`tile_pairs`])
     ///
     /// [`tile_pairs`]: SchurSymbolic::tile_pairs
@@ -511,6 +513,9 @@ pub struct SchurContext<T> {
     xe: Vec<T>,
     /// where each eliminated block's `z` and `xe` start
     z_at: Vec<usize>,
+    /// the structure `efactor_at` and `z_at` are of: a context outlives a
+    /// structure
+    efactors_of: Option<Stamp>,
     /// one scratch per thread
     workers: Vec<ColumnScratch<T>>,
     /// threads for [`schur_reduce`] and [`schur_backsub`]
@@ -522,6 +527,8 @@ pub struct SchurContext<T> {
     /// by the implicit product ([`schur_apply`]), which reads H through S's
     /// geometry. `usize::MAX` where S has a tile the elimination created.
     s_to_h: Vec<usize>,
+    /// the structure `s_to_h` is of: a context outlives a structure
+    s_to_h_of: Option<Stamp>,
     /// per-stage breakdown of the last [`schur_reduce`] call, gathered
     /// only when enabled (the clock is never read otherwise)
     timing: Option<SchurTiming>,
@@ -537,10 +544,12 @@ impl<T> Default for SchurContext<T> {
             z: Vec::new(),
             xe: Vec::new(),
             z_at: Vec::new(),
+            efactors_of: None,
             workers: Vec::new(),
             threads: 1,
             chunk: DEFAULT_CHUNK_COLUMNS,
             s_to_h: Vec::new(),
+            s_to_h_of: None,
             timing: None,
         }
     }
@@ -1275,6 +1284,7 @@ fn symbolic<I: Index>(
         col_top,
         col_at,
         col_pairs,
+        stamp: Stamp::new(),
         tile_pairs,
         copy_ptr,
         shapes,
@@ -2076,10 +2086,12 @@ fn read_symmetric_tile<T: SchurReal>(tile: &[T], out: &mut [T], w: usize) {
 
 /// Size the eliminated-block buffers (the factors, `z`, the recovered
 /// blocks) and their offsets, and one scratch per thread. Widths come from
-/// the structure, so this settles on the first call.
+/// the structure, so this settles on the first call with a symbolic, and
+/// is done again for another.
 fn size_efactors<I: Index, T: SchurReal>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) {
     let ne = sym.elim_diag.len();
-    if ctx.efactor_at.len() != ne + 1 || ctx.z_at.len() != ne + 1 {
+    if ctx.efactors_of != Some(sym.stamp) {
+        ctx.efactors_of = Some(sym.stamp);
         ctx.efactor_at.clear();
         ctx.z_at.clear();
         let (mut at, mut zat) = (0usize, 0usize);
@@ -2111,6 +2123,26 @@ struct ColumnScratch<T> {
 impl<T> Default for ColumnScratch<T> {
     fn default() -> Self {
         ColumnScratch { panel: Vec::new() }
+    }
+}
+
+/// Tells one symbolic's structure from another's, for what a
+/// [`SchurContext`] keeps of a structure between reductions: a context
+/// outlives a structure. A clone has the stamp of its original. Not part
+/// of the structure: it prints alike for all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp(usize);
+
+impl Stamp {
+    fn new() -> Self {
+        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        Stamp(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl core::fmt::Debug for Stamp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Stamp")
     }
 }
 
@@ -2181,9 +2213,10 @@ struct ColumnTask<'a, T> {
 }
 
 /// S block index -> H block index for the kept-kept tiles, `usize::MAX` where
-/// S has a tile that the elimination created and H never had.
+/// S has a tile that the elimination created and H never had. Kept for the
+/// next call with the same symbolic, built again for another.
 fn build_s_to_h<I: Index, T>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) {
-    if ctx.s_to_h.len() == sym.s.nblocks() {
+    if ctx.s_to_h_of == Some(sym.stamp) {
         return;
     }
     ctx.s_to_h.clear();
@@ -2191,6 +2224,7 @@ fn build_s_to_h<I: Index, T>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) 
     for i in 0..sym.copy_dst.len() {
         ctx.s_to_h[sym.copy_dst[i].zx()] = sym.copy_src[i].zx();
     }
+    ctx.s_to_h_of = Some(sym.stamp);
 }
 
 /// numeric Schur reduction: fills `s` (allocated via
@@ -3171,6 +3205,62 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A context outlives a structure: the implicit product of a second
+    /// structure, whose S has the tiles of the first's but takes another of
+    /// them from H, is the one a fresh context gives.
+    #[test]
+    fn a_context_applies_a_second_structure_of_the_same_size() {
+        // three kept blocks and an eliminated one; S has the tiles (0, 1)
+        // and (1, 2) either way: one from H, one from the elimination
+        let part = [0usize, 2, 5, 7, 9];
+        let diag = [(0usize, 0usize), (1, 1), (2, 2), (3, 3)];
+        let first: Vec<(usize, usize)> = diag.iter().copied().chain([(0, 1), (1, 3), (2, 3)]).collect();
+        let second: Vec<(usize, usize)> = diag.iter().copied().chain([(1, 2), (0, 3), (1, 3)]).collect();
+        let mut ctx = SchurContext::new();
+        let mut patterns = Vec::new();
+        for cells in [&first, &second] {
+            let (h, _) = build_upper(&part, cells, 5);
+            let sym = schur_symbolic(h.symbolic(), &[3]).unwrap();
+            patterns.push(format!("{:?}", sym.s));
+            let nk = sym.s.nrows();
+            let x: Vec<f64> = (0..nk).map(|i| 1.0 + i as f64).collect();
+            let apply = |ctx: &mut SchurContext<f64>| {
+                schur_factor_eliminated(&sym, &h, ctx).unwrap();
+                let mut y = vec![0.0; nk];
+                schur_apply(&sym, &h, ctx, &x, &mut y);
+                y
+            };
+            let want = apply(&mut SchurContext::new());
+            assert_eq!(apply(&mut ctx), want, "the context of the structure before");
+        }
+        assert_eq!(patterns[0], patterns[1], "the two structures' S have the same tiles");
+    }
+
+    /// A context outlives a structure: the reduction and the
+    /// back-substitution of a second structure, with as many eliminated
+    /// blocks as the first's but of other widths, are a fresh context's.
+    #[test]
+    fn a_context_reduces_a_second_structure_of_other_widths() {
+        // two kept blocks, then eliminated blocks of widths 2 and 3, or 3 and 2
+        let cells = [(0usize, 0usize), (1, 1), (2, 2), (3, 3), (0, 2), (1, 2), (1, 3)];
+        let mut ctx = SchurContext::new();
+        for part in [[0usize, 2, 5, 7, 10], [0, 2, 5, 8, 10]] {
+            let (h, rhs) = build_upper(&part, &cells, 9);
+            let sym = schur_symbolic(h.symbolic(), &[2, 3]).unwrap();
+            let solve = |ctx: &mut SchurContext<f64>| {
+                let mut s = sym.alloc_s::<f64>();
+                let mut rk = vec![0.0; s.symbolic().nrows()];
+                schur_reduce(&sym, &h, &rhs, ctx, &mut s, &mut rk).unwrap();
+                let xk: Vec<f64> = rk.iter().map(|v| v * 0.5).collect();
+                let mut x = vec![0.0; h.symbolic().nrows()];
+                schur_backsub(&sym, &h, &rhs, &xk, ctx, &mut x).unwrap();
+                (s.vals().to_vec(), rk, x)
+            };
+            let want = solve(&mut SchurContext::new());
+            assert_eq!(solve(&mut ctx), want, "the context of the structure before, widths {part:?}");
         }
     }
 
