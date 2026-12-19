@@ -963,10 +963,12 @@ factorization and triangular solve are handed the thread count and faer
 splits what it can.
 
 The Schur reduction runs on arael's own workers: the reduced system's
-block columns are cut into one range per thread by the number of
-products that land in them, and each thread forms its own columns and
-its own part of the reduced right-hand side. The back-substitution
-recovers the marginalized blocks in ranges the same way.
+block columns are cut into one range per thread, and each thread forms
+its own columns and its own part of the reduced right-hand side. The
+first cut of a structure is by the columns' work; the next reductions
+correct it by the time each range took. The reduced system is the same
+at any cut. The back-substitution recovers the marginalized blocks in
+ranges of equal count.
 
 Of the analysis, the exact pricing of the routes runs its three
 symbolic factorizations side by side, and the whole-system block route

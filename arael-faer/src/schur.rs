@@ -338,9 +338,15 @@ pub struct SchurSymbolic<I: Index> {
     col_at_ptr: Vec<usize>,
     col_top: Vec<I>,
     col_at: Vec<ValueIndex>,
-    /// pair products before each kept column, `nk + 1` entries: what a
-    /// column costs, for cutting the columns between threads
-    col_pairs: Vec<usize>,
+    /// the work before each kept column, `nk + 1` entries each, for
+    /// cutting the columns between threads ([`column_weight`]): the
+    /// multiply-adds of the pair products `C_a Z_b` (`wa * we * wb`), and
+    /// of each observer's own work, `(we + 2) * we * wb` (its solve in
+    /// the panel, its tile's copy and its right-hand side update)
+    col_pair_work: Vec<u64>,
+    col_obs_work: Vec<u64>,
+    /// observers before each kept column, `nk + 1` entries
+    col_obs: Vec<usize>,
     /// which structure this is, for what a [`SchurContext`] keeps of one
     stamp: Stamp,
     /// per tile of S, in storage order: its pairs (see [`tile_pairs`])
@@ -518,6 +524,8 @@ pub struct SchurContext<T> {
     efactors_of: Option<Stamp>,
     /// one scratch per thread
     workers: Vec<ColumnScratch<T>>,
+    /// how [`schur_reduce`] cuts the kept columns between its threads
+    cut: ColumnCut,
     /// threads for [`schur_reduce`] and [`schur_backsub`]
     threads: usize,
     /// kept columns a thread's range is walked in at a time, 0 for the
@@ -546,6 +554,7 @@ impl<T> Default for SchurContext<T> {
             z_at: Vec::new(),
             efactors_of: None,
             workers: Vec::new(),
+            cut: ColumnCut::default(),
             threads: 1,
             chunk: DEFAULT_CHUNK_COLUMNS,
             s_to_h: Vec::new(),
@@ -570,11 +579,11 @@ impl<T> SchurContext<T> {
         self.threads
     }
     /// How many kept columns of S a thread of [`schur_reduce`] forms at
-    /// a time: its range in chunks of `n` columns, the eliminated blocks
-    /// walked once per chunk. 0 is the whole range; the default is
-    /// [`DEFAULT_CHUNK_COLUMNS`]. A narrow chunk keeps the writes local, a
-    /// wide one reads every coupling tile fewer times. The result is the
-    /// same at any width.
+    /// a time: its range in chunks of `n` columns, each chunk visiting the
+    /// eliminated blocks that have an observer in it. 0 is the whole
+    /// range; the default is [`DEFAULT_CHUNK_COLUMNS`]. A narrow chunk
+    /// keeps the writes local, a wide one reads every coupling tile fewer
+    /// times. The result is the same at any width.
     pub fn set_chunk_columns(&mut self, n: usize) {
         self.chunk = n;
     }
@@ -1068,18 +1077,28 @@ fn symbolic<I: Index>(
     let nk = kept.len();
     // inverted clique index: per kept column, the (slot, bi) of every
     // observer b in that column (CSR layout), in slot order. By the
-    // observer lists' ranges: each counts its observers and their pairs
-    // per kept column, then places its observers after the earlier
-    // ranges' of the same column.
-    let mut land_parts: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); parts];
-    let count = |t: usize, (at, pairs): &mut (Vec<usize>, Vec<usize>)| {
+    // observer lists' ranges: each counts its observers, their pairs and
+    // their work per kept column, then places its observers after the
+    // earlier ranges' of the same column.
+    //
+    // Per kept column and range: the pairs, the pair products'
+    // multiply-adds and the observers' own (`col_pair_work`,
+    // `col_obs_work`). An observer b pairs with every observer a <= b of
+    // its eliminated block: their widths sum to b's end in the panel.
+    let mut land_parts: Vec<(Vec<usize>, Vec<[u64; 3]>)> = vec![(Vec::new(), Vec::new()); parts];
+    let count = |t: usize, (at, sums): &mut (Vec<usize>, Vec<[u64; 3]>)| {
         at.resize(nk, 0);
-        pairs.resize(nk, 0);
+        sums.resize(nk, [0; 3]);
         for slot in slot_cuts[t]..slot_cuts[t + 1] {
+            let we = elim_w[slot].zx();
             for (bi, o) in (obs_ptr[slot]..obs_ptr[slot + 1]).enumerate() {
                 let kc = obs_kept[o].zx();
+                let wb = obs_w[o].zx();
                 at[kc] += 1;
-                pairs[kc] += bi + 1;
+                let s = &mut sums[kc];
+                s[0] += bi as u64 + 1;
+                s[1] += ((obs_panel_col[o].zx() + wb) * we * wb) as u64;
+                s[2] += ((we + 2) * we * wb) as u64;
             }
         }
     };
@@ -1092,21 +1111,27 @@ fn symbolic<I: Index>(
     // and column where the range's first observer of the column goes
     let mut land_ptr = vec![0usize; nk + 1];
     let mut col_pairs = vec![0usize; nk + 1];
+    let mut col_pair_work = vec![0u64; nk + 1];
+    let mut col_obs_work = vec![0u64; nk + 1];
     for kc in 0..nk {
-        let (mut n, mut pairs) = (0usize, 0usize);
-        for (at, p) in land_parts.iter_mut() {
+        let (mut n, mut sums) = (0usize, [0u64; 3]);
+        for (at, s) in land_parts.iter_mut() {
             let k = at[kc];
             at[kc] = land_ptr[kc] + n;
             n += k;
-            pairs += p[kc];
+            for i in 0..3 {
+                sums[i] += s[kc][i];
+            }
         }
         land_ptr[kc + 1] = land_ptr[kc] + n;
-        col_pairs[kc + 1] = col_pairs[kc] + pairs;
+        col_pairs[kc + 1] = col_pairs[kc] + sums[0] as usize;
+        col_pair_work[kc + 1] = col_pair_work[kc] + sums[1];
+        col_obs_work[kc + 1] = col_obs_work[kc] + sums[2];
     }
     let mut land_ent = vec![(0u32, 0u32); land_ptr[nk]];
     {
         let out = crate::pool::SharedMut(land_ent.as_mut_ptr());
-        let place = |t: usize, (at, _): &mut (Vec<usize>, Vec<usize>)| {
+        let place = |t: usize, (at, _): &mut (Vec<usize>, Vec<[u64; 3]>)| {
             for slot in slot_cuts[t]..slot_cuts[t + 1] {
                 for (bi, o) in (obs_ptr[slot]..obs_ptr[slot + 1]).enumerate() {
                     let kc = obs_kept[o].zx();
@@ -1283,7 +1308,9 @@ fn symbolic<I: Index>(
         col_at_ptr,
         col_top,
         col_at,
-        col_pairs,
+        col_pair_work,
+        col_obs_work,
+        col_obs: land_ptr,
         stamp: Stamp::new(),
         tile_pairs,
         copy_ptr,
@@ -2115,14 +2142,122 @@ fn size_efactors<I: Index, T: SchurReal>(sym: &SchurSymbolic<I>, ctx: &mut Schur
 }
 
 /// One thread's scratch: the solve panel `Z` of the eliminated block at
-/// hand, `we x (sum of its observers' widths in the range)`.
+/// hand, `we x (sum of its observers' widths in the range)`, and the
+/// eliminated blocks of each chunk of the thread's columns.
 struct ColumnScratch<T> {
     panel: Vec<T>,
+    chunks: ChunkBlocks,
 }
 
 impl<T> Default for ColumnScratch<T> {
     fn default() -> Self {
-        ColumnScratch { panel: Vec::new() }
+        ColumnScratch { panel: Vec::new(), chunks: ChunkBlocks::default() }
+    }
+}
+
+/// A range's chunks are listed ([`ChunkBlocks`]) when the range has at
+/// most one observer for this many visits of a walk over every
+/// eliminated block (its chunks times the blocks): a chunk then visits
+/// at most that share of the blocks. Where a chunk visits more, the lists
+/// save little of the walk and cost their building. Measured on bundle
+/// adjustments, the ranges' time with lists against without: one block
+/// in 28 visited, 23% lower; one in 6, 2% lower; one in 2 to 4, the
+/// same.
+const LISTED_SHARE: usize = 2;
+
+/// Per chunk of a range of kept columns, the eliminated blocks with an
+/// observer in the chunk, in their order: what [`schur_reduce`] visits
+/// for the chunk, in place of every eliminated block. Built when the
+/// range is first reduced and kept for the next reductions, while the cut
+/// leaves the range as it is. A range with more observers than
+/// [`LISTED_SHARE`] allows has no lists, and is not walked to find out.
+///
+/// ```ignore
+/// // columns 0..300 in chunks of 128: 0..128, 128..256, 256..300
+/// if chunks.prepare(&sym, 0..300, 128) {
+///     for slot in chunks.of(1) { /* has an observer in columns 128..256 */ }
+/// }
+/// ```
+#[derive(Default)]
+struct ChunkBlocks {
+    /// What the lists are of: the symbolic, the columns' range and the
+    /// chunk's width.
+    key: Option<(Stamp, usize, usize, usize)>,
+    /// Whether the range has lists.
+    listed: bool,
+    /// Per chunk where its blocks start in `slots`, and the end.
+    ptr: Vec<usize>,
+    /// The chunks' eliminated blocks, as positions in the elimination
+    /// order.
+    slots: Vec<u32>,
+}
+
+impl ChunkBlocks {
+    /// The lists for `sym`'s kept columns `cols` in chunks of `width`
+    /// columns, the last one shorter; returns whether the range has
+    /// lists. Nothing is done when the lists are those already: the same
+    /// symbolic, range and width.
+    ///
+    /// Lists take two walks over the eliminated blocks: one counts each
+    /// chunk's blocks, one places them.
+    fn prepare<I: Index>(&mut self, sym: &SchurSymbolic<I>, cols: core::ops::Range<usize>, width: usize) -> bool {
+        let key = (sym.stamp, cols.start, cols.end, width);
+        if self.key == Some(key) {
+            return self.listed;
+        }
+        self.key = Some(key);
+        let ne = sym.elim_diag.len();
+        let chunks = cols.len().div_ceil(width);
+        // a chunk visits a block at most once for each of its observers
+        let observers = sym.col_obs[cols.end] - sym.col_obs[cols.start];
+        self.listed = observers * LISTED_SHARE <= chunks * ne;
+        if !self.listed {
+            self.slots = Vec::new();
+            return false;
+        }
+        assert!(ne <= u32::MAX as usize, "{ne} eliminated blocks: more than 2^32");
+        self.ptr.clear();
+        self.ptr.resize(chunks + 1, 0);
+        for slot in 0..ne {
+            chunks_of(sym, slot, &cols, width, |chunk| self.ptr[chunk + 1] += 1);
+        }
+        // each chunk's start, moved to its end by the placing and back after
+        for chunk in 0..chunks {
+            self.ptr[chunk + 1] += self.ptr[chunk];
+        }
+        self.slots.clear();
+        self.slots.resize(self.ptr[chunks], 0);
+        for slot in 0..ne {
+            chunks_of(sym, slot, &cols, width, |chunk| {
+                self.slots[self.ptr[chunk]] = slot as u32;
+                self.ptr[chunk] += 1;
+            });
+        }
+        for chunk in (0..chunks).rev() {
+            self.ptr[chunk + 1] = self.ptr[chunk];
+        }
+        self.ptr[0] = 0;
+        true
+    }
+
+    /// Chunk `chunk`'s eliminated blocks, of a range that has lists.
+    fn of(&self, chunk: usize) -> &[u32] {
+        &self.slots[self.ptr[chunk]..self.ptr[chunk + 1]]
+    }
+}
+
+/// Calls `f` with each chunk of `width` kept columns of `cols` that the
+/// eliminated block at `slot` has an observer in, ascending.
+fn chunks_of<I: Index>(sym: &SchurSymbolic<I>, slot: usize, cols: &core::ops::Range<usize>, width: usize, mut f: impl FnMut(usize)) {
+    let kept = &sym.obs_kept[sym.elim_obs_ptr[slot].zx()..sym.elim_obs_ptr[slot + 1].zx()];
+    // its observers are ascending: the first at or past the range's start,
+    // then the first past each chunk met
+    let mut i = kept.partition_point(|&k| k.zx() < cols.start);
+    while i < kept.len() && kept[i].zx() < cols.end {
+        let chunk = (kept[i].zx() - cols.start) / width;
+        f(chunk);
+        let next = cols.start + (chunk + 1) * width;
+        i += kept[i..].partition_point(|&k| k.zx() < next);
     }
 }
 
@@ -2154,17 +2289,158 @@ fn col_vals<I: Index>(s: &SymbolicSparseBlockColMat<I>, j: usize) -> usize {
     val_ptr[blk_col_ptr[j].zx()].zx()
 }
 
+/// What an observer's own multiply-adds weigh against a pair product's
+/// in the first cut of a structure's kept columns between threads
+/// ([`column_weight`]), per byte of the scalar: 8 times in f32, 4 times
+/// in f64.
+///
+/// An observer costs more than its multiply-adds: its eliminated block is
+/// visited for it, read through a dozen arrays. With the pair products
+/// alone the thread of the first columns, which have the most observers
+/// a pair, works longest: the slowest range of a first reduction took 14
+/// to 68% more than the ranges' mean on bundle adjustments of 0.16 to 2.2
+/// million observations on 8 threads, and 1 to 22% more at this weight,
+/// which fits that size. A product in f64 takes about twice the time and
+/// a visit the same. A visit costs more the less of the structure the
+/// cache holds (27 to 30 million observations fit twice this weight), so
+/// the cut is then corrected by the ranges' times ([`ColumnCut`]).
+const OBSERVER_WEIGHT: u64 = 32;
+
+/// The weight of `sym`'s kept columns before column `c`, for the first
+/// cut of the columns of a reduction in scalar `T` between threads: its
+/// pair products' multiply-adds and its observers' own, the second
+/// weighted by [`OBSERVER_WEIGHT`]. In units of a quarter of a
+/// multiply-add in f32.
+fn column_weight<I: Index, T>(sym: &SchurSymbolic<I>, c: usize) -> u64 {
+    core::mem::size_of::<T>() as u64 * sym.col_pair_work[c] + OBSERVER_WEIGHT * sym.col_obs_work[c]
+}
+
+/// How far the slowest range's time may be above the ranges' mean before
+/// the kept columns are cut again ([`ColumnCut`]).
+const CUT_SLACK: f64 = 0.03;
+
+/// The most reductions a cut waits for before it may be corrected again
+/// ([`ColumnCut`]).
+const CUT_WAIT: u32 = 64;
+
+/// The cut of the kept columns between the threads of [`schur_reduce`],
+/// kept from one reduction of a structure to the next and corrected by
+/// what each range took.
+///
+/// The first cut is by the symbolic's work ([`column_weight`]). The
+/// ranges' times are summed over the reductions since the cut was made.
+/// When the slowest range's sum is more than [`CUT_SLACK`] above the
+/// ranges' mean, each range's columns are scaled so that the range costs
+/// its time, and the columns are cut again into ranges of equal cost.
+///
+/// A cut is corrected after one reduction at the earliest, the next one
+/// after two more, then four, up to [`CUT_WAIT`]: the first corrections
+/// remove the error of the weights, the later ones rest on more
+/// reductions, and a cut made from a disturbed time is made again. Each
+/// new cut has the chunks' lists of the ranges it moves built again.
+///
+/// S is the same at any cut.
+///
+/// ```ignore
+/// cut.prepare::<usize, f64>(&sym, 2);        // two ranges of equal weight
+/// // the first took three times the second: its columns cost three
+/// // times as much, and the next cut gives it fewer
+/// assert!(cut.learn(&[0.3, 0.1], 2));
+/// // one reduction later the cut waits; after the second it may change
+/// assert!(!cut.learn(&[0.2, 0.1], 2));
+/// ```
+#[derive(Default)]
+struct ColumnCut {
+    /// What the cut is of: the symbolic and the thread count.
+    key: Option<(Stamp, usize)>,
+    /// The cost before each kept column, `nk + 1` entries: the weights at
+    /// first, seconds after a correction.
+    cost: Vec<f64>,
+    /// The ranges' boundaries, the column count last.
+    bounds: Vec<usize>,
+    /// The seconds each range took, summed over the reductions since the
+    /// cut was made.
+    took: Vec<f64>,
+    /// Those reductions, and how many the cut waits for before it may be
+    /// corrected.
+    since: u32,
+    wait: u32,
+}
+
+impl ColumnCut {
+    /// The cut of `sym`'s kept columns for `threads` threads and scalar
+    /// `T`: the one kept, or for another symbolic or thread count the
+    /// cut by the symbolic's work.
+    fn prepare<I: Index, T>(&mut self, sym: &SchurSymbolic<I>, threads: usize) {
+        let key = (sym.stamp, threads);
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self.cost.clear();
+        self.cost.extend((0..=sym.kept.len()).map(|c| column_weight::<I, T>(sym, c) as f64));
+        self.recut(threads);
+        self.wait = 1;
+    }
+
+    /// Cuts by the costs for `threads` threads and starts the times over;
+    /// returns whether the cut changed.
+    fn recut(&mut self, threads: usize) -> bool {
+        let bounds = cut_by_weight(self.cost.len() - 1, |c| self.cost[c], threads);
+        let changed = bounds != self.bounds;
+        self.bounds = bounds;
+        self.took.clear();
+        self.took.resize(self.bounds.len() - 1, 0.0);
+        self.since = 0;
+        changed
+    }
+
+    /// Takes the seconds each range of the cut took in a reduction. When
+    /// the cut has waited its reductions and the slowest range's summed
+    /// time is more than [`CUT_SLACK`] above the mean, corrects the
+    /// columns' costs, cuts again for `threads` threads and doubles the
+    /// wait; returns whether the cut changed.
+    fn learn(&mut self, took: &[f64], threads: usize) -> bool {
+        let ranges = self.bounds.len() - 1;
+        assert_eq!(took.len(), ranges, "a time per range of the cut");
+        for (sum, took) in self.took.iter_mut().zip(took) {
+            *sum += took;
+        }
+        self.since += 1;
+        let total: f64 = self.took.iter().sum();
+        let slowest = self.took.iter().copied().fold(0.0, f64::max);
+        if ranges < 2 || self.since < self.wait || total.is_nan() || total <= 0.0 || slowest <= (1.0 + CUT_SLACK) * total / ranges as f64 {
+            return false;
+        }
+        // Each range's columns keep their shares of the range and add up
+        // to its time; a range without weight shares its time evenly.
+        let (mut before, mut at) = (self.cost[0], 0.0);
+        for (r, &took) in self.took.iter().enumerate() {
+            let (c0, c1) = (self.bounds[r], self.bounds[r + 1]);
+            let weight = self.cost[c1] - before;
+            for c in c0..c1 {
+                let next = self.cost[c + 1];
+                at += if weight > 0.0 { took * (next - before) / weight } else { took / (c1 - c0) as f64 };
+                before = next;
+                self.cost[c + 1] = at;
+            }
+        }
+        self.cost[0] = 0.0;
+        self.wait = (2 * self.wait).min(CUT_WAIT);
+        self.recut(threads)
+    }
+}
+
 /// Cut `0..n` into at most `threads` ranges of about equal weight, where
-/// `weight[i]` is the weight before item `i` (`n + 1` entries). Returns
+/// `weight(i)` is the weight before item `i`, for `i` up to `n`. Returns
 /// the boundaries, `n` last; empty ranges are left out.
-fn cut_by_weight(weight: &[usize], threads: usize) -> Vec<usize> {
-    let n = weight.len() - 1;
-    let total = weight[n];
+fn cut_by_weight(n: usize, weight: impl Fn(usize) -> f64, threads: usize) -> Vec<usize> {
+    let total = weight(n);
     let mut bounds = vec![0usize];
     let mut c = 0usize;
     for k in 1..threads {
-        let target = total * k / threads;
-        while c < n && weight[c] < target {
+        let target = total * k as f64 / threads as f64;
+        while c < n && weight(c) < target {
             c += 1;
         }
         if c > *bounds.last().unwrap() && c < n {
@@ -2201,8 +2477,8 @@ fn split_at_offsets<'a, T>(mut buf: &'a mut [T], offsets: &[usize]) -> Vec<&'a m
 }
 
 /// One thread's share of the columns stage of [`schur_reduce`]: a range
-/// of kept columns, the values of S and the reduced rhs they cover, and
-/// the thread's panel scratch.
+/// of kept columns, the values of S and the reduced rhs they cover, the
+/// thread's scratch, and the seconds the range took when several ran.
 struct ColumnTask<'a, T> {
     cols: core::ops::Range<usize>,
     vbase: usize,
@@ -2210,6 +2486,7 @@ struct ColumnTask<'a, T> {
     s_vals: &'a mut [T],
     rhs_out: &'a mut [T],
     scratch: &'a mut ColumnScratch<T>,
+    took: f64,
 }
 
 /// S block index -> H block index for the kept-kept tiles, `usize::MAX` where
@@ -2242,12 +2519,21 @@ fn build_s_to_h<I: Index, T>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) 
 ///    [`schur_backsub`], which would otherwise redo the factor.
 ///
 /// 2. **columns** -- the kept block columns of S, cut into one range per
-///    thread ([`SchurContext::set_threads`]) by pair count. A range's
-///    tiles are one range of S's values and its blocks one range of
-///    `rhs_out`, so the threads write disjoint ranges and nothing is
-///    locked. Each thread walks every eliminated block `e` in order and
-///    takes the observers `b` of `e` that lie in its range, writing
-///    `C_a = H(a, e)` for the coupling tile to observer `a`:
+///    thread ([`SchurContext::set_threads`]): by their work at first, the
+///    multiply-adds of a column's pair products and of its observers' own
+///    solves, then, for the next reductions of the structure with the
+///    context, by the time each range took, until the ranges take about
+///    the same. A range's tiles are one range of S's values and its blocks
+///    one range of `rhs_out`, so the threads write disjoint ranges and
+///    nothing is locked. Each thread takes its range a chunk of columns
+///    at a time ([`SchurContext::set_chunk_columns`]): the eliminated
+///    blocks `e` with an observer in the chunk, in order, and of each the
+///    observers `b` that lie in the chunk, writing `C_a = H(a, e)` for
+///    the coupling tile to observer `a`. Where the chunks of a range see
+///    few of the eliminated blocks each, a chunk's blocks are listed when
+///    the range is first reduced, and the lists kept in the context while
+///    the cut stands: 4 bytes an entry, at most an entry an observer.
+///    Else a chunk walks every eliminated block:
 ///
 ///    - the range of S and of `rhs_out` is zeroed first;
 ///    - the panel `Z = D_e^-1 [C_b^T ..]` over those observers, one
@@ -2271,7 +2557,8 @@ fn build_s_to_h<I: Index, T>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) 
 /// # Panics
 ///
 /// When `rhs` is not `h`'s dimension long, or `rhs_out` not the reduced
-/// system's.
+/// system's. When a thread's range has lists and the structure more than
+/// 2^32 eliminated blocks.
 pub fn schur_reduce<I: Index, T: SchurReal>(
     sym: &SchurSymbolic<I>,
     h: &SparseBlockColMat<I, T>,
@@ -2310,10 +2597,11 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
 
     // stage 2: the kept columns, one range per thread
     {
-        let SchurContext { efactors, efactor_at, z, z_at, workers, threads, chunk, .. } =
+        let SchurContext { efactors, efactor_at, z, z_at, workers, threads, chunk, cut, .. } =
             &mut *ctx;
         let (efactors, efactor_at, z, z_at, chunk) = (&*efactors, &*efactor_at, &*z, &*z_at, *chunk);
-        let bounds = cut_by_weight(&sym.col_pairs, *threads);
+        cut.prepare::<I, T>(sym, *threads);
+        let bounds = cut.bounds.clone();
         let vbounds: Vec<usize> = bounds.iter().map(|&c| col_vals(&sym.s, c)).collect();
         let rbounds: Vec<usize> = bounds.iter().map(|&c| sym.s.col_part()[c].zx()).collect();
         let s_parts = split_at_offsets(s.vals_mut(), &vbounds);
@@ -2329,25 +2617,42 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
                 s_vals,
                 rhs_out,
                 scratch,
+                took: 0.0,
             });
         }
         let h_vals = h.vals();
         let nk = sym.kept.len();
+        // Several ranges are timed, for the next reduction's cut; one
+        // range reads no clock.
+        let timed = tasks.len() > 1;
         let run = |task: &mut ColumnTask<'_, T>| {
             let (vbase, rbase) = (task.vbase, task.rbase);
             let (c0, c1) = (task.cols.start, task.cols.end);
             let s_vals: &mut [T] = &mut *task.s_vals;
             let rhs_out: &mut [T] = &mut *task.rhs_out;
-            let panel: &mut [T] = &mut task.scratch.panel;
+            let ColumnScratch { panel, chunks } = &mut *task.scratch;
+            let panel: &mut [T] = panel;
             s_vals.fill(T::ZERO);
             rhs_out.fill(T::ZERO);
             let width = if chunk == 0 { c1 - c0 } else { chunk }.max(1);
+            // With several chunks each visits the eliminated blocks that
+            // have an observer in it, by its list, where the lists are
+            // short enough to pay; else a chunk walks them all.
+            let listed = c1 - c0 > width && chunks.prepare(sym, c0..c1, width);
+            // the range's time, without its lists' building
+            let started = timed.then(std::time::Instant::now);
 
             let mut k0 = c0;
             while k0 < c1 {
             let k1 = (k0 + width).min(c1);
             let whole = k0 == 0 && k1 == nk;
-            for slot in 0..sym.elim_diag.len() {
+            // the chunk's list, or every eliminated block, in one loop: a
+            // chained iterator over both was about 1% slower on one thread
+            let list: &[u32] = if listed { chunks.of((k0 - c0) / width) } else { &[] };
+            let visits = if listed { list.len() } else { sym.elim_diag.len() };
+            let slot_of = |visit: usize| if listed { list[visit] as usize } else { visit };
+            for visit in 0..visits {
+                let slot = slot_of(visit);
                 let start = sym.elim_obs_ptr[slot].zx();
                 let end = sym.elim_obs_ptr[slot + 1].zx();
                 let kept = &sym.obs_kept[start..end];
@@ -2477,11 +2782,17 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
                     }
                 }
             }
+            if let Some(started) = started {
+                task.took = started.elapsed().as_secs_f64();
+            }
         };
         if tasks.len() == 1 {
             run(&mut tasks[0]);
         } else {
             crate::pool::run_over(&mut tasks, |_, task| run(task));
+            let took: Vec<f64> = tasks.iter().map(|task| task.took).collect();
+            drop(tasks);
+            cut.learn(&took, *threads);
         }
     }
     sw.lap(&mut t.columns);
@@ -3056,6 +3367,12 @@ mod tests {
     /// from `span` consecutive poses, so the kept columns carry unequal
     /// pair counts for the cut to balance.
     fn trajectory(poses: usize, landmarks: usize, span: usize) -> (SparseBlockColMat<usize, f64>, Vec<f64>, Vec<usize>) {
+        trajectory_seen(poses, landmarks, span, |l| (l * (poses - span)) / landmarks.max(1))
+    }
+
+    /// [`trajectory`] with landmark `l` seen from the `span` poses from
+    /// `first(l)` on.
+    fn trajectory_seen(poses: usize, landmarks: usize, span: usize, first: impl Fn(usize) -> usize) -> (SparseBlockColMat<usize, f64>, Vec<f64>, Vec<usize>) {
         let mut part = vec![0usize];
         for _ in 0..poses {
             part.push(part.last().unwrap() + 3);
@@ -3068,13 +3385,319 @@ mod tests {
             cells.push((p - 1, p));
         }
         for l in 0..landmarks {
-            let first = (l * (poses - span)) / landmarks.max(1);
+            let first = first(l);
             for p in first..first + span {
                 cells.push((p, poses + l));
             }
         }
         let (h, rhs) = build_upper(&part, &cells, 17);
         (h, rhs, (poses..poses + landmarks).collect())
+    }
+
+    /// A chunk's list is the eliminated blocks with an observer in the
+    /// chunk's columns, in their order, for any range and width. A range
+    /// with more than one observer for `LISTED_SHARE` visits of a walk
+    /// over every block has no lists. The lists are kept for the same
+    /// symbolic, range and width and built again for another.
+    #[test]
+    fn a_chunks_list_is_the_blocks_with_an_observer_in_it() {
+        // 120 landmarks seen from 3 of 48 poses each: a chunk of a few
+        // columns has an observer of few of them
+        let (h, _, elim) = trajectory(48, 120, 3);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let ne = elim.len();
+        let observers = |slot: usize| &sym.obs_kept[sym.elim_obs_ptr[slot]..sym.elim_obs_ptr[slot + 1]];
+        let mut chunks = ChunkBlocks::default();
+        let (mut with, mut without) = (0, 0);
+        for (cols, width) in [(0..48, 4), (0..48, 1), (8..40, 4), (5..6, 4), (3..47, 7), (0..48, 12), (0..48, 24), (0..48, 100), (20..48, 14)] {
+            let n = cols.len().div_ceil(width);
+            let want: Vec<Vec<u32>> = (0..n)
+                .map(|chunk| {
+                    let (k0, k1) = (cols.start + chunk * width, (cols.start + (chunk + 1) * width).min(cols.end));
+                    (0..ne).filter(|&slot| observers(slot).iter().any(|&k| (k0..k1).contains(&k))).map(|slot| slot as u32).collect()
+                })
+                .collect();
+            let visits: usize = want.iter().map(|w| w.len()).sum();
+            // listed by the range's observers, which bound the visits
+            let observers = (0..ne).map(|slot| observers(slot).iter().filter(|&&k| cols.contains(&k)).count()).sum::<usize>();
+            assert!(visits <= observers);
+            let listed = chunks.prepare(&sym, cols.clone(), width);
+            assert_eq!(listed, observers * LISTED_SHARE <= n * ne, "{cols:?} by {width}: {observers} observers, {n} chunks");
+            if listed {
+                with += 1;
+                assert_eq!(chunks.ptr.len(), n + 1);
+                for (chunk, want) in want.iter().enumerate() {
+                    assert_eq!(chunks.of(chunk), want, "{cols:?} by {width}: chunk {chunk}");
+                }
+                assert_eq!(chunks.slots.len(), visits);
+            } else {
+                without += 1;
+                assert!(chunks.slots.is_empty(), "{cols:?} by {width}: no lists kept");
+            }
+            // asked again, the answer is the one kept
+            assert_eq!(chunks.prepare(&sym, cols, width), listed);
+        }
+        assert!(with >= 4 && without >= 3, "ranges with lists ({with}) and without ({without})");
+        // the fixture's lists differ from one chunk to the next
+        assert!(chunks.prepare(&sym, 0..48, 4));
+        assert!(chunks.of(0) != chunks.of(6) && !chunks.of(0).is_empty() && !chunks.of(6).is_empty());
+        // kept: the same symbolic (a clone is the same structure), range
+        // and width leave the lists alone
+        let at = chunks.slots.as_ptr();
+        chunks.slots[0] = u32::MAX;
+        chunks.prepare(&sym.clone(), 0..48, 4);
+        assert!(chunks.slots.as_ptr() == at && chunks.slots[0] == u32::MAX, "the lists are not built again");
+        // built again: another width, another range, another symbolic of
+        // the same structure
+        for (other, cols, width) in [(&sym, 0..48, 3), (&sym, 1..48, 4), (&schur_symbolic(h.symbolic(), &elim).unwrap(), 0..48, 4)] {
+            chunks.prepare(&sym, 0..48, 4);
+            chunks.slots[0] = u32::MAX;
+            assert!(chunks.prepare(other, cols.clone(), width));
+            assert!(chunks.slots[0] != u32::MAX, "{cols:?} by {width}: built again");
+        }
+    }
+
+    /// A context outlives a structure: a second structure of the same
+    /// sizes, its landmarks seen from other poses, reduces as with a fresh
+    /// context, on one thread and several, in chunks.
+    #[test]
+    fn a_context_reduces_a_second_structure_of_the_same_size() {
+        // few of the landmarks have an observer in a chunk: the chunks
+        // have lists, which are the first structure's until built again
+        let (poses, landmarks, span) = (48usize, 120usize, 3usize);
+        let ahead = |l: usize| (l * (poses - span)) / landmarks;
+        let systems = [trajectory_seen(poses, landmarks, span, ahead), trajectory_seen(poses, landmarks, span, |l| ahead(landmarks - 1 - l))];
+        for (threads, chunk) in [(1, 4), (3, 2), (2, 3)] {
+            let mut ctx = SchurContext::new();
+            ctx.set_threads(threads);
+            ctx.set_chunk_columns(chunk);
+            let mut sizes = Vec::new();
+            for (h, rhs, elim) in &systems {
+                let sym = schur_symbolic(h.symbolic(), elim).unwrap();
+                sizes.push((format!("{:?}", sym.s), sym.obs_kept.len(), sym.pair_count()));
+                let reduce = |ctx: &mut SchurContext<f64>| {
+                    let mut s = sym.alloc_s::<f64>();
+                    let mut rk = vec![0.0; s.symbolic().nrows()];
+                    schur_reduce(&sym, h, rhs, ctx, &mut s, &mut rk).unwrap();
+                    (s.vals().to_vec(), rk)
+                };
+                let want = reduce(&mut SchurContext::new());
+                assert_eq!(reduce(&mut ctx), want, "{threads} threads, chunks of {chunk}: the context of the structure before");
+                let ranges = ctx.cut.bounds.len() - 1;
+                assert!(ctx.workers[..ranges].iter().all(|w| w.chunks.listed), "{threads} threads, chunks of {chunk}: every range has lists");
+            }
+            assert_eq!(sizes[0], sizes[1], "the two structures have S's tiles, the observers and the pairs in common");
+        }
+    }
+
+    /// The work the columns are cut by: per kept column the multiply-adds
+    /// of its pair products and of its observers' own work, and their
+    /// weight in f32 and in f64.
+    #[test]
+    fn the_columns_work_counts_the_pair_products_and_the_observers() {
+        // kept blocks of widths 6 and 9 seen by eliminated ones of widths 3
+        // and 2, one stored before a kept block and one after
+        let mixed = build_upper(&[0usize, 6, 9, 18, 20], &[(0, 0), (1, 1), (2, 2), (3, 3), (0, 1), (1, 2), (0, 2), (0, 3), (2, 3)], 11).0;
+        for (h, elim) in [(fixture().0, vec![1usize, 4]), { let (h, _, e) = trajectory(12, 30, 4); (h, e) }, (mixed, vec![1, 3])] {
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let nk = sym.kept.len();
+            let (mut pair_work, mut obs_work) = (vec![0u64; nk], vec![0u64; nk]);
+            for slot in 0..elim.len() {
+                let we = sym.elim_w[slot];
+                let obs = sym.elim_obs_ptr[slot]..sym.elim_obs_ptr[slot + 1];
+                for b in obs.clone() {
+                    let (kc, wb) = (sym.obs_kept[b], sym.obs_w[b]);
+                    // a product C_a Z_b for every observer a <= b of the block
+                    pair_work[kc] += (obs.start..=b).map(|a| (sym.obs_w[a] * we * wb) as u64).sum::<u64>();
+                    obs_work[kc] += ((we + 2) * we * wb) as u64;
+                }
+            }
+            assert_eq!((sym.col_pair_work[0], sym.col_obs_work[0]), (0, 0));
+            for kc in 0..nk {
+                assert_eq!(sym.col_pair_work[kc + 1] - sym.col_pair_work[kc], pair_work[kc], "column {kc}'s pair products");
+                assert_eq!(sym.col_obs_work[kc + 1] - sym.col_obs_work[kc], obs_work[kc], "column {kc}'s observers");
+                // an observer's work weighs 8 times a product's in f32, 4 in f64
+                let (pairs, obs) = (sym.col_pair_work[kc + 1], sym.col_obs_work[kc + 1]);
+                assert_eq!(column_weight::<usize, f32>(&sym, kc + 1), 4 * (pairs + 8 * obs));
+                assert_eq!(column_weight::<usize, f64>(&sym, kc + 1), 8 * (pairs + 4 * obs));
+            }
+            assert!(sym.col_pair_work[nk] > 0 && sym.col_obs_work[nk] > 0);
+        }
+    }
+
+    /// The cut is by the symbolic's work at first. Times that differ by
+    /// more than the slack scale each range's columns to its time and cut
+    /// again; balanced times leave the cut; another thread count or
+    /// symbolic starts over.
+    #[test]
+    fn the_cut_follows_the_ranges_times() {
+        let (h, _, elim) = trajectory(12, 30, 4);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let nk = sym.kept.len();
+        let weight = |c: usize| column_weight::<usize, f64>(&sym, c) as f64;
+        let mut cut = ColumnCut::default();
+        cut.prepare::<usize, f64>(&sym, 3);
+        assert_eq!(cut.bounds, cut_by_weight(nk, weight, 3));
+        assert_eq!(cut.cost, (0..=nk).map(weight).collect::<Vec<_>>());
+        assert_eq!((cut.since, cut.wait, &cut.took), (0, 1, &vec![0.0; 3]));
+        let first = cut.bounds.clone();
+        assert_eq!(first.len(), 4, "three ranges in the fixture");
+        // balanced within the slack: nothing changes, the times are kept
+        assert!(!cut.learn(&[1.0, 1.02, 1.0], 3));
+        assert_eq!((&cut.bounds, cut.since, cut.wait, &cut.took), (&first, 1, 1, &vec![1.0, 1.02, 1.0]));
+        // the first range took three times the others: with the times
+        // before, 3, 1.02 and 1 in all
+        let took = [3.0, 1.02, 1.0];
+        let shares: Vec<f64> = (first[0]..first[1]).map(|c| (weight(c + 1) - weight(c)) / (weight(first[1]) - weight(first[0]))).collect();
+        assert!(cut.learn(&[2.0, 0.0, 0.0], 3));
+        for r in 0..3 {
+            let cost = cut.cost[first[r + 1]] - cut.cost[first[r]];
+            assert!((cost - took[r]).abs() < 1e-12, "range {r} costs its time: {cost}");
+        }
+        for (i, c) in (first[0]..first[1]).enumerate() {
+            let share = (cut.cost[c + 1] - cut.cost[c]) / took[0];
+            assert!((share - shares[i]).abs() < 1e-12, "column {c} keeps its share of its range");
+        }
+        assert!(cut.cost.windows(2).all(|w| w[0] <= w[1]) && cut.cost[0] == 0.0);
+        assert_eq!(cut.bounds, cut_by_weight(nk, |c| cut.cost[c], 3));
+        assert!(cut.bounds[1] < first[1], "the slow range gets fewer columns: {:?} from {first:?}", cut.bounds);
+        // the new cut starts its times over and waits two reductions
+        assert_eq!((cut.since, cut.wait, &cut.took), (0, 2, &vec![0.0; cut.bounds.len() - 1]));
+        // the same structure and thread count keep the corrected cut
+        let corrected = cut.bounds.clone();
+        cut.prepare::<usize, f64>(&sym, 3);
+        assert_eq!((&cut.bounds, cut.wait), (&corrected, 2));
+        // times that are no numbers, or nothing, leave the cut
+        let mut fresh = ColumnCut::default();
+        fresh.prepare::<usize, f64>(&sym, 3);
+        assert!(!fresh.learn(&[f64::NAN, 1.0, 1.0], 3));
+        fresh.prepare::<usize, f64>(&sym, 2);
+        assert!(!fresh.learn(&[0.0, 0.0], 2));
+        // another thread count, and another symbolic, start from the work
+        cut.prepare::<usize, f64>(&sym, 2);
+        assert_eq!((&cut.bounds, cut.wait), (&cut_by_weight(nk, weight, 2), 1));
+        assert!(cut.learn(&[4.0, 1.0], 2));
+        cut.prepare::<usize, f64>(&schur_symbolic(h.symbolic(), &elim).unwrap(), 2);
+        assert_eq!((&cut.bounds, cut.wait, cut.since), (&cut_by_weight(nk, weight, 2), 1, 0));
+    }
+
+    /// A cut is corrected after one reduction at the earliest, the next
+    /// after two more, then four, up to `CUT_WAIT`, by the times summed
+    /// over the wait: one slow reduction among many does not move a cut
+    /// that has waited long, and a cut is never fixed for good.
+    #[test]
+    fn a_cut_waits_longer_before_each_correction() {
+        let (h, _, elim) = trajectory(48, 120, 3);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let mut cut = ColumnCut::default();
+        cut.prepare::<usize, f64>(&sym, 4);
+        // the first range always twice the others: the reductions after
+        // which the cut is corrected
+        let mut corrected = Vec::new();
+        for reduction in 1..=400u32 {
+            let waited = (cut.since, cut.wait);
+            let took: Vec<f64> = (0..cut.bounds.len() - 1).map(|r| if r == 0 { 2.0 } else { 1.0 }).collect();
+            let before = cut.cost.clone();
+            cut.learn(&took, 4);
+            if cut.cost != before {
+                assert_eq!(waited.0 + 1, waited.1, "corrected when the wait is over");
+                assert_eq!(cut.since, 0);
+                corrected.push(reduction);
+            } else {
+                assert_eq!(cut.since, waited.0 + 1);
+            }
+        }
+        assert_eq!(corrected, [1, 3, 7, 15, 31, 63, 127, 191, 255, 319, 383], "waits of 1, 2, 4 ... 64, then 64");
+        assert_eq!(cut.wait, CUT_WAIT);
+        // a balanced cut that has waited: one reduction with a range at
+        // twice its time is within the slack of the sum, and leaves it
+        let mut cut = ColumnCut::default();
+        cut.prepare::<usize, f64>(&sym, 4);
+        cut.wait = CUT_WAIT;
+        let ranges = cut.bounds.len() - 1;
+        let bounds = cut.bounds.clone();
+        for reduction in 0..2 * CUT_WAIT {
+            let took: Vec<f64> = (0..ranges).map(|r| if r == 1 && reduction == 90 { 2.0 } else { 1.0 }).collect();
+            assert!(!cut.learn(&took, 4), "reduction {reduction}");
+        }
+        assert_eq!((&cut.bounds, cut.since), (&bounds, 2 * CUT_WAIT));
+        // a range that stays slow moves it
+        let mut moved = false;
+        for _ in 0..CUT_WAIT {
+            let took: Vec<f64> = (0..ranges).map(|r| if r == 1 { 2.0 } else { 1.0 }).collect();
+            moved |= cut.learn(&took, 4);
+            if moved {
+                break;
+            }
+        }
+        assert!(moved, "a range that stays slow has the cut corrected");
+    }
+
+    /// A range without weight shares its time evenly between its columns.
+    #[test]
+    fn a_range_without_weight_shares_its_time() {
+        let mut cut = ColumnCut { key: None, cost: vec![0.0, 0.0, 0.0, 0.0, 6.0, 12.0], bounds: vec![0, 3, 5], took: vec![0.0; 2], since: 0, wait: 1 };
+        assert!(cut.learn(&[3.0, 1.0], 2));
+        assert_eq!(cut.cost, [0.0, 1.0, 2.0, 3.0, 3.5, 4.0]);
+        assert_eq!(cut.bounds, [0, 2, 5]);
+    }
+
+    /// S and the reduced right-hand side are the same to the bit at any
+    /// cut: a context reduces repeatedly while its cut is corrected, by the
+    /// times it measures and by times given here.
+    #[test]
+    fn a_reduction_is_the_same_while_its_cut_is_corrected() {
+        let (h, rhs, elim) = trajectory(48, 120, 3);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let reduce = |ctx: &mut SchurContext<f64>| {
+            let mut s = sym.alloc_s::<f64>();
+            let mut rk = vec![0.0; s.symbolic().nrows()];
+            schur_reduce(&sym, &h, &rhs, ctx, &mut s, &mut rk).unwrap();
+            (s.vals().to_vec(), rk)
+        };
+        let want = reduce(&mut SchurContext::new());
+        // A range of several chunks of 2 or 1 columns has lists. Chunks of
+        // 16 visit about a quarter of the landmarks: with lists or without,
+        // as the cut moves. One chunk a range (0) has none.
+        for (threads, chunk, lists) in [(3, 2, true), (4, 0, false), (2, 1, true), (2, 16, false)] {
+            let mut ctx = SchurContext::new();
+            ctx.set_threads(threads);
+            ctx.set_chunk_columns(chunk);
+            let mut cuts = Vec::new();
+            for round in 0..6 {
+                assert_eq!(reduce(&mut ctx), want, "{threads} threads, chunks of {chunk}, reduction {round}");
+                for (r, w) in ctx.cut.bounds.windows(2).enumerate() {
+                    if lists && w[1] - w[0] > chunk {
+                        assert!(ctx.workers[r].chunks.listed, "{threads} threads, chunks of {chunk}, reduction {round}: columns {w:?} have lists");
+                    }
+                }
+                cuts.push(ctx.cut.bounds.clone());
+                // times that move the cut: each range in turn the slow one
+                let ranges = ctx.cut.bounds.len() - 1;
+                let took: Vec<f64> = (0..ranges).map(|r| if r == round % ranges { 4.0 } else { 1.0 }).collect();
+                (ctx.cut.since, ctx.cut.wait) = (0, 1);
+                ctx.cut.took.fill(0.0);
+                ctx.cut.learn(&took, threads);
+            }
+            cuts.dedup();
+            assert!(cuts.len() > 2, "{threads} threads: the reductions ran under several cuts: {cuts:?}");
+        }
+    }
+
+    /// The cut gives each range about the same weight, leaves empty ranges
+    /// out and ends at the last item.
+    #[test]
+    fn the_cut_by_weight_gives_ranges_of_about_equal_weight() {
+        // the weight before each item: items of 1, 1, 1, 1, 4, 4
+        let before = [0.0f64, 1.0, 2.0, 3.0, 4.0, 8.0, 12.0];
+        let cut = |threads: usize| cut_by_weight(6, |i| before[i], threads);
+        assert_eq!(cut(1), [0, 6]);
+        assert_eq!(cut(2), [0, 5, 6]);
+        assert_eq!(cut(3), [0, 4, 5, 6]);
+        // more threads than items of weight: no empty range
+        assert_eq!(cut(64), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(cut_by_weight(0, |_| 0.0, 4), [0, 0]);
+        assert_eq!(cut_by_weight(3, |_| 0.0, 4), [0, 3], "no weight at all: one range");
     }
 
     /// The columns run in the same order whatever the thread count, so a
@@ -3085,7 +3708,9 @@ mod tests {
     fn every_thread_count_matches_the_sequential_reduction_to_the_bit() {
         let (small, small_rhs) = fixture();
         let (traj, traj_rhs, traj_elim) = trajectory(12, 30, 4);
-        for (h, rhs, elim) in [(small, small_rhs, vec![1usize, 4]), (traj, traj_rhs, traj_elim)] {
+        // and one whose chunks see few of its landmarks each, and have lists
+        let (long, long_rhs, long_elim) = trajectory(48, 120, 3);
+        for (h, rhs, elim) in [(small, small_rhs, vec![1usize, 4]), (traj, traj_rhs, traj_elim), (long, long_rhs, long_elim)] {
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
             let reduce = |threads: usize, chunk: usize| {
                 let mut s = sym.alloc_s::<f64>();
