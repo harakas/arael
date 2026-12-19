@@ -56,7 +56,9 @@ pub(crate) struct Pool<R> {
 
 /// The block a request got ([`Pool::alloc`]).
 pub(crate) struct Taken<R> {
-    /// The block's own size, at least the bytes asked.
+    /// The block's own size, at least the bytes asked. The CPU device
+    /// keeps the size in its block and does not read this.
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip", all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
     pub cap: usize,
     pub mem: R,
     /// Whether the driver made it for this request; else it comes from the
