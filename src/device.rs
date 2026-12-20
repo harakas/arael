@@ -1359,6 +1359,183 @@ fn filled(n: usize, value: u32, (threads, min): (usize, usize)) -> Vec<u32> {
     v
 }
 
+/// Columns of H at least this many blocks long get a [`Columns`]
+/// directory.
+const LONG_COLUMN: usize = 1 << 16;
+
+/// The blocks a bucket of a [`Columns`] directory holds on average, at
+/// most.
+const DIRECTORY_STEP: usize = 8;
+
+/// H's block columns, with a directory for each long one: its rows cut
+/// into buckets of equal width, a power of two, holding about
+/// [`DIRECTORY_STEP`] blocks each, and per bucket the column's first block
+/// in it. A row's block is searched among its bucket's blocks, not the
+/// whole column's (a camera shared by every point has a column of every
+/// point).
+struct Columns<'a> {
+    sym: &'a arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>,
+    /// The columns this long or longer have a directory.
+    long_from: usize,
+    /// The long columns, ascending; per long column its first row, the
+    /// log2 of its buckets' width and where its buckets start in `starts`.
+    long: Vec<u32>,
+    first: Vec<u32>,
+    shift: Vec<u32>,
+    at: Vec<usize>,
+    /// Per long column, per bucket the place in the column of its first
+    /// block, then the column's length.
+    starts: Vec<u32>,
+}
+
+impl<'a> Columns<'a> {
+    /// The columns of `sym`, directories for those of [`LONG_COLUMN`]
+    /// blocks or more.
+    fn new(sym: &'a arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>) -> Self {
+        Self::with_long(sym, LONG_COLUMN)
+    }
+
+    /// The columns of `sym`, directories for those of `long_from` blocks
+    /// or more (at least 2 * [`DIRECTORY_STEP`]).
+    fn with_long(sym: &'a arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>, long_from: usize) -> Self {
+        assert!(long_from >= 2 * DIRECTORY_STEP, "a long column has at least two buckets' blocks");
+        let blk_rows = sym.parts().3;
+        let mut c = Columns { sym, long_from, long: Vec::new(), first: Vec::new(), shift: Vec::new(), at: Vec::new(), starts: Vec::new() };
+        for j in 0..sym.nblk_cols() {
+            let range = sym.col_range(j);
+            if range.len() < long_from {
+                continue;
+            }
+            let rows = &blk_rows[range];
+            let first = rows[0];
+            // the narrowest power of two that cuts the column's rows into
+            // at most len / DIRECTORY_STEP buckets
+            let span = (rows[rows.len() - 1] - first) as u64 + 1;
+            let shift = span.div_ceil((rows.len() / DIRECTORY_STEP) as u64).next_power_of_two().trailing_zeros();
+            c.long.push(j as u32);
+            c.first.push(first);
+            c.shift.push(shift);
+            c.at.push(c.starts.len());
+            let mut k = 0usize;
+            for q in 0..span.div_ceil(1 << shift) {
+                while ((rows[k] - first) as u64) < q << shift {
+                    k += 1;
+                }
+                c.starts.push(k as u32);
+            }
+            c.starts.push(rows.len() as u32);
+        }
+        c
+    }
+
+    /// The blocks of column `col` that can hold row `row`: the index in
+    /// H's blocks of their first, and their count. `last` is the long
+    /// column of the previous call, a hint.
+    fn window(&self, col: u32, row: u32, last: &mut usize) -> (usize, usize) {
+        let range = self.sym.col_range(col as usize);
+        if range.len() < self.long_from {
+            return (range.start, range.len());
+        }
+        if self.long.get(*last) != Some(&col) {
+            *last = self.long.binary_search(&col).expect("a long column has a directory");
+        }
+        let l = *last;
+        let at = self.at[l];
+        let buckets = self.at.get(l + 1).copied().unwrap_or(self.starts.len()) - at - 1;
+        let q = ((row.saturating_sub(self.first[l]) >> self.shift[l]) as usize).min(buckets - 1);
+        let (a, b) = (self.starts[at + q] as usize, self.starts[at + q + 1] as usize);
+        // an empty bucket holds no row: one block of the column, which the
+        // search does not find the row in
+        (range.start + a.min(range.len() - 1), (b - a).max(1))
+    }
+}
+
+/// An entity slot's key in [`tiles`]: the block row of H its tile lies in
+/// (`NO_BLOCK` where the slot is fixed throughout), and the block's height
+/// (the tile's stride) with, above [`KEY_SHIFT`], the tile's first row in
+/// the block.
+type Key = [u32; 2];
+
+/// Where a [`Key`]'s second word holds the tile's row in its block.
+const KEY_SHIFT: u32 = 16;
+
+/// The [`Key`] of a tile at `offset` in a block of `stride` rows, at block
+/// row `row`.
+fn key(row: usize, stride: usize, offset: usize) -> Key {
+    assert!(stride < 1 << KEY_SHIFT, "a block of H of {stride} rows: the device's tiles take up to {}", (1 << KEY_SHIFT) - 1);
+    [row as u32, (stride | offset << KEY_SHIFT) as u32]
+}
+
+/// The cross tiles a [`CrossTiles`] looks up together.
+const TILE_BATCH: usize = 32;
+
+/// Up to [`TILE_BATCH`] cross tiles, queued to be looked up together. A
+/// tile lies in the block of H at its two sides' block rows, found by a
+/// search in the column of the higher one, at the sides' rows in their
+/// blocks. A batch takes each step (the columns, the searches, the blocks'
+/// values) for all its tiles before the next: the reads of different
+/// tiles, far apart in a large H, overlap.
+struct CrossTiles {
+    n: usize,
+    /// Per tile the slot its record is written to, the keys of its row
+    /// side (the lower-numbered span) and its column side, and whether the
+    /// two swap.
+    at: [u32; TILE_BATCH],
+    row: [Key; TILE_BATCH],
+    col: [Key; TILE_BATCH],
+    flip: [bool; TILE_BATCH],
+    /// The long column of the last search ([`Columns::window`]).
+    last: usize,
+}
+
+impl CrossTiles {
+    fn new() -> Self {
+        CrossTiles { n: 0, at: [0; TILE_BATCH], row: [[0; 2]; TILE_BATCH], col: [[0; 2]; TILE_BATCH], flip: [false; TILE_BATCH], last: 0 }
+    }
+
+    /// Queue the tile of slot `at` between the pair's sides of keys `x`
+    /// and `y`, none where a side is fixed throughout; whether the batch is
+    /// full.
+    fn push(&mut self, at: usize, x: Key, y: Key) -> bool {
+        if x[0] == NO_BLOCK || y[0] == NO_BLOCK {
+            return false;
+        }
+        let k = self.n;
+        self.at[k] = at as u32;
+        self.flip[k] = (y[0], y[1] >> KEY_SHIFT) < (x[0], x[1] >> KEY_SHIFT);
+        (self.row[k], self.col[k]) = if self.flip[k] { (y, x) } else { (x, y) };
+        self.n += 1;
+        self.n == TILE_BATCH
+    }
+
+    /// Look the queued tiles up in `cols` and empty the batch: per tile its
+    /// record into `rec` and its block into `blk`, at its slot.
+    fn flush(&mut self, cols: &Columns<'_>, rec: &mut [u32], blk: &mut [u32]) {
+        use crate::store::device_word;
+        let n = core::mem::take(&mut self.n);
+        let sym = cols.sym;
+        let blk_rows = sym.parts().3;
+        // the column's blocks that can hold the row, `size` from `base`
+        let mut base = [0usize; TILE_BATCH];
+        let mut size = [0usize; TILE_BATCH];
+        for k in 0..n {
+            (base[k], size[k]) = cols.window(self.col[k][0], self.row[k][0], &mut self.last);
+        }
+        for k in 0..n {
+            base[k] += blk_rows[base[k]..base[k] + size[k]].binary_search(&self.row[k][0]).expect("a pair's block is outside H's structure");
+        }
+        // the tile in its block, which is stored column after column
+        let low = (1u32 << KEY_SHIFT) - 1;
+        for k in 0..n {
+            let (bl, at) = (base[k], self.at[k] as usize);
+            let (r, c) = (self.row[k][1], self.col[k][1]);
+            let pos = sym.val_range(bl).start + (c >> KEY_SHIFT) as usize * (r & low) as usize + (r >> KEY_SHIFT) as usize;
+            rec[TILE_WORDS * at..TILE_WORDS * (at + 1)].copy_from_slice(&[device_word(pos), r & low, self.flip[k] as u32]);
+            blk[at] = bl as u32;
+        }
+    }
+}
+
 /// The tiles of the structure `st` in the pattern `r` resolves, on up to
 /// `threads` threads of at least `min` lookups each: per entity table
 /// `(base, stride, start)` per slot,
@@ -1382,40 +1559,43 @@ fn tiles(
         tile_extent(&st.idx[e][s * n..(s + 1) * n])
     };
     let mut entity: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
-    // per entity table, per slot: its block row of H and its stride word
-    // (`NO_BLOCK` and 0 where it is fixed throughout), what a cross tile
-    // between whole tiles is found from
-    let mut ekey: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
+    // per entity table, per slot its key, what its cross tiles are found
+    // from
+    let mut ekey: Vec<Vec<Key>> = Vec::with_capacity(slots.len());
     let mut whole = Vec::with_capacity(slots.len());
+    // per entity table whether a slot of it has a tile
+    let mut any_live = Vec::with_capacity(slots.len());
     for (e, &ns) in slots.iter().enumerate() {
-        // per range its records and keys, and whether each of its tiles is
-        // its block
-        let parts: Vec<(Vec<u32>, Vec<u32>, bool)> = par_ranges(ns, threads, min, r, |range, r| {
-            let mut all = true;
+        // per range its records and keys, whether each of its tiles is its
+        // block, whether it has a tile
+        let parts: Vec<(Vec<u32>, Vec<Key>, bool, bool)> = par_ranges(ns, threads, min, r, |range, r| {
+            let (mut all, mut any) = (true, false);
             let mut recs = Vec::with_capacity(3 * range.len());
-            let mut keys = Vec::with_capacity(2 * range.len());
+            let mut keys = Vec::with_capacity(range.len());
             for s in range {
                 let (start, live) = extent(e, s);
                 if live == 0 {
                     recs.extend_from_slice(&[0, 0, 0]);
-                    keys.extend_from_slice(&[NO_BLOCK, 0]);
+                    keys.push([NO_BLOCK, 0]);
                     continue;
                 }
+                any = true;
                 let (base, stride, b) = r.resolve_tile_block(start as usize, start as usize);
                 all &= stride == live && base == sym.val_range(b).start;
+                let br = sym.blk_row(b);
                 recs.extend_from_slice(&[device_word(base), device_word(stride), start]);
-                keys.extend_from_slice(&[sym.blk_row(b) as u32, device_word(stride)]);
+                keys.push(key(br, stride, start as usize - sym.row_span(br).start));
             }
-            (recs, keys, all)
+            (recs, keys, all, any)
         });
         whole.push(parts.iter().all(|p| p.2));
+        any_live.push(parts.iter().any(|p| p.3));
         entity.push(parts.iter().map(|p| &p.0[..]).collect::<Vec<_>>().concat());
         ekey.push(parts.iter().map(|p| &p.1[..]).collect::<Vec<_>>().concat());
     }
     let mut cross: Vec<Vec<u32>> = cross_slots.iter().map(|&n| vec![0u32; 3 * n]).collect();
     let mut cross_block: Vec<Vec<u32>> = cross_slots.iter().map(|&n| filled(n, NO_BLOCK, (threads, min))).collect();
-    // per stored block of H its block row
-    let blk_rows: &[arael_faer::SparseIndex] = sym.parts().3;
+    let cols = Columns::new(sym);
     let mut done: Vec<Vec<bool>> = cross_slots.iter().map(|&n| vec![false; n]).collect();
     for (c, k) in shape.constraints.iter().enumerate() {
         let (w, rows) = (k.words(), &st.rows[c]);
@@ -1443,36 +1623,12 @@ fn tiles(
             let (ea, eb) = (k.sides[i], k.sides[j]);
             let q = ns_sides + p;
             let ns = cross_slots[x];
-            // The tile between the slots `a` and `b` of the pair's sides,
-            // its record and its block of H; `None` where a side is fixed
-            // throughout. Between whole tiles the tile is its block, found
-            // from the two block rows alone; else through the resolver,
-            // from the sides' first live indices.
-            let direct = whole[ea] && whole[eb];
-            let tile = |a: usize, b: usize, r: &mut Resolver<'_>| -> Option<([u32; 3], u32)> {
-                if direct {
-                    let (ka, kb) = (&ekey[ea][2 * a..2 * a + 2], &ekey[eb][2 * b..2 * b + 2]);
-                    if ka[0] == NO_BLOCK || kb[0] == NO_BLOCK {
-                        return None;
-                    }
-                    let flip = kb[0] < ka[0];
-                    let (row, col) = if flip { (kb, ka) } else { (ka, kb) };
-                    // the block of row `row[0]` among the column's, which
-                    // are in row order
-                    let range = sym.col_range(col[0] as usize);
-                    let bl = range.start + blk_rows[range].binary_search(&row[0]).expect("a pair's block is outside H's structure");
-                    Some(([device_word(sym.val_range(bl).start), row[1], flip as u32], bl as u32))
-                } else {
-                    let (ta, tb) = (&entity[ea][3 * a..3 * a + 3], &entity[eb][3 * b..3 * b + 3]);
-                    if ta[1] == 0 || tb[1] == 0 {
-                        return None;
-                    }
-                    let (ra, rb) = (ta[2], tb[2]);
-                    let flip = rb < ra;
-                    let (base, stride, bl) = if flip { r.resolve_tile_block(rb as usize, ra as usize) } else { r.resolve_tile_block(ra as usize, rb as usize) };
-                    Some(([device_word(base), device_word(stride), flip as u32], bl as u32))
-                }
-            };
+            // a side fixed throughout in every slot of its table: no tiles,
+            // the records stay as they are
+            if !any_live[ea] || !any_live[eb] {
+                continue;
+            }
+            let (ka, kb) = (&ekey[ea][..], &ekey[eb][..]);
             let slot = |row: usize| rows[row * w + q] as usize;
             if sorted[p] {
                 let parts = threads.min(nrows / min.max(1)).max(1);
@@ -1483,15 +1639,16 @@ fn tiles(
                 let mut slot_cuts: Vec<usize> = row_cuts[..parts].iter().map(|&r0| if r0 == 0 { 0 } else { slot(r0 - 1) + 1 }).collect();
                 slot_cuts.push(ns);
                 let rec_cuts: Vec<usize> = slot_cuts.iter().map(|&s| 3 * s).collect();
-                type Task<'t, 'r> = (core::ops::Range<usize>, usize, &'t mut [u32], &'t mut [u32], &'t mut [bool], Resolver<'r>);
-                let mut tasks: Vec<Task<'_, '_>> = arael_faer::cut_slices(&mut cross[x], &rec_cuts)
+                type Task<'t> = (core::ops::Range<usize>, usize, &'t mut [u32], &'t mut [u32], &'t mut [bool]);
+                let mut tasks: Vec<Task<'_>> = arael_faer::cut_slices(&mut cross[x], &rec_cuts)
                     .into_iter()
                     .zip(arael_faer::cut_slices(&mut cross_block[x], &slot_cuts))
                     .zip(arael_faer::cut_slices(&mut done[x], &slot_cuts))
                     .enumerate()
-                    .map(|(t, ((rec, blk), dn))| (row_cuts[t]..row_cuts[t + 1], slot_cuts[t], rec, blk, dn, r.clone()))
+                    .map(|(t, ((rec, blk), dn))| (row_cuts[t]..row_cuts[t + 1], slot_cuts[t], rec, blk, dn))
                     .collect();
-                let lookup = |_: usize, (range, s0, rec, blk, dn, r): &mut Task<'_, '_>| {
+                let lookup = |_: usize, (range, s0, rec, blk, dn): &mut Task<'_>| {
+                    let mut batch = CrossTiles::new();
                     for row in range.clone() {
                         let s = slot(row);
                         if row > 0 && slot(row - 1) == s {
@@ -1503,11 +1660,11 @@ fn tiles(
                         }
                         dn[ls] = true;
                         let at = row * w;
-                        if let Some((t, bl)) = tile(rows[at + i] as usize, rows[at + j] as usize, r) {
-                            rec[3 * ls..3 * ls + 3].copy_from_slice(&t);
-                            blk[ls] = bl;
+                        if batch.push(ls, ka[rows[at + i] as usize], kb[rows[at + j] as usize]) {
+                            batch.flush(&cols, rec, blk);
                         }
                     }
+                    batch.flush(&cols, rec, blk);
                 };
                 if let [one] = &mut tasks[..] {
                     lookup(0, one);
@@ -1531,14 +1688,15 @@ fn tiles(
                 // per range of slots, its slices of the records, blocks and marks
                 let parts = threads.min(ns / min.max(1)).max(1);
                 let step = ns.div_ceil(parts).max(1);
-                let mut tasks: Vec<(usize, &mut [u32], &mut [u32], &mut [bool], Resolver<'_>)> = cross[x]
+                let mut tasks: Vec<(usize, &mut [u32], &mut [u32], &mut [bool])> = cross[x]
                     .chunks_mut(3 * step)
                     .zip(cross_block[x].chunks_mut(step))
                     .zip(done[x].chunks_mut(step))
                     .enumerate()
-                    .map(|(t, ((rec, blk), dn))| (t * step, rec, blk, dn, r.clone()))
+                    .map(|(t, ((rec, blk), dn))| (t * step, rec, blk, dn))
                     .collect();
-                let lookup = |_: usize, (s0, rec, blk, dn, r): &mut (usize, &mut [u32], &mut [u32], &mut [bool], Resolver<'_>)| {
+                let lookup = |_: usize, (s0, rec, blk, dn): &mut (usize, &mut [u32], &mut [u32], &mut [bool])| {
+                    let mut batch = CrossTiles::new();
                     for ls in 0..blk.len() {
                         let row = first[*s0 + ls].load(core::sync::atomic::Ordering::Relaxed);
                         if row == u32::MAX {
@@ -1546,11 +1704,11 @@ fn tiles(
                         }
                         dn[ls] = true;
                         let at = row as usize * w;
-                        if let Some((t, bl)) = tile(rows[at + i] as usize, rows[at + j] as usize, r) {
-                            rec[3 * ls..3 * ls + 3].copy_from_slice(&t);
-                            blk[ls] = bl;
+                        if batch.push(ls, ka[rows[at + i] as usize], kb[rows[at + j] as usize]) {
+                            batch.flush(&cols, rec, blk);
                         }
                     }
+                    batch.flush(&cols, rec, blk);
                 };
                 if let [one] = &mut tasks[..] {
                     lookup(0, one);
@@ -3050,6 +3208,138 @@ mod tests {
                 used[id.unwrap()] = true;
             }
             assert_eq!(used.iter().filter(|&&b| b).count(), columns.min(threads));
+        }
+    }
+
+    /// A column's directory window holds every row the column stores: a
+    /// column with a row every third, one with two clusters (most buckets
+    /// empty), a short one; every row of H tried in each, the columns
+    /// alternating (the long-column hint).
+    #[test]
+    fn a_directory_window_holds_every_row_of_its_column() {
+        let n = 3000usize;
+        let mut cells: Vec<(usize, usize)> = (0..n).map(|b| (b, b)).collect();
+        cells.extend((0..n - 1).step_by(3).map(|i| (i, n - 1)));
+        cells.extend((0..40).chain(2000..2010).map(|i| (i, n - 2)));
+        cells.extend([(5, n - 3), (2500, n - 3)]);
+        let p: Vec<usize> = (0..=n).collect();
+        let p = crate::simple_lm::partition_idx(&p);
+        let sym = arael_faer::bsc::SymbolicSparseBlockColMat::covering(p.clone(), p, cells.len(), |k| cells[k]);
+        let blk_rows = sym.parts().3;
+        let cols = Columns::with_long(&sym, 16);
+        assert_eq!(cols.long, [n as u32 - 2, n as u32 - 1]);
+        // at most a bucket per DIRECTORY_STEP blocks, and its end
+        let lens = [sym.col_range(n - 2).len(), sym.col_range(n - 1).len()];
+        assert!(cols.starts.len() <= lens.iter().map(|l| l / DIRECTORY_STEP + 1).sum::<usize>());
+        let mut last = 0;
+        for row in 0..n as u32 {
+            for col in [n - 1, n - 3, n - 2, n - 1] {
+                let range = sym.col_range(col);
+                let (start, len) = cols.window(col as u32, row, &mut last);
+                assert!(len >= 1 && range.start <= start && start + len <= range.end, "row {row}, column {col}");
+                let stored = blk_rows[range].contains(&row);
+                assert_eq!(blk_rows[start..start + len].contains(&row), stored, "row {row}, column {col}");
+                if col == n - 1 && stored {
+                    assert!(len <= 2 * DIRECTORY_STEP, "row {row}: a window of {len} in an even column");
+                }
+            }
+        }
+    }
+
+    /// A cross tile in a long column (an entity shared by many: two
+    /// cameras, each of 70,000 points, past [`LONG_COLUMN`]) is the one the
+    /// resolver gives, through the directory: a stretch of points the first
+    /// camera does not see (empty buckets), points fixed throughout, the
+    /// cameras alternating row by row, the sides in both orders (the
+    /// point's span on the rows or flipped), on one thread and on four.
+    #[test]
+    fn a_tile_in_a_long_column_is_the_resolvers() {
+        let (s0, s1) = (70_000usize, 2usize);
+        let mut idx0: Vec<u32> = (0..s0 as u32).collect();
+        idx0[5..8].fill(FIXED);
+        let idx1: Vec<u32> = (0..s1 as u32).map(|c| s0 as u32 + c).collect();
+        // (point, camera) per row: every point through both cameras but
+        // points 1,000 to 2,999 through the second only
+        let obs: Vec<(u32, u32)> = (0..s0 as u32).flat_map(|p| [(p, 0), (p, 1)]).filter(|&(p, c)| c == 1 || !(1000..3000).contains(&p)).collect();
+        let nrows = obs.len();
+        let shape = DeviceShape {
+            entities: vec![1, 1],
+            references: Vec::new(),
+            crosses: 2,
+            constraints: vec![
+                DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
+                DeviceConstraint { data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
+            ],
+            entity_data: vec![0, 0],
+            root_data: 0,
+        };
+        let rows: Vec<u32> = obs.iter().enumerate().flat_map(|(k, &(p, c))| [p, c, k as u32]).collect();
+        let swapped: Vec<u32> = obs.iter().enumerate().flat_map(|(k, &(p, c))| [c, p, k as u32]).collect();
+        let st = DeviceStructure { idx: vec![idx0, idx1], rows: vec![rows, swapped], keep: vec![vec![true; nrows]; 2] };
+        let part: Vec<usize> = (0..=s0 + s1).collect();
+        let mut cells: Vec<(usize, usize)> = (0..s0 + s1).map(|b| (b, b)).collect();
+        cells.extend(obs.iter().map(|&(p, c)| (p as usize, s0 + c as usize)));
+        let p = crate::simple_lm::partition_idx(&part);
+        let pattern = arael_faer::bsc::SymbolicSparseBlockColMat::covering(p.clone(), p, cells.len(), |k| cells[k]);
+        assert!(Columns::new(&pattern).long.len() == 2, "both cameras' columns have a directory");
+        let r = Resolver::new(&pattern);
+        let one = tiles(&shape, &st, &[s0, s1], &[nrows, nrows], &r, (1, usize::MAX));
+        assert_eq!(one.whole, [true, true]);
+        assert_eq!(tiles(&shape, &st, &[s0, s1], &[nrows, nrows], &r, (4, 1)), one);
+        let mut resolve = r.clone();
+        for (k, &(p, c)) in obs.iter().enumerate() {
+            for (x, flip) in [(0, 0u32), (1, 1)] {
+                let rec = &one.cross[x][3 * k..3 * k + 3];
+                if (5..8).contains(&p) {
+                    assert_eq!((rec, one.cross_block[x][k]), (&[0u32, 0, 0][..], NO_BLOCK), "slot {k}: a point fixed throughout");
+                    continue;
+                }
+                let (base, stride, bl) = resolve.resolve_tile_block(p as usize, s0 + c as usize);
+                assert_eq!((rec, one.cross_block[x][k]), (&[base as u32, stride as u32, flip][..], bl as u32), "slot {k} of array {x}");
+            }
+        }
+    }
+
+    /// A cross tile between entities grouped into blocks of H (a block of
+    /// two entities of the two tables, either first) is the one the
+    /// resolver gives: every pair of slots, the sides in both orders.
+    #[test]
+    fn a_tile_between_grouped_entities_is_the_resolvers() {
+        // scalars: A0 0-1, B0 2 | A1 3-4 | B1 5 | A2 6-7, B2 8 | B3 9, A3 10-11
+        let a_idx: Vec<u32> = vec![0, 1, 3, 4, 6, 7, 10, 11];
+        let b_idx: Vec<u32> = vec![2, 5, 8, 9];
+        let part = [0usize, 3, 5, 6, 9, 12];
+        let pairs: Vec<(u32, u32)> = (0..4).flat_map(|a| (0..4).map(move |b| (a, b))).collect();
+        let n = pairs.len();
+        let shape = DeviceShape {
+            entities: vec![2, 1],
+            references: Vec::new(),
+            crosses: 2,
+            constraints: vec![
+                DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
+                DeviceConstraint { data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
+            ],
+            entity_data: vec![0, 0],
+            root_data: 0,
+        };
+        let rows: Vec<u32> = pairs.iter().enumerate().flat_map(|(k, &(a, b))| [a, b, k as u32]).collect();
+        let swapped: Vec<u32> = pairs.iter().enumerate().flat_map(|(k, &(a, b))| [b, a, k as u32]).collect();
+        let st = DeviceStructure { idx: vec![a_idx.clone(), b_idx.clone()], rows: vec![rows, swapped], keep: vec![vec![true; n]; 2] };
+        // every cell: the pattern is dense
+        let cells: Vec<(usize, usize)> = (0..12).flat_map(|j| (0..=j).map(move |i| (i, j))).collect();
+        let p = crate::simple_lm::partition_idx(&part);
+        let pattern = arael_faer::bsc::SymbolicSparseBlockColMat::covering(p.clone(), p, cells.len(), |k| cells[k]);
+        let r = Resolver::new(&pattern);
+        let t = tiles(&shape, &st, &[4, 4], &[n, n], &r, (1, usize::MAX));
+        assert_eq!(t.whole, [false, false]);
+        let mut resolve = r.clone();
+        for (k, &(a, b)) in pairs.iter().enumerate() {
+            let (ra, rb) = (a_idx[2 * a as usize] as usize, b_idx[b as usize] as usize);
+            let (base, stride, bl) = resolve.resolve_tile_block(ra.min(rb), ra.max(rb));
+            // the second side lower: on the tile's rows
+            for (x, flip) in [(0, rb < ra), (1, ra < rb)] {
+                assert_eq!((&t.cross[x][3 * k..3 * k + 3], t.cross_block[x][k]), (&[base as u32, stride as u32, flip as u32][..], bl as u32), "pair {a} {b}, array {x}");
+            }
         }
     }
 
