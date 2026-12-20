@@ -216,6 +216,164 @@ pub struct Layout {
     /// `object_share` of the points.
     pub object: Option<[[f64; 3]; 2]>,
     pub object_share: f64,
+    /// A city in place of the room: the points lie on its facades and
+    /// streets (`room`, `surfaces` and `object` unused).
+    pub city: Option<City>,
+}
+
+/// A city: a grid of building blocks, streets between and around them.
+#[derive(Clone, Debug)]
+pub struct City {
+    /// Blocks along x and y.
+    pub blocks: [usize; 2],
+    /// A block's size along x and y (m).
+    pub block: [f64; 2],
+    /// The streets' width (m).
+    pub street: f64,
+    /// The blocks' heights (m): uniform between the two, drawn per block.
+    pub heights: [f64; 2],
+    /// The share of the points on the streets; the rest are on the facades.
+    pub ground_share: f64,
+}
+
+impl City {
+    fn pitch(&self) -> [f64; 2] {
+        [self.block[0] + self.street, self.block[1] + self.street]
+    }
+
+    /// The footprint (x, y) of block `(i, j)`: its min and max corners.
+    fn footprint(&self, i: usize, j: usize) -> [[f64; 2]; 2] {
+        let p = self.pitch();
+        let lo = [self.street + i as f64 * p[0], self.street + j as f64 * p[1]];
+        [lo, [lo[0] + self.block[0], lo[1] + self.block[1]]]
+    }
+
+    /// The city's size along x and y, the outer streets included.
+    fn extent(&self) -> [f64; 2] {
+        let p = self.pitch();
+        [self.street + self.blocks[0] as f64 * p[0], self.street + self.blocks[1] as f64 * p[1]]
+    }
+
+    /// Whether `(x, y)` is inside a block.
+    fn in_block(&self, x: f64, y: f64) -> bool {
+        let p = self.pitch();
+        let (u, v) = ((x - self.street) / p[0], (y - self.street) / p[1]);
+        if u < 0.0 || v < 0.0 || u >= self.blocks[0] as f64 || v >= self.blocks[1] as f64 {
+            return false;
+        }
+        let [lo, hi] = self.footprint(u as usize, v as usize);
+        x > lo[0] && x < hi[0] && y > lo[1] && y < hi[1]
+    }
+
+    /// A route along every street's centre line: the streets along x in
+    /// turn, then those along y, an open path.
+    ///
+    /// ```ignore
+    /// // one block: along x (2 streets, 4 waypoints), then along y from
+    /// // where they end (2 streets, 3 more)
+    /// assert_eq!(city.route().len(), 7);
+    /// ```
+    pub fn route(&self) -> Vec<[f64; 2]> {
+        let p = self.pitch();
+        let e = self.extent();
+        let half = self.street / 2.0;
+        let (lo, hi) = ([half, half], [e[0] - half, e[1] - half]);
+        let mut out = Vec::new();
+        let mut at_hi = false;
+        for j in 0..=self.blocks[1] {
+            let y = half + j as f64 * p[1];
+            let (a, b) = if at_hi { (hi[0], lo[0]) } else { (lo[0], hi[0]) };
+            out.extend([[a, y], [b, y]]);
+            at_hi = !at_hi;
+        }
+        // the last x street ends at x = lo or hi; the y streets go from
+        // that side to the other
+        let xs: Vec<f64> = (0..=self.blocks[0]).map(|i| half + i as f64 * p[0]).collect();
+        let order: Vec<f64> = if at_hi { xs.into_iter().rev().collect() } else { xs };
+        let mut down = true;
+        for x in order {
+            let (a, b) = if down { (hi[1], lo[1]) } else { (lo[1], hi[1]) };
+            out.extend([[x, a], [x, b]]);
+            down = !down;
+        }
+        // the y streets start where the x streets end
+        out.dedup();
+        out
+    }
+}
+
+/// The city's surfaces as a generated scene has them: the blocks' heights
+/// and the facades' areas, for drawing points by area. The facades are the
+/// blocks' and those across the outer streets, which face in.
+struct CitySurfaces {
+    city: City,
+    /// The blocks' heights (row-major in j), then the outer facades'.
+    heights: Vec<f64>,
+    /// The facades' cumulative area, in the order of `heights`.
+    cum_area: Vec<f64>,
+}
+
+impl CitySurfaces {
+    /// The heights are drawn from `seed` apart from the scene's draws.
+    fn new(city: &City, seed: u64) -> CitySurfaces {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x5eed_c17e);
+        let n = city.blocks[0] * city.blocks[1];
+        let heights: Vec<f64> = (0..n + 1)
+            .map(|_| city.heights[0] + (city.heights[1] - city.heights[0]) * rng.random::<f64>())
+            .collect();
+        let e = city.extent();
+        let perimeter = 2.0 * (city.block[0] + city.block[1]);
+        let mut acc = 0.0;
+        let cum_area = heights.iter().enumerate()
+            .map(|(k, h)| { acc += if k < n { perimeter } else { 2.0 * (e[0] + e[1]) } * h; acc })
+            .collect();
+        CitySurfaces { city: city.clone(), heights, cum_area }
+    }
+
+    /// A point on a facade, drawn by area, with the facade's normal into the
+    /// street; or, for `ground_share` of the points, on a street, normal up.
+    fn point(&self, rng: &mut StdRng) -> ([f64; 3], [f64; 3]) {
+        let c = &self.city;
+        if rng.random::<f64>() < c.ground_share {
+            let e = c.extent();
+            loop {
+                let (x, y) = (rng.random::<f64>() * e[0], rng.random::<f64>() * e[1]);
+                if !c.in_block(x, y) {
+                    return ([x, y, 0.0], [0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        let total = *self.cum_area.last().unwrap();
+        let pick = rng.random::<f64>() * total;
+        let k = self.cum_area.partition_point(|&a| a <= pick).min(self.heights.len() - 1);
+        let (u, v) = (rng.random::<f64>(), rng.random::<f64>() * self.heights[k]);
+        if k == self.heights.len() - 1 {
+            // the outer facades, by length: y = 0, y = ey, x = 0, x = ex
+            let e = c.extent();
+            let s = rng.random::<f64>() * 2.0 * (e[0] + e[1]);
+            return if s < e[0] {
+                ([u * e[0], 0.0, v], [0.0, 1.0, 0.0])
+            } else if s < 2.0 * e[0] {
+                ([u * e[0], e[1], v], [0.0, -1.0, 0.0])
+            } else if s < 2.0 * e[0] + e[1] {
+                ([0.0, u * e[1], v], [1.0, 0.0, 0.0])
+            } else {
+                ([e[0], u * e[1], v], [-1.0, 0.0, 0.0])
+            };
+        }
+        let [lo, hi] = c.footprint(k % c.blocks[0], k / c.blocks[0]);
+        // the sides by length: y-, y+ (along x), x-, x+ (along y)
+        let s = rng.random::<f64>() * 2.0 * (c.block[0] + c.block[1]);
+        if s < c.block[0] {
+            ([lo[0] + u * c.block[0], lo[1], v], [0.0, -1.0, 0.0])
+        } else if s < 2.0 * c.block[0] {
+            ([lo[0] + u * c.block[0], hi[1], v], [0.0, 1.0, 0.0])
+        } else if s < 2.0 * c.block[0] + c.block[1] {
+            ([lo[0], lo[1] + u * c.block[1], v], [-1.0, 0.0, 0.0])
+        } else {
+            ([hi[0], lo[1] + u * c.block[1], v], [1.0, 0.0, 0.0])
+        }
+    }
 }
 
 /// What the generator draws besides the geometry.
@@ -227,6 +385,13 @@ pub struct Draws {
     /// The depth range a point is observed in (m).
     pub min_depth: f64,
     pub max_depth: f64,
+    /// The share of the points observed up to `far_depth` in place of
+    /// `max_depth`, at the rate `far_detect` in place of `detect`:
+    /// landmarks, seen from afar and found in most images, which make the
+    /// long tracks of a large capture.
+    pub far_share: f64,
+    pub far_depth: f64,
+    pub far_detect: f64,
     /// The largest angle between the viewing ray and the surface normal (deg).
     pub max_angle: f64,
     /// The share of visible points an image observes, scaled per point by
@@ -259,7 +424,7 @@ pub struct Perturb {
 }
 
 /// The statistics of a real reconstruction a preset is fitted to
-/// (ETH3D's, measured with measure.py; see the README).
+/// (ETH3D's and Inria's, measured with measure.py; see the README).
 #[derive(Clone, Copy, Debug)]
 pub struct Targets {
     pub source: &'static str,
@@ -271,6 +436,20 @@ pub struct Targets {
     pub track_p99: f64,
     pub covis_mean: f64,
     pub depth_median: f64,
+    pub pairs: Option<PairTargets>,
+}
+
+/// The pair counts of a large capture's reconstruction (Inria's).
+#[derive(Clone, Copy, Debug)]
+pub struct PairTargets {
+    /// The observer pairs (a point of n observations has n (n + 1) / 2),
+    /// in millions.
+    pub observer_pairs: f64,
+    /// Their share in the tracks longer than 100.
+    pub long_share: f64,
+    /// The image pairs that share a point (the reduced system's
+    /// off-diagonal image blocks), in millions.
+    pub image_pairs: f64,
 }
 
 /// Shared cameras (`Shared`: each frame one image through its group's
@@ -299,6 +478,15 @@ pub struct Preset {
     /// arael's first damping and Ceres's first trust-region radius.
     pub lambda0: f64,
     pub ceres_radius0: f64,
+    /// Each candidate point drawn from a seed of its own, on the threads
+    /// the process may use: the same scene at any thread count. The
+    /// presets without it draw from one sequence, as their scenes were made.
+    pub point_seeds: bool,
+    /// Not in the default set: runs only when BA_PRESET names it.
+    pub optional: bool,
+    /// The rows the preset runs when BENCH_SYSTEMS is unset, as a
+    /// BENCH_SYSTEMS filter; every row when `None`.
+    pub rows: Option<&'static str>,
 }
 
 fn intr(model: Model, w: u32, h: u32, f: [f64; 2], c: [f64; 2], e: &[f64]) -> Intrinsics {
@@ -325,8 +513,9 @@ fn at_origin(intrinsics: Intrinsics) -> RigCamera {
     RigCamera { intrinsics, cam_from_rig: Pose { q: [1.0, 0.0, 0.0, 0.0], t: [0.0; 3] } }
 }
 
-/// The presets. Sizes and statistics follow the ETH3D reconstructions in
-/// the README's table; calibrations are EuRoC's, TUM-VI's and ETH3D's.
+/// The presets. Sizes and statistics follow the ETH3D and Inria
+/// reconstructions in the README's table; calibrations are EuRoC's,
+/// TUM-VI's, ETH3D's and Inria's.
 pub fn presets() -> Vec<Preset> {
     let dslr_pinhole = |f: f64| intr(Model::Pinhole, 6208, 4135, [f, f + 0.2], [3116.6, 2062.6], &[]);
     let eth3d_rig = intr(Model::Pinhole, 938, 512, [527.7, 525.7], [480.6, 304.9], &[]);
@@ -339,6 +528,7 @@ pub fn presets() -> Vec<Preset> {
     let none = Loss { kind: 0, k2: 1.0 };
     let dslr_perturb = Perturb { rot_deg: 0.3, center: 0.05, point: 0.03, focal: 0.01, distortion: 0.1 };
     let video_perturb = Perturb { rot_deg: 0.3, center: 0.01, point: 0.02, focal: 0.01, distortion: 0.1 };
+    let small_city = City { blocks: [3, 3], block: [25.0, 25.0], street: 10.0, heights: [8.0, 20.0], ground_share: 0.2 };
     vec![
         Preset {
             name: "dslr",
@@ -362,17 +552,21 @@ pub fn presets() -> Vec<Preset> {
                 look_at: None,
                 object: None,
                 object_share: 0.0,
+                city: None,
             },
             draws: Draws { candidates: 100_000, min_depth: 1.0, max_depth: 14.0, max_angle: 75.0,
                            detect: 0.75, point_skew: 2.5, image_skew: 0.0,
-                           margin: 10.0, noise_px: 0.83, outliers: 0.0 },
+                           margin: 10.0, noise_px: 0.83, outliers: 0.0, far_share: 0.0, far_depth: 0.0, far_detect: 0.0 },
             perturb: dslr_perturb.clone(),
             loss: none,
             targets: Some(Targets { source: "ETH3D exhibition_hall", images: 68, points: 43278,
                 observations: 200859, track_mean: 4.64, track_median: 4.0, track_p99: 13.0,
-                covis_mean: 28.2, depth_median: 7.42 }),
+                covis_mean: 28.2, depth_median: 7.42, pairs: None }),
             lambda0: 1e-4,
             ceres_radius0: 1e4,
+            point_seeds: false,
+            optional: false,
+            rows: None,
         },
         Preset {
             name: "rig4",
@@ -403,17 +597,21 @@ pub fn presets() -> Vec<Preset> {
                 look_at: None,
                 object: Some([[1.8, 1.8, 0.0], [4.2, 4.2, 0.3]]),
                 object_share: 0.7,
+                city: None,
             },
             draws: Draws { candidates: 300_000, min_depth: 0.3, max_depth: 2.5, max_angle: 80.0,
                            detect: 1.0, point_skew: 10.0, image_skew: 6.0,
-                           margin: 5.0, noise_px: 0.70, outliers: 0.0 },
+                           margin: 5.0, noise_px: 0.70, outliers: 0.0, far_share: 0.0, far_depth: 0.0, far_detect: 0.0 },
             perturb: video_perturb.clone(),
             loss: none,
             targets: Some(Targets { source: "ETH3D terrains (rig)", images: 660, points: 49283,
                 observations: 810638, track_mean: 16.45, track_median: 5.0, track_p99: 158.0,
-                covis_mean: 105.8, depth_median: 1.25 }),
+                covis_mean: 105.8, depth_median: 1.25, pairs: None }),
             lambda0: 1e-4,
             ceres_radius0: 1e4,
+            point_seeds: false,
+            optional: false,
+            rows: None,
         },
         Preset {
             name: "stereo-pinhole",
@@ -440,15 +638,19 @@ pub fn presets() -> Vec<Preset> {
                 look_at: None,
                 object: None,
                 object_share: 0.0,
+                city: None,
             },
             draws: Draws { candidates: 60_000, min_depth: 0.5, max_depth: 15.0, max_angle: 80.0,
                            detect: 0.9, point_skew: 4.0, image_skew: 1.0,
-                           margin: 5.0, noise_px: 0.5, outliers: 0.0 },
+                           margin: 5.0, noise_px: 0.5, outliers: 0.0, far_share: 0.0, far_depth: 0.0, far_detect: 0.0 },
             perturb: video_perturb.clone(),
             loss: none,
             targets: None,
             lambda0: 1e-4,
             ceres_radius0: 1e4,
+            point_seeds: false,
+            optional: false,
+            rows: None,
         },
         Preset {
             name: "stereo-fisheye",
@@ -475,15 +677,19 @@ pub fn presets() -> Vec<Preset> {
                 look_at: None,
                 object: None,
                 object_share: 0.0,
+                city: None,
             },
             draws: Draws { candidates: 40_000, min_depth: 0.3, max_depth: 8.0, max_angle: 80.0,
                            detect: 0.9, point_skew: 4.0, image_skew: 1.0,
-                           margin: 5.0, noise_px: 0.4, outliers: 0.0 },
+                           margin: 5.0, noise_px: 0.4, outliers: 0.0, far_share: 0.0, far_depth: 0.0, far_detect: 0.0 },
             perturb: video_perturb.clone(),
             loss: none,
             targets: None,
             lambda0: 1e-4,
             ceres_radius0: 1e4,
+            point_seeds: false,
+            optional: false,
+            rows: None,
         },
         Preset {
             name: "dslr-fisheye",
@@ -512,19 +718,69 @@ pub fn presets() -> Vec<Preset> {
                 look_at: None,
                 object: None,
                 object_share: 0.0,
+                city: None,
             },
             draws: Draws { candidates: 110_000, min_depth: 2.0, max_depth: 25.0, max_angle: 75.0,
                            detect: 0.9, point_skew: 2.5, image_skew: 0.0,
-                           margin: 20.0, noise_px: 0.65, outliers: 0.0 },
+                           margin: 20.0, noise_px: 0.65, outliers: 0.0, far_share: 0.0, far_depth: 0.0, far_detect: 0.0 },
             perturb: dslr_perturb.clone(),
             loss: none,
             targets: Some(Targets { source: "ETH3D courtyard (distorted)", images: 38, points: 33487,
                 observations: 138821, track_mean: 4.15, track_median: 3.0, track_p99: 16.0,
-                covis_mean: 19.6, depth_median: 12.44 }),
+                covis_mean: 19.6, depth_median: 12.44, pairs: None }),
             lambda0: 1e-4,
             ceres_radius0: 1e4,
+            point_seeds: false,
+            optional: false,
+            rows: None,
+        },
+        Preset {
+            name: "small-city",
+            kind: Kind::Shared,
+            about: "one pinhole camera shared by 5,822 images along the streets of a city (Inria Small City)",
+            cameras: vec![at_origin(intr(Model::Pinhole, 1024, 690, [486.97, 487.09], [512.0, 345.0], &[]))],
+            frames: 5822,
+            layout: Layout {
+                room: [0.0; 3],
+                surfaces: [false; 6],
+                waypoints: small_city.route(),
+                closed: false,
+                laps: 1,
+                height: 2.0,
+                pos_jitter: 0.1,
+                look_yaws: vec![0.0],
+                look_run: 1,
+                yaw_jitter: 10.0,
+                pitch: 5.0,
+                pitch_jitter: 5.0,
+                look_at: None,
+                object: None,
+                object_share: 0.0,
+                city: Some(small_city),
+            },
+            draws: Draws { candidates: 6_700_000, min_depth: 1.0, max_depth: 14.0, max_angle: 80.0,
+                           detect: 0.28, point_skew: 3.0, image_skew: 0.3,
+                           margin: 5.0, noise_px: 0.4, outliers: 0.0, far_share: 0.05, far_depth: 40.0, far_detect: 1.0 },
+            perturb: dslr_perturb.clone(),
+            loss: none,
+            // the model's units are not metres: no depth target
+            targets: Some(Targets { source: "Inria Small City", images: 5822, points: 2390040,
+                observations: 26706465, track_mean: 11.17, track_median: 5.0, track_p99: 106.0,
+                covis_mean: 887.9, depth_median: f64::NAN,
+                pairs: Some(PairTargets { observer_pairs: 865.2, long_share: 0.66, image_pairs: 3.3426 }) }),
+            lambda0: 1e-4,
+            ceres_radius0: 1e4,
+            point_seeds: true,
+            optional: true,
+            rows: Some("schur-cg, arael LM f32 schur$"),
         },
     ]
+}
+
+/// The presets a run takes when BA_PRESET is unset: every one but the
+/// optional ones.
+pub fn default_presets() -> Vec<Preset> {
+    presets().into_iter().filter(|p| !p.optional).collect()
 }
 
 /// The preset named `name`.
@@ -664,8 +920,183 @@ fn small_rotation(deg: f64, rng: &mut StdRng) -> [f64; 4] {
     [c, s * w[0] / a, s * w[1] / a, s * w[2] / a]
 }
 
+/// The images that can observe a point, found by distance. A pinhole image
+/// observes a point only within `depth * sqrt(1 + r^2)` of its centre:
+/// `depth` the point's depth limit, `r` the largest normalized image
+/// coordinate inside the margin. Images of other camera models are not
+/// bounded, so a scene with one has no `Reach` and tries every image.
+struct Reach {
+    /// The grid's cell size (x, y) and the images by cell.
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<u32>>,
+    /// Each image's centre and its factor `sqrt(1 + r^2)`.
+    centres: Vec<[f64; 3]>,
+    factors: Vec<f64>,
+}
+
+impl Reach {
+    /// The reach of `images` (camera index, centre) through `cameras`, in
+    /// cells sized for points of depth limit `depth`; `None` when a camera
+    /// is not a pinhole.
+    fn new(cameras: &[RigCamera], images: &[(u32, [f64; 3])], depth: f64, margin: f64) -> Option<Reach> {
+        let mut by_camera = Vec::new();
+        for c in cameras {
+            let k = &c.intrinsics;
+            if k.model != Model::Pinhole {
+                return None;
+            }
+            let p = &k.params;
+            let rx = (margin - p[2]).abs().max((k.width as f64 - margin - p[2]).abs()) / p[0];
+            let ry = (margin - p[3]).abs().max((k.height as f64 - margin - p[3]).abs()) / p[1];
+            by_camera.push((1.0 + rx * rx + ry * ry).sqrt());
+        }
+        let factors: Vec<f64> = images.iter().map(|&(c, _)| by_camera[c as usize]).collect();
+        let cell = depth * factors.iter().copied().fold(1.0, f64::max);
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<u32>> = Default::default();
+        for (i, (_, x)) in images.iter().enumerate() {
+            cells.entry(((x[0] / cell).floor() as i64, (x[1] / cell).floor() as i64)).or_default().push(i as u32);
+        }
+        Some(Reach { cell, cells, centres: images.iter().map(|&(_, x)| x).collect(), factors })
+    }
+
+    /// The images within reach of `x` for depth limit `depth`, ascending.
+    fn images(&self, x: [f64; 3], depth: f64, out: &mut Vec<u32>) {
+        out.clear();
+        // a hair more than the bound: a superset of the images that observe
+        let slack = 1.0 + 1e-9;
+        let reach = depth * self.factors.iter().copied().fold(1.0, f64::max) * slack;
+        let lo = [((x[0] - reach) / self.cell).floor() as i64, ((x[1] - reach) / self.cell).floor() as i64];
+        let hi = [((x[0] + reach) / self.cell).floor() as i64, ((x[1] + reach) / self.cell).floor() as i64];
+        for cx in lo[0]..=hi[0] {
+            for cy in lo[1]..=hi[1] {
+                let Some(list) = self.cells.get(&(cx, cy)) else { continue };
+                for &i in list {
+                    let r = depth * self.factors[i as usize] * slack;
+                    let d = sub(x, self.centres[i as usize]);
+                    if dot(d, d) <= r * r {
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+/// An image: its frame and camera, its camera-from-world rotation and
+/// translation, its centre.
+type Image = (u32, u32, [[f64; 3]; 3], [f64; 3], [f64; 3]);
+
+/// What drawing a candidate point needs.
+struct Candidates<'a> {
+    p: &'a Preset,
+    images: &'a [Image],
+    /// Each image's share of the points it observes (`Draws::image_skew`).
+    texture: &'a [f64],
+    city: Option<&'a CitySurfaces>,
+    reach: Option<&'a Reach>,
+    cos_max: f64,
+    noise: Normal<f64>,
+}
+
+impl Candidates<'_> {
+    /// One candidate point from `rng`: the point and its observations
+    /// (frame, camera, pixel), or `None` when fewer than two images keep it.
+    fn draw(&self, rng: &mut StdRng, near: &mut Vec<u32>) -> Option<([f64; 3], Vec<(u32, u32, [f64; 2])>)> {
+        let (p, d) = (self.p, &self.p.draws);
+        let (x, n) = match self.city {
+            Some(c) => c.point(rng),
+            None => surface_point(&p.layout, rng),
+        };
+        let spread = rng.random::<f64>().powf(d.point_skew);
+        // drawn only where a preset has far points: the others' draws stay
+        let far = d.far_share > 0.0 && rng.random::<f64>() < d.far_share;
+        let (max_depth, strength) = if far { (d.far_depth, d.far_detect * spread) } else { (d.max_depth, d.detect * spread) };
+        match self.reach {
+            Some(r) => r.images(x, max_depth, near),
+            None => {
+                near.clear();
+                near.extend(0..self.images.len() as u32);
+            }
+        }
+        let mut seen = Vec::new();
+        for &i in near.iter() {
+            let i = i as usize;
+            let (f, c, ref r, t, center) = self.images[i];
+            let pc = transform(r, t, x);
+            let depth = pc[2];
+            if depth < d.min_depth || depth > max_depth {
+                continue;
+            }
+            // the ray from the camera to the point against the inward normal
+            let ray = unit(sub(x, center));
+            if -dot(ray, n) < self.cos_max {
+                continue;
+            }
+            let cam = &p.cameras[c as usize].intrinsics;
+            let Some(px) = cam.project(pc) else { continue };
+            let m = d.margin;
+            if px[0] < m || px[1] < m || px[0] > cam.width as f64 - m || px[1] > cam.height as f64 - m {
+                continue;
+            }
+            if rng.random::<f64>() >= strength * self.texture[i] {
+                continue;
+            }
+            seen.push((f, c, px));
+        }
+        if seen.len() < 2 {
+            return None;
+        }
+        for (_, c, px) in seen.iter_mut() {
+            let cam = &p.cameras[*c as usize].intrinsics;
+            *px = if rng.random::<f64>() < d.outliers {
+                [rng.random::<f64>() * cam.width as f64, rng.random::<f64>() * cam.height as f64]
+            } else {
+                [px[0] + self.noise.sample(rng), px[1] + self.noise.sample(rng)]
+            };
+        }
+        Some((x, seen))
+    }
+
+    /// Every candidate, each drawn from a seed of its own on the threads
+    /// the process may use: the same candidates at any thread count, in
+    /// order.
+    fn on_threads(&self, seed: u64) -> Vec<Option<([f64; 3], Vec<(u32, u32, [f64; 2])>)>> {
+        const CHUNK: usize = 4096;
+        let n = self.p.draws.candidates;
+        let chunks = n.div_ceil(CHUNK);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(chunks.max(1));
+        let mut parts: Vec<(usize, Vec<_>)> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads).map(|_| s.spawn(|| {
+                let mut near = Vec::new();
+                let mut done = Vec::new();
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= chunks {
+                        return done;
+                    }
+                    let part: Vec<_> = (k * CHUNK..((k + 1) * CHUNK).min(n))
+                        .map(|i| self.draw(&mut StdRng::seed_from_u64((seed << 40) ^ i as u64), &mut near))
+                        .collect();
+                    done.push((k, part));
+                }
+            })).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        parts.sort_unstable_by_key(|&(k, _)| k);
+        parts.into_iter().flat_map(|(_, part)| part).collect()
+    }
+}
+
 /// Generate the scene of `preset` from `seed`.
 pub fn generate(p: &Preset, seed: u64) -> Scene {
+    generate_with(p, seed, true)
+}
+
+/// [`generate`], trying only the images within reach of each point when
+/// `reach` (the same scene, sooner), or every image.
+fn generate_with(p: &Preset, seed: u64, reach: bool) -> Scene {
     let mut rng = StdRng::seed_from_u64(seed);
     let gauss = Normal::new(0.0, 1.0).unwrap();
     let truth_frames = frames(&p.layout, p.frames, &mut rng);
@@ -696,47 +1127,31 @@ pub fn generate(p: &Preset, seed: u64) -> Scene {
     let cos_max = d.max_angle.to_radians().cos();
     let noise = Normal::new(0.0, d.noise_px).unwrap();
     let texture: Vec<f64> = (0..images.len()).map(|_| rng.random::<f64>().powf(d.image_skew)).collect();
+    let city = p.layout.city.as_ref().map(|c| CitySurfaces::new(c, seed));
+    let reach = if reach {
+        let centres: Vec<(u32, [f64; 3])> = images.iter().map(|&(_, c, _, _, x)| (c, x)).collect();
+        Reach::new(&p.cameras, &centres, d.max_depth, d.margin)
+    } else {
+        None
+    };
+    let draws = Candidates { p, images: &images, texture: &texture, city: city.as_ref(), reach: reach.as_ref(), cos_max, noise };
     let mut points = Vec::new();
     let mut obs = Vec::new();
-    for _ in 0..d.candidates {
-        let (x, n) = surface_point(&p.layout, &mut rng);
-        let strength = d.detect * rng.random::<f64>().powf(d.point_skew);
-        let mut seen = Vec::new();
-        for (i, &(f, c, ref r, t, center)) in images.iter().enumerate() {
-            let pc = transform(r, t, x);
-            let depth = pc[2];
-            if depth < d.min_depth || depth > d.max_depth {
-                continue;
-            }
-            // the ray from the camera to the point against the inward normal
-            let ray = unit(sub(x, center));
-            if -dot(ray, n) < cos_max {
-                continue;
-            }
-            let cam = &p.cameras[c as usize].intrinsics;
-            let Some(px) = cam.project(pc) else { continue };
-            let m = d.margin;
-            if px[0] < m || px[1] < m || px[0] > cam.width as f64 - m || px[1] > cam.height as f64 - m {
-                continue;
-            }
-            if rng.random::<f64>() >= strength * texture[i] {
-                continue;
-            }
-            seen.push((f, c, px));
-        }
-        if seen.len() < 2 {
-            continue;
-        }
+    let mut keep = |x: [f64; 3], seen: Vec<(u32, u32, [f64; 2])>| {
         let id = points.len() as u32;
         points.push(x);
-        for (f, c, px) in seen {
-            let cam = &p.cameras[c as usize].intrinsics;
-            let px = if rng.random::<f64>() < d.outliers {
-                [rng.random::<f64>() * cam.width as f64, rng.random::<f64>() * cam.height as f64]
-            } else {
-                [px[0] + noise.sample(&mut rng), px[1] + noise.sample(&mut rng)]
-            };
-            obs.push(Obs { frame: f, camera: c, point: id, px });
+        obs.extend(seen.into_iter().map(|(frame, camera, px)| Obs { frame, camera, point: id, px }));
+    };
+    if p.point_seeds {
+        for (x, seen) in draws.on_threads(seed).into_iter().flatten() {
+            keep(x, seen);
+        }
+    } else {
+        let mut near = Vec::new();
+        for _ in 0..d.candidates {
+            if let Some((x, seen)) = draws.draw(&mut rng, &mut near) {
+                keep(x, seen);
+            }
         }
     }
 
@@ -906,6 +1321,13 @@ pub struct Stats {
     pub reprojection_mean: f64,
     pub depth_median: f64,
     pub spacing_median: f64,
+    /// The observer pairs in millions, and their share in tracks longer
+    /// than 100.
+    pub pairs: f64,
+    pub pairs_long: f64,
+    /// The image pairs that share a point, in millions (NaN past the
+    /// co-visibility's limit).
+    pub image_pairs: f64,
 }
 
 pub fn stats(scene: &Scene) -> Stats {
@@ -932,12 +1354,19 @@ pub fn stats(scene: &Scene) -> Stats {
         }
     }
     let mut lens: Vec<f64> = tracks.iter().map(|t| t.len() as f64).collect();
+    // the observer pairs, and those in tracks longer than 100
+    let pairs = lens.iter().fold((0.0, 0.0), |(all, long), &n| {
+        let p = n * (n + 1.0) / 2.0;
+        (all + p, if n > 100.0 { long + p } else { long })
+    });
     lens.sort_by(|a, b| a.total_cmp(b));
     let mut pi: Vec<f64> = per_image.iter().map(|&n| n as f64).collect();
     pi.sort_by(|a, b| a.total_cmp(b));
     depth.sort_by(|a, b| a.total_cmp(b));
-    // co-visibility: images sharing at least 15 points with an image
-    let covis: Vec<usize> = if n_img <= 4000 {
+    // co-visibility: images sharing at least 15 points with an image, in a
+    // dense count of n_img^2 entries (144 MB at the limit)
+    let mut image_pairs = f64::NAN;
+    let covis: Vec<usize> = if n_img <= 6000 {
         let mut shared = vec![0u32; n_img * n_img];
         for t in &tracks {
             for &a in t {
@@ -948,6 +1377,8 @@ pub fn stats(scene: &Scene) -> Stats {
                 }
             }
         }
+        let any: usize = shared.iter().filter(|&&n| n > 0).count();
+        image_pairs = any as f64 / 2.0 / 1e6;
         (0..n_img).map(|a| shared[a * n_img..(a + 1) * n_img].iter().filter(|&&n| n >= 15).count()).collect()
     } else {
         Vec::new()
@@ -976,14 +1407,22 @@ pub fn stats(scene: &Scene) -> Stats {
         reprojection_mean: errs.iter().sum::<f64>() / errs.len().max(1) as f64,
         depth_median: percentile(&depth, 50.0),
         spacing_median: percentile(&nearest, 50.0),
+        pairs: pairs.0 / 1e6,
+        pairs_long: pairs.1 / pairs.0.max(1.0),
+        image_pairs,
     }
 }
 
 impl Stats {
     /// The statistics, against the targets when the preset has them.
     pub fn report(&self, targets: Option<&Targets>) -> String {
+        // a target of NaN is not measured
         let t = |f: &dyn Fn(&Targets) -> f64| match targets {
-            Some(tg) => format!(" (target {})", fmt_num(f(tg))),
+            Some(tg) if !f(tg).is_nan() => format!(" (target {})", fmt_num(f(tg))),
+            _ => String::new(),
+        };
+        let pair_target = |f: &dyn Fn(&PairTargets) -> f64| match targets.and_then(|tg| tg.pairs) {
+            Some(p) => format!(" (target {})", fmt_num(f(&p))),
             None => String::new(),
         };
         let mut s = String::new();
@@ -998,6 +1437,9 @@ impl Stats {
             self.track_median, t(&|tg| tg.track_median),
             self.track_p90, self.track_p99, t(&|tg| tg.track_p99),
             self.track_max, self.track_two);
+        s += &format!("  observer pairs: {:.1} M{}; share in tracks over 100 {:.2}{}\n",
+            self.pairs, pair_target(&|p| p.observer_pairs), self.pairs_long, pair_target(&|p| p.long_share));
+        s += &format!("  image pairs sharing a point: {:.2} M{}\n", self.image_pairs, pair_target(&|p| p.image_pairs));
         s += &format!("  co-visible images (>= 15 shared points): mean {:.1}{} max {}\n",
             self.covis_mean, t(&|tg| tg.covis_mean), self.covis_max);
         s += &format!("  reprojection error of the truth: mean {:.3} px; depth median {:.2} m{}; frame spacing median {:.3} m (depth / spacing {:.0})",
@@ -1042,6 +1484,125 @@ mod tests {
         assert_eq!(s.start.frames[0].t, s.truth.frames[0].t);
         assert_eq!(s.start.frames[1].t[s.held_axis], s.truth.frames[1].t[s.held_axis]);
         assert_ne!(s.start.frames[1].q, s.truth.frames[1].q);
+    }
+
+    /// Trying only the images within reach gives the scene trying every
+    /// image gives, in every preset (the far points' wider reach too).
+    #[test]
+    fn the_images_within_reach_observe_what_every_image_does() {
+        for mut p in presets() {
+            p.draws.candidates = 3000;
+            if p.name == "small-city" {
+                p.draws.far_share = 0.2;
+            }
+            let a = generate_with(&p, 4, true);
+            let b = generate_with(&p, 4, false);
+            assert!(a.obs.len() > 1000, "{}: {} observations", p.name, a.obs.len());
+            assert_eq!(a.obs.len(), b.obs.len(), "{}", p.name);
+            assert!(a.obs.iter().zip(&b.obs).all(|(x, y)| x.px == y.px && x.point == y.point && x.frame == y.frame),
+                "{}", p.name);
+        }
+    }
+
+    /// A preset of point seeds, drawn on threads, gives the same scene from
+    /// the same seed, and another from another seed.
+    #[test]
+    fn point_seeds_give_the_same_scene_from_a_seed() {
+        let mut p = preset("small-city");
+        assert!(p.point_seeds);
+        p.draws.candidates = 20_000;
+        let a = generate(&p, 3);
+        let b = generate(&p, 3);
+        let c = generate(&p, 4);
+        assert_eq!(a.obs.len(), b.obs.len());
+        assert!(a.obs.iter().zip(&b.obs).all(|(x, y)| x.px == y.px && x.point == y.point && x.frame == y.frame));
+        assert_ne!(a.obs.len(), c.obs.len());
+    }
+
+    /// A city's frames are on its streets, and its points on its facades or
+    /// streets.
+    #[test]
+    fn a_city_scene_lies_on_its_streets_and_facades() {
+        let mut p = preset("small-city");
+        p.draws.candidates = 3000;
+        let c = p.layout.city.clone().unwrap();
+        let s = generate(&p, 2);
+        for f in &s.truth.frames {
+            let x = f.center();
+            assert!(!c.in_block(x[0], x[1]), "frame at {x:?} inside a block");
+        }
+        let e = c.extent();
+        for x in &s.truth.points {
+            assert!(x[0] >= 0.0 && x[1] >= 0.0 && x[0] <= e[0] && x[1] <= e[1], "{x:?} outside the city");
+            if x[2] == 0.0 {
+                assert!(!c.in_block(x[0], x[1]), "street point {x:?} inside a block");
+            } else {
+                // on a facade: on a block's edge or the city's, below the
+                // highest block
+                let near = |v: f64, i: usize| v == 0.0 || v == e[i] || (0..c.blocks[i]).any(|b| {
+                    let lo = c.street + b as f64 * c.pitch()[i];
+                    (v - lo).abs() < 1e-9 || (v - lo - c.block[i]).abs() < 1e-9
+                });
+                assert!(near(x[0], 0) || near(x[1], 1), "{x:?} on no facade");
+                assert!(x[2] <= c.heights[1], "{x:?} above every block");
+            }
+        }
+    }
+
+    /// The route visits every street once: one block's city has 7
+    /// waypoints, no two in a row the same.
+    #[test]
+    fn a_city_route_runs_along_every_street() {
+        let c = City { blocks: [1, 1], block: [10.0, 10.0], street: 2.0, heights: [3.0, 3.0], ground_share: 0.0 };
+        let r = c.route();
+        assert_eq!(r.len(), 7, "{r:?}");
+        assert!(r.windows(2).all(|w| w[0] != w[1]), "{r:?}");
+        // on the centre lines: x or y at 1 or 13
+        assert!(r.iter().all(|w| [w[0], w[1]].iter().any(|v| *v == 1.0 || *v == 13.0)), "{r:?}");
+    }
+
+    /// The pair statistics count what the observations hold: n (n + 1) / 2
+    /// observer pairs a point of n, and each image pair sharing a point
+    /// once.
+    #[test]
+    fn the_pair_statistics_count_the_observations() {
+        for name in ["dslr", "rig4"] {
+            let mut p = preset(name);
+            p.draws.candidates = 3000;
+            let s = generate(&p, 5);
+            let mut tracks: std::collections::HashMap<u32, Vec<(u32, u32)>> = Default::default();
+            for o in &s.obs {
+                tracks.entry(o.point).or_default().push((o.frame, o.camera));
+            }
+            let (mut pairs, mut long) = (0.0, 0.0);
+            let mut image_pairs = std::collections::HashSet::new();
+            for t in tracks.values() {
+                let n = t.len() as f64;
+                pairs += n * (n + 1.0) / 2.0;
+                if t.len() > 100 {
+                    long += n * (n + 1.0) / 2.0;
+                }
+                for a in t {
+                    for b in t {
+                        if a < b {
+                            image_pairs.insert((*a, *b));
+                        }
+                    }
+                }
+            }
+            let st = stats(&s);
+            assert!((st.pairs - pairs / 1e6).abs() < 1e-12, "{name}: {} against {}", st.pairs, pairs / 1e6);
+            assert!((st.pairs_long - long / pairs).abs() < 1e-12, "{name}");
+            assert_eq!((st.image_pairs * 1e6).round() as usize, image_pairs.len(), "{name}");
+        }
+    }
+
+    /// The optional presets run only when named.
+    #[test]
+    fn the_optional_presets_are_not_in_the_default_set() {
+        assert!(default_presets().iter().all(|p| !p.optional));
+        assert!(default_presets().len() < presets().len());
+        assert!(preset("small-city").optional);
     }
 
     /// quat_of inverts quat_matrix.

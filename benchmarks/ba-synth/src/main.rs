@@ -10,14 +10,15 @@ use std::rc::Rc;
 use ba_synth_bench::runner::{capped, cg_options, label_of, routes, Problem, Route};
 use ba_synth_bench::{io, model, scene};
 
-/// The presets of the run: BA_PRESET (comma-separated names), every one when
-/// unset; with BA_OUTLIERS (a share of the observations replaced by uniform
-/// pixels) and BA_LOSS (`none`, or `cauchy`, `soft_l1` or `huber` with the
-/// scale in pixels: `cauchy:2`) applied to each.
+/// The presets of the run: BA_PRESET (comma-separated names), every one but
+/// the optional ones when unset; with BA_OUTLIERS (a share of the
+/// observations replaced by uniform pixels) and BA_LOSS (`none`, or
+/// `cauchy`, `soft_l1` or `huber` with the scale in pixels: `cauchy:2`)
+/// applied to each.
 fn selected() -> Vec<scene::Preset> {
     let mut presets = match std::env::var("BA_PRESET") {
         Ok(v) => v.split(',').map(|n| scene::preset(n.trim())).collect(),
-        Err(_) => scene::presets(),
+        Err(_) => scene::default_presets(),
     };
     let outliers: Option<f64> = bench_harness::env::parsed("BA_OUTLIERS", "a share of the observations");
     let loss = std::env::var("BA_LOSS").ok().map(|v| parse_loss(&v).unwrap_or_else(|why| {
@@ -202,7 +203,6 @@ fn main() {
     if mem_pass() {
         return;
     }
-    let want = bench_harness::env::wants;
     bench_harness::env::note_filtered();
     let rounds = bench_harness::env::rounds(3);
     let presets = selected();
@@ -226,8 +226,19 @@ fn main() {
         let initial = scene::reference_cost(&s, &s.start);
         println!("initial reference cost: {initial:.6e}, at the truth {:.6e}", scene::reference_cost(&s, &s.truth));
 
+        // the preset's rows when BENCH_SYSTEMS is unset
+        let filter = bench_harness::env::systems().or_else(|| preset.rows.map(str::to_string));
+        if bench_harness::env::systems().is_none() {
+            if let Some(rows) = preset.rows {
+                println!("rows: {rows} (the preset's; BENCH_SYSTEMS overrides)");
+            }
+        }
+        let want = |label: &str| bench_harness::env::wants_in(filter.as_deref(), label);
+        let ceres_rows = ceres_ok
+            && ceres_linsolvers(preset).iter().any(|l| want(&bench_harness::ceres::label(l)));
+
         let problem = std::env::temp_dir().join(format!("ba_synth_{}.bin", preset.name));
-        if ceres_ok {
+        if ceres_rows {
             io::write_problem(&s, &problem).unwrap_or_else(|e| panic!("cannot write {}: {e}", problem.display()));
         }
 
@@ -248,7 +259,7 @@ fn main() {
                 };
                 t.record_result(&label, row);
             }
-            if ceres_ok {
+            if ceres_rows {
                 for linsolver in ceres_linsolvers(preset) {
                     let label = bench_harness::ceres::label(linsolver);
                     if !want(&label) {

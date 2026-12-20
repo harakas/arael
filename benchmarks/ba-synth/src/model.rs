@@ -307,7 +307,7 @@ mod tests {
     /// the objective every system is scored by.
     #[test]
     fn the_model_cost_is_the_reference_cost() {
-        for name in ["dslr", "rig4", "stereo-pinhole", "stereo-fisheye", "dslr-fisheye"] {
+        for name in ["dslr", "rig4", "stereo-pinhole", "stereo-fisheye", "dslr-fisheye", "small-city"] {
             for loss in [0u32, 1] {
                 let mut p = scene::preset(name);
                 p.draws.candidates = 2000;
