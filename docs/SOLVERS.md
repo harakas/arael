@@ -1109,12 +1109,18 @@ How much of the solve runs on the GPU depends on the model:
   `with_gpu_assembly(false)`, and for an f64 root on a GPU without f64
   (Metal).
 
-The device assembly can split long lists of contributions to a few
-entities across thread blocks, on every GPU. For example, hundreds of images can share the
-same camera parameters. A second pass sums the partial results into
-the gradient and Hessian. The passes reuse up to 1 MiB of temporary
-device storage per assembly. The order of floating-point additions
-can change.
+The device assembly splits the lists of contributions to a few
+entities across thread blocks when one warp per entity would leave the
+GPU idle, on every GPU. For example, hundreds of images can share the
+same camera parameters, and a local bundle adjustment has a few dozen
+images of hundreds of points each. A second pass sums the partial
+results into the gradient and Hessian. The passes reuse up to 1 MiB of
+temporary device storage per assembly. The order of floating-point
+additions can change.
+
+The same holds for the tiles of the reduced system: a tile whose block
+would keep the launch waiting is formed in parts, a block each, and a
+second pass adds them (`GpuSchurParams::part_pairs`).
 
 When the GPU assembles and reduces a Schur system, the transformed
 coupling blocks (W) reuse the assembly's derivative records. The GPU

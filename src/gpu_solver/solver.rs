@@ -385,6 +385,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.schur.as_ref().map_or((0, 0), |s| s.cut_tiles())
     }
 
+    fn part_size(&self) -> u32 {
+        self.schur.as_ref().map_or(0, |s| s.part_size())
+    }
+
     fn tile_order(&self) -> Option<arael_gpu::TileOrder> {
         self.schur.as_ref().and_then(|s| s.tile_order())
     }
@@ -453,6 +457,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
 
     fn has_route(&self) -> bool {
         self.route.is_some()
+    }
+
+    fn split_sides(&self) -> (usize, usize) {
+        self.route.as_ref().map_or((0, 0), |r| r.asm.split_sides())
     }
 
     fn route_live(&self) -> bool {

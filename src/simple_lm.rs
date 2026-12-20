@@ -8179,6 +8179,10 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                             layout.as_secs_f64() * 1e3,
                             self.setup_lap().as_secs_f64() * 1e3
                         );
+                        let (sides, parts) = self.gpu.solver.as_ref().map_or((0, 0), |g| g.split_sides());
+                        if sides > 0 {
+                            info!("gpu: {sides} constraint sides sum in up to {parts} parts (a warp per entity would leave the device idle)");
+                        }
                     }
                     matrix.h = None;
                     self.positions = None;
@@ -10076,8 +10080,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         if vb && self.gpu.reduces() {
             info!("gpu: the reduction's plan {:.1} ms", ms(planned));
             #[cfg(feature = "gpu")]
-            if let Some((tiles, parts)) = self.gpu.solver.as_ref().map(|g| g.cut_tiles()).filter(|c| c.0 > 0) {
-                info!("gpu: {tiles} tiles of the reduced system are formed in {parts} parts (more pairs than a block takes)");
+            if let Some(((tiles, parts), size)) = self.gpu.solver.as_ref().map(|g| (g.cut_tiles(), g.part_size())).filter(|c| c.0.0 > 0) {
+                info!("gpu: {tiles} tiles of the reduced system are formed in {parts} parts of at most {size} pairs");
             }
             #[cfg(feature = "gpu")]
             match self.gpu.solver.as_ref().and_then(|g| g.tile_order()) {

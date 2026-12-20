@@ -1991,8 +1991,9 @@ fn many_observations_fixed_intrinsics_scene<T: Float>() -> Parts<T> {
 
 /// [`many_observations_scene`] with only the cameras' rotations live: 9 of
 /// the camera's 54 entries, from its middle, so the cameras' sums take a
-/// warp per camera and chunk of entries (`reduce_entity_warp`), the second
-/// chunk holding one entry.
+/// warp per camera and chunk of entries (`reduce_entity_warp`, split where
+/// those warps leave the device idle; `device_check` runs both), the
+/// second chunk holding one entry.
 fn many_observations_rotations_scene<T: Float>() -> Parts<T> {
     let (mut cameras, points, observations) = many_observations_scene::<T>();
     for c in cameras.iter_mut() {
@@ -2049,6 +2050,22 @@ fn cameras_of_many_observations_and_live_rotations_only_assemble_on_the_device_a
 
 /// Nine live entries, a fixed camera and enough repeated observations
 /// to require several warps per chunk.
+/// [`many_observations_rotations_scene`] with fewer points: fewer than
+/// `HEAVY_SIDE` observations a camera, so the cameras' sums take a thread
+/// per camera and live entry on every device, with no split.
+fn few_observations_rotations_scene<T: Float>() -> Parts<T> {
+    let (mut cameras, points, observations) = consistent_scene_of::<T>(6, 100, 17);
+    for c in cameras.iter_mut() {
+        c.t.optimize = false;
+        c.intr.optimize = false;
+    }
+    assert!(observations.len() < arael::__gpu::HEAVY_SIDE * cameras.len(), "{} observations", observations.len());
+    (cameras, points, observations)
+}
+
+/// [`many_observations_rotations_scene`] with each observation twelve
+/// times: 12 warps of thousands of observations, whose sums split on
+/// every device.
 fn shared_cameras<T: Float>() -> Parts<T> {
     let (cameras, points, mut observations) = many_observations_rotations_scene::<T>();
     let n = observations.len();
@@ -2138,8 +2155,9 @@ fn shared_camera_stripes_assemble_like_the_host() {
     cameras_of_many_observations_assemble(shared_cameras::<f32>, shared_cameras::<f64>, "striped camera sums");
 }
 
-/// Rebuilding the same model on either side of the split threshold
-/// must not replay a graph referencing a previous layout's partials.
+/// Rebuilding the same model with its cameras' sums split, then not
+/// (fewer observations a camera), then split must not replay a graph
+/// referencing a previous layout's partials.
 #[test]
 fn shared_camera_graphs_survive_changes_to_the_observation_lists() {
     use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
@@ -2147,7 +2165,7 @@ fn shared_camera_graphs_survive_changes_to_the_observation_lists() {
         let mut session = LmSession::new(SparseFaer::<f64>::from_options(&options(Some(&d), true)));
         let cfg = LmConfig::<f64> { max_iters: 4, ..Default::default() };
         for split in [true, false, true] {
-            let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
+            let (cameras, points, observations) = if split { shared_cameras() } else { few_observations_rotations_scene() };
             let mut scene = Scene { cameras, points, observations };
             let mut cpu = scene.clone();
             let host = cpu.solve_with(&mut SparseFaer::from_options(&options(None, true)), &cfg).unwrap();
@@ -2171,7 +2189,7 @@ fn f32_shared_camera_graphs_survive_changes_to_the_observation_lists() {
         let mut session = LmSession::new(SparseFaer::<f32>::from_options(&options(Some(&d), true)));
         let cfg = LmConfig::<f32> { max_iters: 4, ..Default::default() };
         for split in [true, false, true] {
-            let (cameras, points, observations) = if split { shared_cameras() } else { many_observations_rotations_scene() };
+            let (cameras, points, observations) = if split { shared_cameras() } else { few_observations_rotations_scene() };
             let mut scene = SceneF { cameras, points, observations };
             let mut fresh = scene.clone();
             let reference = fresh.solve_with(&mut SparseFaer::from_options(&options(Some(&d), true)), &cfg).unwrap();

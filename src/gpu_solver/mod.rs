@@ -91,6 +91,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// their parts in all (`GpuSchur::cut_tiles`); zeros without a
     /// reduction.
     fn cut_tiles(&self) -> (u32, u32);
+    /// The most pairs a tile of the reduced system is formed from by one
+    /// block (`GpuSchur::part_size`); 0 without a reduction.
+    fn part_size(&self) -> u32;
     /// The order the reduction's blocks take the reduced system's tiles in
     /// (`GpuSchur::tile_order`); `None` without a reduction, and with one
     /// unit a block.
@@ -112,6 +115,9 @@ pub(crate) trait GpuSolver<T>: Send {
     ) -> Result<(), GpuError>;
     /// Whether the route is built.
     fn has_route(&self) -> bool;
+    /// The route's constraint sides that sum in parts and the most parts a
+    /// side takes (`DeviceAssembly::split_sides`); zeros without a route.
+    fn split_sides(&self) -> (usize, usize);
     /// Whether the device holds the last compute's H and gradient.
     fn route_live(&self) -> bool;
     /// The model's data on the device predates this solve: the solve's

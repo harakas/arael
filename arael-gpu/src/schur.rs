@@ -41,7 +41,7 @@ use arael_faer::schur::{SchurReal, SchurSymbolic};
 
 use crate::plan::SparseIndex;
 use crate::supernodal::GpuFactor;
-use crate::{Arg, Device, GpuError, Lane, Launch, Layout, Scope, Section, Values, WIDE, Wide, define_u32s};
+use crate::{Arg, Device, GpuError, Lane, Launch, Layout, Scope, Section, THREADS_AT_ONCE, Values, WIDE, Wide, define_u32s};
 
 /// No kept-kept tile behind a tile of S.
 const NONE: u32 = u32::MAX;
@@ -238,17 +238,22 @@ pub enum TileOrder {
 /// a default `tile_groups`; a value set here that does not fit makes the
 /// constructor return [`GpuError::Limit`].
 ///
-/// A tile of more than [`part_pairs`](GpuSchurParams::part_pairs) pairs is
-/// cut into parts, a block each, formed beside the other tiles and added
-/// by a kernel of their own: the tile of two cameras that share their
-/// intrinsics has a pair for every point both see, and one block would
-/// keep the whole launch waiting for it.
+/// A tile of many pairs is cut into parts, a block each, formed beside the
+/// other tiles and added by a kernel of their own: the tile of two cameras
+/// that share their intrinsics has a pair for every point both see, and one
+/// block would keep the whole launch waiting for it. A tile is cut when its
+/// block would take more than half again the launch's balanced share of
+/// time (its blocks' time over the blocks the device runs at once), into
+/// parts of at most that many pairs, between
+/// [`min_part_pairs`](GpuSchurParams::min_part_pairs) and
+/// [`part_pairs`](GpuSchurParams::part_pairs) ([`GpuSchur::part_size`]): a
+/// small reduction, one that does not fill the device, cuts its tiles finer.
 ///
 /// ```
 /// use arael_gpu::GpuSchurParams;
 /// // one lane group per unit, the rest as the device has it
 /// let params = GpuSchurParams { tile_groups: Some(1), ..Default::default() };
-/// assert_eq!((params.split_pairs, params.part_pairs), (128, 4096));
+/// assert_eq!((params.split_pairs, params.min_part_pairs, params.part_pairs), (128, 128, 4096));
 /// ```
 ///
 /// [`Arch::warp`]: crate::Arch::warp
@@ -268,9 +273,15 @@ pub struct GpuSchurParams {
     /// The most pairs a tile may have and be formed by one block. A tile
     /// with more is cut into parts of about equal size, at most this many
     /// pairs each: a block a part, run beside the other tiles' blocks, and
-    /// a kernel of its own adds the parts' sums in their order. 0 cuts no
-    /// tile. Default 4096.
+    /// a kernel of its own adds the parts' sums in their order. A reduction
+    /// whose balanced share of time is shorter cuts at fewer pairs, down to
+    /// [`min_part_pairs`](Self::min_part_pairs) ([`GpuSchur::part_size`]).
+    /// 0 cuts no tile. Default 4096.
     pub part_pairs: u32,
+    /// The fewest pairs a small reduction cuts its tiles at
+    /// ([`part_pairs`](Self::part_pairs)); at or above `part_pairs` the
+    /// cut is `part_pairs` on every reduction. Default 128.
+    pub min_part_pairs: u32,
     /// The order the blocks take the tiles in, with several units a block.
     /// `None` (the default) takes the device's ([`Self::tile_order_on`]).
     pub tile_order: Option<TileOrder>,
@@ -359,7 +370,7 @@ impl GpuSchurParams {
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, tile_order: None, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
     }
 }
 
@@ -1085,9 +1096,10 @@ pub struct GpuSchur<D: Device> {
     tile_blocks: u32,
     tile_shared: u32,
     tile_order: TileOrder,
-    /// The parts of the tiles cut ([`GpuSchurParams::part_pairs`]) and
-    /// those tiles, with their tables' byte offsets in `ints`
-    /// ([`PT_REC`] and [`PC_REC`] words a record).
+    /// The most pairs a part of a cut tile takes ([`part_size`]), the
+    /// parts of the tiles cut and those tiles, with their tables' byte
+    /// offsets in `ints` ([`PT_REC`] and [`PC_REC`] words a record).
+    part_size: u32,
     parts: u32,
     cut_tiles: u32,
     parts_at: usize,
@@ -1211,11 +1223,12 @@ impl<D: Device> GpuSchur<D> {
             defines(&p, lanes, tile_warps, tile_groups)
         );
         let mut words = p.words;
-        let cut = tile_parts(&words, p.nt as usize, params.part_pairs)?;
         // the blocks of the tile kernel the device runs at once
-        let at_once = dev.arch().multiprocessors.max(1) * (TILE_THREADS_AT_ONCE / (lanes * tile_warps)).max(1);
+        let at_once = dev.arch().multiprocessors.max(1) * (THREADS_AT_ONCE / (lanes * tile_warps)).max(1);
+        let part_size = part_size(&words, p.nt as usize, tile_warps, params.split_pairs, at_once, params.min_part_pairs, params.part_pairs);
+        let cut = tile_parts(&words, p.nt as usize, part_size)?;
         let tile_order = params.tile_order_on(dev.arch());
-        let blocks = tile_blocks(&words, p.nt as usize, p.nk as usize, tile_warps as usize, params.split_pairs, params.part_pairs, tile_order, at_once);
+        let blocks = tile_blocks(&words, p.nt as usize, p.nk as usize, tile_warps as usize, params.split_pairs, part_size, tile_order, at_once);
         let tile_blocks = (blocks.len() / (tile_warps as usize + 1)) as u32;
         // the tile blocks, a word holding 1, the kept blocks' tile lists
         // and the cut tiles' tables follow the plan's words, each from a
@@ -1392,6 +1405,7 @@ impl<D: Device> GpuSchur<D> {
             tile_blocks,
             tile_shared,
             tile_order,
+            part_size,
             parts: (cut.parts.len() / PT_REC) as u32,
             cut_tiles: (cut.tiles.len() / PC_REC) as u32,
             parts_at,
@@ -1432,10 +1446,17 @@ impl<D: Device> GpuSchur<D> {
         (self.tile_warps > 1).then_some(self.tile_order)
     }
 
-    /// The tiles of S formed by parts ([`GpuSchurParams::part_pairs`]) and
-    /// their parts in all; zeros when no tile has that many pairs.
+    /// The tiles of S formed by parts ([`Self::part_size`]) and their parts
+    /// in all; zeros when no tile has that many pairs.
     pub fn cut_tiles(&self) -> (u32, u32) {
         (self.cut_tiles, self.parts)
+    }
+
+    /// The most pairs a tile of S is formed from by one block: a tile of
+    /// more is cut into parts of at most this many
+    /// ([`GpuSchurParams::part_pairs`]); 0 cuts none.
+    pub fn part_size(&self) -> u32 {
+        self.part_size
     }
 
     /// The device the reduction runs on; its factor runs there too.
@@ -2044,6 +2065,54 @@ fn is_cut(pairs: u32, part_pairs: u32) -> bool {
     part_pairs != 0 && pairs > part_pairs
 }
 
+/// The most pairs a tile of the plan's `nt` tiles (`words`) is formed from
+/// by one block of `k_schur_tiles` ([`GpuSchurParams::part_pairs`]): half
+/// again the launch's balanced share of time, at least `least` and at most
+/// `most`; 0 (no tile cut) when `most` is 0.
+///
+/// The share is the blocks' time in all over the `at_once` blocks the
+/// device runs at once, in pairs a block of `units` units sums in that
+/// time. A tile of more than `split_pairs` pairs takes a block alone, its
+/// pairs over the units; the others share blocks, `units` to a block, a
+/// block their largest tile's pairs, taken here by pair count, most first.
+/// A tile longer than the share keeps the launch waiting for it; within
+/// half again of it, its parts cost more than they save.
+///
+/// ```ignore
+/// // one tile of 600 pairs and 4 of 8, on 4 units a block, 2 at once:
+/// // 150 + 8 steps, a share of 79 steps or 316 pairs, cut at 474
+/// assert_eq!(part_size(&words, 5, 4, 128, 2, 1, 4096), 474);
+/// ```
+fn part_size(words: &[u32], nt: usize, units: u32, split_pairs: u32, at_once: u32, least: u32, most: u32) -> u32 {
+    if most == 0 {
+        return 0;
+    }
+    let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
+    let units = units.max(1) as u64;
+    // the steps of the tiles alone on a block, and the others by pairs
+    let mut steps = 0u64;
+    let mut shared = vec![0u64; split_pairs as usize + 1];
+    for w in ptr.windows(2) {
+        let pairs = (w[1] - w[0]) as u64;
+        if units == 1 {
+            steps += pairs;
+        } else if pairs > split_pairs as u64 {
+            steps += pairs.div_ceil(units);
+        } else {
+            shared[pairs as usize] += 1;
+        }
+    }
+    // most pairs first: a block starts at every multiple of `units` and
+    // takes its first tile's time
+    let mut at = 0u64;
+    for (pairs, &n) in shared.iter().enumerate().rev() {
+        steps += pairs as u64 * ((at + n).div_ceil(units) - at.div_ceil(units));
+        at += n;
+    }
+    let share = steps.div_ceil(at_once.max(1) as u64) * units;
+    (share * 3 / 2).max(least as u64).min(most as u64) as u32
+}
+
 /// The tables of the tiles cut into parts ([`tile_parts`]).
 #[derive(Default)]
 struct CutTiles {
@@ -2090,12 +2159,6 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
     }
     Ok(cut)
 }
-
-/// The threads of `k_schur_tiles` a multiprocessor
-/// ([`Arch::multiprocessors`](crate::Arch)) is taken to run at once, an
-/// NVIDIA multiprocessor's: the blocks the device runs at once follow from
-/// it ([`long_blocks_first`]).
-const TILE_THREADS_AT_ONCE: u32 = 1536;
 
 /// The part of a launch's time a block may take at the launch's end with
 /// nothing after it, as a divisor ([`long_blocks_first`]).
@@ -2621,6 +2684,43 @@ mod tests {
         assert!(es < 1e-13, "{wide:?}: S from f32 values, err/max {es} against the wide inputs'");
     }
 
+    /// The cut is half again the launch's balanced share of time: a tile
+    /// alone on a block takes its pairs over the units, tiles sharing a
+    /// block their largest's pairs; the share is in pairs of a whole block,
+    /// between the least and the most; 0 most cuts none.
+    #[test]
+    fn part_size_is_half_again_the_balanced_share() {
+        // a plan's words holding only the tiles' pair pointers
+        let words_of = |pairs: &[u32]| {
+            let mut words = vec![0u32; ST_PAIR_PTR + 1];
+            words[ST_PAIR_PTR] = words.len() as u32;
+            words.push(0);
+            for &n in pairs {
+                words.push(words.last().unwrap() + n);
+            }
+            words
+        };
+        let size = |pairs: &[u32], units: u32, at_once: u32, least: u32, most: u32| part_size(&words_of(pairs), pairs.len(), units, 128, at_once, least, most);
+        // one tile of 600 pairs alone (150 steps), four of 8 on a block (8
+        // steps): 79 steps a block at 2 at once, 316 pairs, cut at 474
+        assert_eq!(size(&[600, 8, 8, 8, 8], 4, 2, 1, 4096), 474);
+        // the tiles that share blocks, by pair count: 128 | 100 100 1 and
+        // 1 1, so 128 + 1 steps
+        assert_eq!(size(&[1, 100, 128, 1, 100, 1], 4, 1, 1, 4096), 129 * 4 * 3 / 2);
+        // a unit a block: a tile's pairs are its steps
+        assert_eq!(size(&[10, 20, 30], 1, 2, 1, 4096), 45);
+        // a small reduction on a large device: the least
+        assert_eq!(size(&[600, 8, 8, 8, 8], 4, 1536, 128, 4096), 128);
+        // a large one: the most
+        let large = vec![1000; 100_000];
+        assert_eq!(size(&large, 4, 1536, 128, 4096), 4096);
+        // between: 3000 tiles of 250 steps over 1536 blocks, 489 steps
+        assert_eq!(size(&large[..3000], 4, 1536, 128, 4096), 489 * 4 * 3 / 2);
+        // a least above the most takes the most; no most, no cut
+        assert_eq!(size(&[600, 8, 8, 8, 8], 4, 1536, 512, 300), 300);
+        assert_eq!(size(&large, 4, 1536, 128, 0), 0);
+    }
+
     /// The tiles of more than `part_pairs` pairs are cut into parts: a cut
     /// tile's parts cover its pairs once and in order, none of more than
     /// `part_pairs` pairs and no two of sizes more than one apart, their
@@ -2814,7 +2914,7 @@ mod tests {
         for wide in wides(&*dev) {
             for (warps, groups) in [(None, None), (Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(1))] {
                 let with = |part_pairs: u32| {
-                    let params = GpuSchurParams { part_pairs, tile_warps: warps, tile_groups: groups, ..Default::default() };
+                    let params = GpuSchurParams { part_pairs, min_part_pairs: part_pairs, tile_warps: warps, tile_groups: groups, ..Default::default() };
                     GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap()
                 };
                 let mut whole = with(0);
@@ -2870,7 +2970,7 @@ mod tests {
         schur_reduce(&sym, &h64, &r64, &mut SchurContext::new(), &mut s_exact, &mut rhs_exact).unwrap();
         for values in wides(&*dev).into_iter().flat_map(|w| [Values::from(w), Values::f32(w)]) {
             for (part_pairs, groups) in [(1, 1), (3, 2), (50, 1), (50, 2)] {
-                let params = GpuSchurParams { f32_reduction: true, part_pairs, tile_groups: Some(groups), ..Default::default() };
+                let params = GpuSchurParams { f32_reduction: true, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), ..Default::default() };
                 let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), values, &params).unwrap();
                 assert!(g.parts > 0, "a cut tile in the fixture");
                 g.reduce(&h32, &r32).unwrap();

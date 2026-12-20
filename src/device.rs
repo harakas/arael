@@ -871,8 +871,8 @@ impl Layout {
 /// the sum of its cost parts, the cost alone, and the sums of its records
 /// per side (a thread per live entry; for entities of many instances,
 /// [`HEAVY_SIDE`], a block per entity, or a warp per entity and chunk of
-/// live entries where [`warp_chunks_pay`], split over more warps for a few
-/// long lists) and per pair's cross tiles (a
+/// live entries where [`warp_chunks_pay`], split over more warps where
+/// those leave the device idle) and per pair's cross tiles (a
 /// thread per slot and chunk of live entries; for cross slots of many
 /// instances a warp per slot and chunk).
 struct ConstraintKernels<K> {
@@ -991,13 +991,16 @@ pub struct AssemblyForms {
     pub cross_chunk: Option<usize>,
     /// The sums of sides of many instances a slot ([`heavy_sums_on`]).
     pub heavy: Option<HeavySums>,
+    /// The warps the device is taken to run at once, which a split side
+    /// fills ([`side_sum`]); 0 splits no side.
+    pub warps_at_once: Option<usize>,
 }
 
 /// The minimum average number of instances per slot for parallel sums
 /// within a slot. A constraint side uses a block per entity (sized by the
 /// device's [`HeavySums`]) or, where [`warp_chunks_pay`], a warp per entity
-/// and chunk of live entries. Long lists split across several warps per
-/// chunk.
+/// and chunk of live entries, split across several warps per chunk where
+/// those warps leave the device idle.
 /// A pair of sides uses the same threshold for its cross tiles, with
 /// one warp per cross slot and chunk of live entries.
 pub const HEAVY_SIDE: usize = 64;
@@ -1016,15 +1019,17 @@ enum SideSum {
 
 /// How a side of `instances` over `slots` entity slots, its entity of
 /// `entries` tile and gradient entries, `live` of them listed, sums on a
-/// device of `heavy` sums.
+/// device of `heavy` sums that runs `at_once` warps at once.
 ///
-/// Split only a long list on a side whose ordinary warp launch has at
-/// most eight blocks, on every device: one camera shared by the images of
-/// a bundle adjustment otherwise leaves a warp per chunk to read every
-/// observation. Aim for 256 instances per stripe. Limiting the total to
-/// 16,384 warps bounds scratch at 1 MiB (eight doubles per warp), and both
-/// launches and their scratch indices fit in u32.
-fn side_sum(instances: usize, slots: usize, entries: usize, live: usize, heavy: HeavySums) -> SideSum {
+/// A side whose warp launch (a warp per slot and chunk of live entries)
+/// leaves the device idle splits its lists, on every device: into as many
+/// parts as fill the device, each of at least [`MIN_STRIPE`] instances of
+/// a slot on average. A camera shared by the images of a bundle adjustment,
+/// or the few images of a local one, otherwise leave a few warps to read
+/// every observation. At most 16,384 warps in all: scratch stays at 1 MiB
+/// (eight doubles per warp), and both launches and their scratch indices
+/// fit in u32.
+fn side_sum(instances: usize, slots: usize, entries: usize, live: usize, heavy: HeavySums, at_once: usize) -> SideSum {
     if slots == 0 || live == 0 || instances / slots < HEAVY_SIDE {
         return SideSum::Threads;
     }
@@ -1047,16 +1052,23 @@ fn side_sum(instances: usize, slots: usize, entries: usize, live: usize, heavy: 
             }
         };
     }
-    if instances / slots >= 4096 {
-        let chunks = live.div_ceil(ENTRY_CHUNK as usize);
-        if let Some(warps) = slots.checked_mul(chunks)
-            && warps <= 8 * THREADS as usize / WARP
-        {
-            let parts = instances.div_ceil(slots).div_ceil(256).min(16384 / warps);
+    if let Some(warps) = slots.checked_mul(live.div_ceil(ENTRY_CHUNK as usize)) {
+        let parts = (at_once / warps).min(instances.div_ceil(slots) / MIN_STRIPE).min(16384 / warps);
+        if parts >= 2 {
             return SideSum::Split { parts };
         }
     }
     SideSum::Warps
+}
+
+/// The fewest instances of a slot, on average, a part of a split side
+/// takes ([`side_sum`]): a warp's pass.
+const MIN_STRIPE: usize = 32;
+
+/// The warps of [`WARP`] threads the device `arch` runs at once
+/// ([`arael_gpu::Arch::threads_at_once`]).
+fn warps_at_once(arch: &arael_gpu::Arch) -> usize {
+    arch.threads_at_once() / WARP
 }
 
 /// All split sides use the same kernels and scratch space in launch
@@ -1884,6 +1896,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         assert!((1..=ENTRY_CHUNK as usize).contains(&cross_chunk), "a cross kernel's thread sums 1 to {ENTRY_CHUNK} entries, not {cross_chunk}");
         let route = Values::of(ts, wide);
         let heavy = forms.heavy.unwrap_or_else(|| heavy_sums_on(dev.arch(), route));
+        let at_once = forms.warps_at_once.unwrap_or_else(|| warps_at_once(dev.arch()));
         if let HeavySums::Blocks(n) = heavy {
             let w = WARP as u32;
             assert!(n % w == 0 && (w..=THREADS).contains(&n), "an entity block takes a multiple of {w} threads up to {THREADS}, not {n}");
@@ -1915,7 +1928,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let mut sides = Vec::with_capacity(k.sides.len());
             for (i, &e) in k.sides.iter().enumerate() {
                 let (np, se, live) = (shape.entities[e], slots[e], elive[c][i].len());
-                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live, heavy);
+                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live, heavy, at_once);
                 if let SideSum::Split { parts } = sum {
                     scratch = scratch.max(se * live * parts * route.bytes());
                 }
@@ -2401,14 +2414,35 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         &self.dev
     }
 
+    /// The constraint sides that sum in parts, their warps alone leaving
+    /// the device idle ([`side_sum`]), and the most parts a side takes.
+    pub fn split_sides(&self) -> (usize, usize) {
+        let parts = self.side_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
+            SideSum::Split { parts } => Some(parts),
+            _ => None,
+        });
+        parts.fold((0, 0), |(n, most), p| (n + 1, most.max(p)))
+    }
+
     /// Whether some side of the root sums by blocks on a device of
     /// [`HeavySums::Blocks`] (on some device, then, whatever this one takes).
     fn sums_by_blocks(&self) -> bool {
+        self.any_side(|sum| matches!(sum, SideSum::Blocks { .. }))
+    }
+
+    /// Whether some side of the root takes the warp form, split or not
+    /// (on some device, then, both).
+    fn sums_by_warps(&self) -> bool {
+        self.any_side(|sum| sum == SideSum::Warps)
+    }
+
+    /// Whether `test` holds for the sum of some side of the root on a
+    /// device of [`HeavySums::Blocks`] that splits no side.
+    fn any_side(&self, test: impl Fn(SideSum) -> bool) -> bool {
         self.shape.constraints.iter().enumerate().any(|(c, k)| {
             k.sides.iter().enumerate().any(|(i, &e)| {
                 let np = self.shape.entities[e];
-                let sum = side_sum(self.counts[c], self.slots[e], np * (np + 1) / 2 + np, self.side_sums[c][i].0, HeavySums::Blocks(THREADS));
-                matches!(sum, SideSum::Blocks { .. })
+                test(side_sum(self.counts[c], self.slots[e], np * (np + 1) / 2 + np, self.side_sums[c][i].0, HeavySums::Blocks(THREADS), 0))
             })
         })
     }
@@ -2420,9 +2454,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
 /// and assembles at the points it moves to: what it computes at `x` must
 /// not lean on the model's caches at `x0`. The device assembles once per
 /// chunk of entries a cross kernel's thread may sum (1 and
-/// [`ENTRY_CHUNK`], [`cross_chunk_on`]) and, for a root with a side that
-/// sums by blocks, once per block size a device may take (32, 64, 128 and
-/// 256 threads, [`heavy_sums_on`]); the check reports the worst.
+/// [`ENTRY_CHUNK`], [`cross_chunk_on`]), for a root with a side that sums
+/// by blocks, once per block size a device may take (32, 64, 128 and 256
+/// threads, [`heavy_sums_on`]), and for a root with a side of the warp
+/// form, once with no side split and once with the most parts
+/// ([`side_sum`]); the check reports the worst.
 pub fn device_check<T, D>(problem: &mut dyn crate::simple_lm::LmProblemInternals<T>, x0: &[T], x: &[T], dev: &Arc<D>, wide: Wide) -> DeviceCheck
 where
     T: crate::utils::Float + 'static,
@@ -2488,13 +2524,17 @@ where
     // thread may sum ([`cross_chunk_on`]) and, where a side sums by blocks
     // on some device, with each block size; the check is the worst of them
     let mut check: Option<DeviceCheck> = None;
-    let mut forms = vec![AssemblyForms { cross_chunk: Some(1), heavy: None }, AssemblyForms { cross_chunk: Some(ENTRY_CHUNK as usize), heavy: None }];
+    let chunk = |cross_chunk: usize| AssemblyForms { cross_chunk: Some(cross_chunk), ..AssemblyForms::default() };
+    let mut forms = vec![chunk(1), chunk(ENTRY_CHUNK as usize)];
     let mut next = 0;
     while let Some(&form) = forms.get(next) {
         next += 1;
         let asm = DeviceAssembly::<T, D>::new(dev, root, &hsym, threads, wide, Staging::Pinned, None, form).expect("lay the root out on the device");
         if next == 1 && asm.sums_by_blocks() {
-            forms.extend([32, 64, 128, THREADS].map(|n| AssemblyForms { cross_chunk: Some(1), heavy: Some(HeavySums::Blocks(n)) }));
+            forms.extend([32, 64, 128, THREADS].map(|n| AssemblyForms { heavy: Some(HeavySums::Blocks(n)), ..chunk(1) }));
+        }
+        if next == 1 && asm.sums_by_warps() {
+            forms.extend([0, 16384].map(|w| AssemblyForms { warps_at_once: Some(w), ..chunk(1) }));
         }
         // the cost (wide), x, the gradient and the values (the root's values)
         // in one block of the test's own
@@ -2593,7 +2633,7 @@ where
             let (se, (live, sum)) = (asm.slots[e], auto[c][i]);
             let (np, n) = (asm.shape.entities[e], asm.counts[c]);
             let entries = np * (np + 1) / 2 + np;
-            let heavy = side_sum(n, se, entries, live, HeavySums::Blocks(THREADS)) != SideSum::Threads;
+            let heavy = side_sum(n, se, entries, live, HeavySums::Blocks(THREADS), warps_at_once(dev.arch())) != SideSum::Threads;
             if heavy || min_ips.is_some_and(|m| se > 0 && live > 0 && n / se >= m) {
                 timed.push((c, i));
                 shapes.push(format!("C{c} side {i}: {se} slots, {n} instances, {entries} entries, {live} live, the device's {sum:?}"));
@@ -3233,28 +3273,39 @@ mod tests {
         assert!(warp_chunks_pay(27, 0));
     }
 
+    /// A side of the warp form splits where its warps leave the device
+    /// idle: into the parts that fill the device, each of 32 instances of
+    /// a slot at least, 16,384 warps in all at most.
     #[test]
-    fn split_only_long_warp_lists_with_few_blocks() {
+    fn split_warp_lists_that_leave_the_device_idle() {
         use SideSum::*;
-        let side_sum = |instances, slots, entries, live| super::side_sum(instances, slots, entries, live, HeavySums::Blocks(THREADS));
+        // an RTX 4090: 128 multiprocessors of 48 warps
+        let side_sum = |instances, slots, entries, live| super::side_sum(instances, slots, entries, live, HeavySums::Blocks(THREADS), 6144);
         assert_eq!(side_sum(0, 0, 152, 5), Threads);
         assert_eq!(side_sum(4096, 1, 152, 0), Threads);
         assert_eq!(side_sum(63, 1, 152, 5), Threads);
-        assert_eq!(side_sum(64, 1, 152, 5), Warps);
         assert_eq!(side_sum(4096, 1, 54, 54), Blocks { threads: 256 });
-        assert_eq!(side_sum(8191, 2, 152, 5), Warps);
-        assert_eq!(side_sum(8192, 2, 152, 5), Split { parts: 16 });
-        assert_eq!(side_sum(8193, 2, 152, 5), Split { parts: 17 });
-        // The ninth entry starts another chunk, doubling the warp count.
+        // parts of 32 instances at least
+        assert_eq!(side_sum(64, 1, 152, 5), Split { parts: 2 });
+        assert_eq!(side_sum(95, 1, 152, 5), Split { parts: 2 });
+        assert_eq!(side_sum(96, 1, 152, 5), Split { parts: 3 });
+        // a local bundle adjustment's 53 images of about 990 observations
+        assert_eq!(side_sum(52_363, 53, 152, 5), Split { parts: 30 });
+        // as many parts as fill the device: 6144 warps over 64 slots; the
+        // ninth entry starts another chunk, doubling the warps
         for live in [7, 8] {
-            assert_eq!(side_sum(4096 * 64, 64, 54, live), Split { parts: 16 });
-            assert_eq!(side_sum(4096 * 65, 65, 54, live), Warps);
+            assert_eq!(side_sum(4096 * 64, 64, 54, live), Split { parts: 96 });
         }
-        assert_eq!(side_sum(4096 * 32, 32, 54, 9), Split { parts: 16 });
-        assert_eq!(side_sum(4096 * 33, 33, 54, 9), Warps);
-        assert_eq!(side_sum(798_249, 2, 152, 5), Split { parts: 1560 });
-        assert_eq!(side_sum(u32::MAX as usize, 1, 54, 8), Split { parts: 16384 });
-        assert_eq!(side_sum(u32::MAX as usize, 64, 54, 8), Split { parts: 256 });
+        assert_eq!(side_sum(4096 * 64, 64, 54, 9), Split { parts: 48 });
+        // a launch that fills the device takes no split
+        assert_eq!(side_sum(3072 * 1000, 3072, 152, 5), Split { parts: 2 });
+        assert_eq!(side_sum(3073 * 1000, 3073, 152, 5), Warps);
+        // a camera shared by 798,249 observations, two slots
+        assert_eq!(side_sum(798_249, 2, 152, 5), Split { parts: 3072 });
+        // the scratch's bound on a device of 100,000 warps
+        let large = |instances, slots| super::side_sum(instances, slots, 54, 8, HeavySums::Blocks(THREADS), 100_000);
+        assert_eq!(large(u32::MAX as usize, 1), Split { parts: 16384 });
+        assert_eq!(large(u32::MAX as usize, 64), Split { parts: 256 });
     }
 
     /// AMD's heavy sides: blocks of a wavefront where the slots give every
@@ -3266,6 +3317,8 @@ mod tests {
     #[test]
     fn amd_sizes_heavy_blocks_by_slots_and_threads_wide_values_of_few_instances() {
         use SideSum::*;
+        // 6 CUs of 48 warps
+        let side_sum = |instances, slots, entries, live, heavy| super::side_sum(instances, slots, entries, live, heavy, 288);
         let wide = HeavySums::Sized { cus: 6, wide_values: true };
         let narrow = HeavySums::Sized { cus: 6, wide_values: false };
         for heavy in [wide, narrow] {
@@ -3278,8 +3331,9 @@ mod tests {
             assert_eq!(side_sum(11 * 650, 11, 54, 54, heavy), Blocks { threads: 256 });
             // below HEAVY_SIDE, and where warps pay, as on every device
             assert_eq!(side_sum(96 * 63, 96, 54, 54, heavy), Threads);
-            assert_eq!(side_sum(16 * 4096, 16, 152, 5, heavy), Split { parts: 16 });
-            assert_eq!(side_sum(6 * 400, 6, 152, 5, heavy), Warps);
+            assert_eq!(side_sum(16 * 4096, 16, 152, 5, heavy), Split { parts: 18 });
+            assert_eq!(side_sum(6 * 400, 6, 152, 5, heavy), Split { parts: 12 });
+            assert_eq!(side_sum(300 * 400, 300, 152, 5, heavy), Warps);
         }
         // the thread form: under THREADED_SIDE instances a slot, at least
         // 8 x 6 x 64 = 3072 threads (slots x live entries)

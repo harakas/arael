@@ -485,7 +485,28 @@ impl Arch {
             self.warp, self.shared_bytes
         )
     }
+
+    /// The threads the device is taken to run at once, for sizing a launch
+    /// that should fill it: [`THREADS_AT_ONCE`] a multiprocessor, at least
+    /// one multiprocessor.
+    ///
+    /// ```
+    /// use arael_gpu::{Arch, Vendor};
+    /// let arch = Arch {
+    ///     name: String::new(), vendor: Vendor::Nvidia, target: "sm_89".into(), warp: 32,
+    ///     shared_bytes: 49152, multiprocessors: 128, has_f64: true, flushes_subnormals: false, integrated: false,
+    /// };
+    /// assert_eq!(arch.threads_at_once(), 128 * 1536);
+    /// assert_eq!(Arch { multiprocessors: 0, ..arch }.threads_at_once(), 1536);
+    /// ```
+    pub fn threads_at_once(&self) -> usize {
+        self.multiprocessors.max(1) as usize * THREADS_AT_ONCE as usize
+    }
 }
+
+/// The threads a multiprocessor ([`Arch::multiprocessors`]) is taken to run
+/// at once: an NVIDIA multiprocessor's limit on Ampere and Ada GPUs.
+pub const THREADS_AT_ONCE: u32 = 1536;
 
 /// Why a device operation failed.
 #[derive(Clone, Debug)]
