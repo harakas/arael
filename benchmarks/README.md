@@ -6,6 +6,7 @@ one problem family, every system minimizing the same cost:
 | directory | problem |
 |---|---|
 | [bal](bal/README.md) | bundle adjustment on the BAL datasets |
+| [ba-synth](ba-synth/README.md) | bundle adjustment on generated scenes: shared cameras, rigs, distortion models |
 | [slam](slam/README.md) | monocular SLAM, six factor types |
 | [pgo](pgo/README.md) | 2D and 3D pose graphs |
 | [plane](plane/README.md) | SLAM with plane landmarks |
