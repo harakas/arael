@@ -10932,12 +10932,26 @@ pub fn generate_root_methods(
             }
             fn bind_hessian_positions(&mut self, binder: &mut arael::store::HessianBinder, out: &mut arael::store::PositionStream, ctx: &mut arael::threads::Context) {
                 self.__blocks_in(ctx);
+                let __threads = ctx.threads();
                 // Reads the solve's stores; must not narrow the list.
                 let (__stores, _, __tm) = ctx.sweep_parts_mut::<#store_ty>();
                 let __c = arael::store::Clock::new(__tm.on);
                 let __t = __c.start();
                 for (__s, __store) in __stores.iter().enumerate() { __store.bind_hessian_positions(binder, out, __s); }
-                out.finish(__stores.len());
+                out.finish_on(__stores.len(), __threads);
+                __tm.bind += __c.stop(__t);
+            }
+            // The stores bound each on a thread of its own, into the
+            // stream binding them one after the other gives.
+            fn bind_hessian_tiles<'__b>(&mut self, binders: &(dyn Fn() -> arael::store::TileBind<'__b> + Sync + '__b), out: &mut arael::store::PositionStream, ctx: &mut arael::threads::Context) {
+                self.__blocks_in(ctx);
+                let __threads = ctx.threads();
+                // Reads the solve's stores; must not narrow the list.
+                let (__stores, _, __tm) = ctx.sweep_parts_mut::<#store_ty>();
+                let __c = arael::store::Clock::new(__tm.on);
+                let __t = __c.start();
+                arael::store::bind_stores(&*__stores, binders, out, __threads, |__store, __binder, __out, __s| __store.bind_hessian_positions(__binder, __out, __s));
+                out.finish_on(__stores.len(), __threads);
                 __tm.bind += __c.stop(__t);
             }
             fn scatter_hessian_indexed(&self, vals: &mut [#prec_type], positions: &arael::store::PositionStream, ctx: &mut arael::threads::Context) {

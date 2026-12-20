@@ -924,16 +924,9 @@ fn block_assemble<T: Float, M: Covariance<T> + ?Sized>(
 
     // One value slot per scalar entry the block traversal emits, in that
     // traversal's order -- what the indexed assembly writes through.
-    let mut resolver = arael_faer::bsc::PositionResolver::new(&hsym);
+    let resolver = arael_faer::bsc::PositionResolver::new(&hsym);
     let mut positions = crate::store::PositionStream::new();
-    LmProblemInternals::bind_hessian_positions(
-        m,
-        &mut crate::store::HessianBinder::Tiled(&mut |i, j| {
-            resolver.resolve_tile(i as usize, j as usize)
-        }),
-        &mut positions,
-        ctx,
-    );
+    LmProblemInternals::bind_hessian_tiles(m, &|| crate::simple_lm::tile_binder(&resolver), &mut positions, ctx);
 
     // Assemble at the model's precision, then carry the values to f64: a
     // covariance is computed in f64 whatever the model is.

@@ -1276,6 +1276,20 @@ pub trait LmProblemInternals<T>: LmProblem<T> {
         _out: &mut PositionStream,
         _ctx: &mut crate::threads::Context,
     ) {}
+    /// [`bind_hessian_positions`](Self::bind_hessian_positions) against a
+    /// tile-expanded pattern, with a binder from `binders` for each thread
+    /// that binds: the same stream. The macro binds a root's stores on the
+    /// context's threads ([`store::bind_stores`](crate::store::bind_stores)).
+    /// Default: one binder, `bind_hessian_positions`.
+    fn bind_hessian_tiles<'b>(
+        &mut self,
+        binders: &(dyn Fn() -> crate::store::TileBind<'b> + Sync + 'b),
+        out: &mut PositionStream,
+        ctx: &mut crate::threads::Context,
+    ) {
+        let mut binder = binders();
+        self.bind_hessian_positions(&mut crate::store::HessianBinder::Tiled(&mut *binder), out, ctx);
+    }
     /// Scatter the Hessian this context's stores already hold through a
     /// bound stream into `vals`, as an assembly would. No compute: the
     /// values are whatever the last assembly into this context left.
@@ -7180,15 +7194,22 @@ fn bind_layout_positions<T: crate::utils::Float, P: LmProblemInternals<T> + ?Siz
     ctx: &mut crate::threads::Context,
     grouping: Option<Arc<GroupedLayout>>,
 ) -> PositionStream {
-    let mut resolver = arael_faer::bsc::PositionResolver::new(hsym);
-    let mut bind = |i: u32, j: u32| resolver.resolve_tile(i as usize, j as usize);
+    let resolver = arael_faer::bsc::PositionResolver::new(hsym);
+    let binders = || tile_binder(&resolver);
     let mut positions = PositionStream::new();
     positions.grouping = grouping;
     // the pairs' lower rectangles first: the problem's binding closes the stream
-    positions.bind_pair_lower(&mut bind);
-    problem.bind_hessian_positions(&mut crate::store::HessianBinder::Tiled(&mut bind), &mut positions, ctx);
+    positions.bind_pair_lower(&mut *binders());
+    problem.bind_hessian_tiles(&binders, &mut positions, ctx);
     positions.grouping = None;
     positions
+}
+
+/// A tiled binder over `resolver`'s structure, with a memo of its own: one
+/// for each thread that binds ([`LmProblemInternals::bind_hessian_tiles`]).
+pub(crate) fn tile_binder<'a>(resolver: &arael_faer::bsc::PositionResolver<'a, SparseIndex>) -> crate::store::TileBind<'a> {
+    let mut resolver = resolver.clone();
+    Box::new(move |i, j| resolver.resolve_tile(i as usize, j as usize))
 }
 
 /// [`SolveFailureKind::Device`] for the part `operation` of the GPU route
@@ -8271,15 +8292,9 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             );
         }
         self.envelope_sym = Some(bsym);
-        let mut resolver = arael_faer::bsc::PositionResolver::new(&hsym);
+        let resolver = arael_faer::bsc::PositionResolver::new(&hsym);
         let mut positions = PositionStream::new();
-        problem.bind_hessian_positions(
-            &mut crate::store::HessianBinder::Tiled(&mut |i, j| {
-                resolver.resolve_tile(i as usize, j as usize)
-            }),
-            &mut positions,
-            ctx,
-        );
+        problem.bind_hessian_tiles(&|| tile_binder(&resolver), &mut positions, ctx);
 
         self.plan = Some(SchurPlan {
             reduced: false,

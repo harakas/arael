@@ -1263,6 +1263,48 @@ fn tiled_scatter_matches_sequential_over_the_stores() {
     assert_eq!(par, fill(4, true), "the chunks write every cell, whatever it held");
 }
 
+/// A root bound against a tiled pattern with a binder per thread
+/// (`bind_hessian_tiles`) gets the stream its stores bound one after the
+/// other with one binder give, on one store and on several, and its
+/// assembly through it gives the same H.
+#[test]
+fn tiles_bound_on_threads_are_the_sequential_binding() {
+    use arael::store::{block_partition_from_spans, HessianBinder, PositionStream, TileBind};
+    use arael_faer::bsc::{PositionResolver, SymbolicSparseBlockColMat};
+    for threads in [1, 3, 4] {
+        let mut w = build(30);
+        let mut x = Vec::new();
+        w.serialize(&mut x);
+        let mut ctx = context(threads);
+        w.begin_with_context(&mut ctx);
+        let n = x.len();
+        let (mut cells, mut spans) = (Vec::new(), Vec::new());
+        LmProblemInternals::collect_hessian_cells(&w, &mut cells, &mut ctx);
+        LmProblemInternals::collect_param_block_spans(&w, &mut spans, &mut ctx);
+        let partition = block_partition_from_spans(&spans, n);
+        let hsym = SymbolicSparseBlockColMat::<usize>::covering(partition.clone(), partition, cells.len(), |k| (cells[k].0 as usize, cells[k].1 as usize));
+        let resolver = PositionResolver::new(&hsym);
+        let mut sequential = PositionStream::new();
+        let mut one = resolver.clone();
+        LmProblemInternals::bind_hessian_positions(&mut w, &mut HessianBinder::Tiled(&mut |i, j| one.resolve_tile(i as usize, j as usize)), &mut sequential, &mut ctx);
+        let binders = || -> TileBind<'_> {
+            let mut r = resolver.clone();
+            Box::new(move |i, j| r.resolve_tile(i as usize, j as usize))
+        };
+        let mut threaded = PositionStream::new();
+        LmProblemInternals::bind_hessian_tiles(&mut w, &binders, &mut threaded, &mut ctx);
+        assert_eq!(threaded.chunks(), threads, "one chunk per store");
+        assert!(threaded.tiles() > 100 && threaded.covers(hsym.val_count()));
+        assert_eq!(format!("{threaded:?}"), format!("{sequential:?}"), "{threads} threads");
+        let fill = |stream: &PositionStream, w: &mut Web, ctx: &mut Context| {
+            let (mut g, mut vals) = (vec![0.0; n], vec![0.0; hsym.val_count()]);
+            w.calc_grad_hessian_sparse_indexed(&x, &mut g, &mut vals, stream, ctx);
+            vals
+        };
+        assert_eq!(fill(&threaded, &mut w, &mut ctx), fill(&sequential, &mut w, &mut ctx), "{threads} threads: H");
+    }
+}
+
 /// Print the two reports, for eyeballing: `cargo test --features rayon
 /// --test par_assembly show_reports -- --nocapture --ignored`.
 #[test]

@@ -712,38 +712,106 @@ impl PositionStream {
         self.panels.push(value_index(panel));
     }
 
+    /// An empty stream with this one's grouping, to bind a part of the
+    /// stores into ([`bind_stores`]).
+    #[cfg(feature = "threads")]
+    fn part(&self) -> Self {
+        PositionStream { grouping: self.grouping.clone(), ..Default::default() }
+    }
+
+    /// Append the bindings of `parts`, in their order, after this
+    /// stream's: the stream binding their stores one after the other
+    /// into this one gives. Before [`finish`](Self::finish).
+    #[cfg(feature = "threads")]
+    fn append(&mut self, parts: std::vec::Vec<PositionStream>) {
+        self.positions.reserve(parts.iter().map(|p| p.positions.len()).sum());
+        self.tiles.reserve(parts.iter().map(|p| p.tiles.len()).sum());
+        self.panels.reserve(parts.iter().map(|p| p.panels.len()).sum());
+        for mut part in parts {
+            self.positions.append(&mut part.positions);
+            self.tiles.append(&mut part.tiles);
+            self.panels.append(&mut part.panels);
+            self.tiled |= part.tiled;
+        }
+    }
+
     /// Close a binding from `stores` stores: sort the tiles by where
     /// they lie, count the cells they cover and cut them into `stores`
     /// chunks of about equal length. A chunk starts where a panel does,
     /// so no tile straddles two, and two chunks never write one cell.
     pub fn finish(&mut self, stores: usize) {
+        self.finish_on(stores, 1);
+    }
+
+    /// [`finish`](Self::finish) on up to `threads` threads of the worker
+    /// pool ([`crate::pool`]), each taking at least [`FINISH_MIN`] tiles:
+    /// the same stream.
+    pub fn finish_on(&mut self, stores: usize, threads: usize) {
         self.stores = stores;
         let n = self.tiles.len();
+        #[cfg(not(feature = "threads"))]
+        let threads = { let _ = threads; 1 };
+        let parts = threads.min(n / FINISH_MIN).max(1);
+        let bounds: std::vec::Vec<usize> = (0..=parts).map(|p| cut(n, parts, p)).collect();
         // By tile, and in binding order within one, so the sum over a
         // tile's blocks is in one fixed order: the tile's base over the
         // entry's place, as one key.
-        let mut keys: std::vec::Vec<u64> = self.tiles.iter().enumerate()
-            .map(|(k, t)| ((t.base as u64) << 32) | k as u64)
-            .collect();
-        arael_faer::sort_keys(&mut keys, 32..64);
-        let at = |key: u64| (key & 0xffff_ffff) as usize;
-        let tiles: std::vec::Vec<TileEntry> = keys.iter().map(|&key| self.tiles[at(key)]).collect();
-        let panels: std::vec::Vec<ValueIndex> = keys.iter().map(|&key| self.panels[at(key)]).collect();
+        let mut keys = vec![0u64; n];
+        {
+            let tiles = &self.tiles;
+            let mut parts = arael_faer::cut_slices(&mut keys, &bounds);
+            run_parts(&mut parts, |p, keys| {
+                for (i, key) in keys.iter_mut().enumerate() {
+                    let k = bounds[p] + i;
+                    *key = ((tiles[k].base as u64) << 32) | k as u64;
+                }
+            });
+        }
+        arael_faer::sort_keys_threaded(&mut keys, 32..64, parts);
+        // The tiles and their panels in the keys' order.
+        let mut tiles: std::vec::Vec<TileEntry> = std::vec::Vec::with_capacity(n);
+        let mut panels: std::vec::Vec<ValueIndex> = std::vec::Vec::with_capacity(n);
+        {
+            let (old_tiles, old_panels, keys) = (&self.tiles, &self.panels, &keys);
+            let new_tiles = arael_faer::cut_slices(&mut tiles.spare_capacity_mut()[..n], &bounds);
+            let new_panels = arael_faer::cut_slices(&mut panels.spare_capacity_mut()[..n], &bounds);
+            let mut parts: std::vec::Vec<_> = new_tiles.into_iter().zip(new_panels).collect();
+            run_parts(&mut parts, |p, (tiles, panels)| {
+                for (i, (t, q)) in tiles.iter_mut().zip(panels.iter_mut()).enumerate() {
+                    let at = (keys[bounds[p] + i] & 0xffff_ffff) as usize;
+                    t.write(old_tiles[at]);
+                    q.write(old_panels[at]);
+                }
+            });
+        }
+        // SAFETY: the parts cover 0..n, and each wrote every entry of
+        // its range of both.
+        unsafe {
+            tiles.set_len(n);
+            panels.set_len(n);
+        }
+        drop(keys);
         self.tiles = tiles;
         self.panels = std::vec::Vec::new();
         // Every block on a tile writes the whole of it, so all agree on
         // its shape, and the tile counts once.
-        self.covered = 0;
-        for k in 0..n {
-            let t = &self.tiles[k];
-            if k > 0 && self.tiles[k - 1].base == t.base {
-                let p = &self.tiles[k - 1];
-                assert!((p.stride, p.rows, p.cols) == (t.stride, t.rows, t.cols),
-                    "two blocks bound to one tile with different shapes");
-            } else {
-                self.covered += t.rows as usize * t.cols as usize;
-            }
+        let mut covered = vec![0usize; parts];
+        {
+            let tiles = &self.tiles;
+            run_parts(&mut covered, |p, covered| {
+                for k in bounds[p]..bounds[p + 1] {
+                    let t = &tiles[k];
+                    if k > 0 && tiles[k - 1].base == t.base {
+                        let p = &tiles[k - 1];
+                        assert!((p.stride, p.rows, p.cols) == (t.stride, t.rows, t.cols),
+                            "two blocks bound to one tile with different shapes");
+                    } else {
+                        *covered += t.rows as usize * t.cols as usize;
+                    }
+                }
+            });
         }
+        self.covered = covered.iter().sum();
         let k = stores.max(1);
         self.chunks.clear();
         let mut prev = 0usize;
@@ -903,6 +971,79 @@ pub enum HessianBinder<'a> {
     /// the value buffer, so every scalar needs its own position and the
     /// blocks fall back to the per-scalar map.
     Scalar(&'a mut dyn FnMut(u32, u32) -> usize),
+}
+
+/// One thread's tiled binder ([`HessianBinder::Tiled`]'s closure), as a
+/// factory makes it for each thread that binds stores
+/// ([`LmProblemInternals::bind_hessian_tiles`](crate::simple_lm::LmProblemInternals::bind_hessian_tiles)).
+///
+/// ```ignore
+/// let resolver = arael_faer::bsc::PositionResolver::new(&hsym);
+/// // each binder resolves with a memo of its own over the shared tables
+/// let binders = || -> TileBind<'_> {
+///     let mut r = resolver.clone();
+///     Box::new(move |i, j| r.resolve_tile(i as usize, j as usize))
+/// };
+/// problem.bind_hessian_tiles(&binders, &mut stream, ctx);
+/// ```
+pub type TileBind<'a> = Box<dyn FnMut(u32, u32) -> (usize, usize, usize) + 'a>;
+
+/// Tiles a thread of [`PositionStream::finish_on`] takes at least.
+pub const FINISH_MIN: usize = 64 * 1024;
+
+/// Bind `stores` to a tiled pattern, appending to `out`: store `s` by
+/// `bind(&stores[s], binder, out, s)`. With `threads` more than one and
+/// several stores, each store on a thread of its own with a binder from
+/// `binders`, into a part of its own, the parts appended in store order:
+/// `out` then holds what binding the stores one after the other with one
+/// binder gives. `out` is left to [`PositionStream::finish_on`].
+pub fn bind_stores<'b, S: BlockStore>(
+    stores: &[S],
+    binders: &(dyn Fn() -> TileBind<'b> + Sync + 'b),
+    out: &mut PositionStream,
+    threads: usize,
+    bind: impl Fn(&S, &mut HessianBinder, &mut PositionStream, usize) + Sync,
+) {
+    #[cfg(feature = "threads")]
+    if threads > 1 && stores.len() > 1 {
+        // A part holds at most a tile a block, taken here at once: a part
+        // grown on its thread leaves the allocator of that thread holding
+        // what it outgrew (0.17 GiB more at the solve's peak on 27 M
+        // observations and 8 threads).
+        let mut parts: std::vec::Vec<PositionStream> = stores
+            .iter()
+            .map(|store| {
+                let mut part = out.part();
+                let f = store.footprint();
+                part.reserve_tiles(f.self_blocks + f.cross_blocks);
+                part
+            })
+            .collect();
+        crate::pool::run_over(&mut parts, |s, part| {
+            let mut binder = binders();
+            bind(&stores[s], &mut HessianBinder::Tiled(&mut *binder), part, s);
+        });
+        out.append(parts);
+        return;
+    }
+    let _ = threads;
+    let mut binder = binders();
+    for (s, store) in stores.iter().enumerate() {
+        bind(store, &mut HessianBinder::Tiled(&mut *binder), out, s);
+    }
+}
+
+/// Run `f(i, &mut items[i])` for every item: on the worker pool when
+/// there are several and the build threads, else one after the other.
+fn run_parts<M: Send>(items: &mut [M], f: impl Fn(usize, &mut M) + Sync) {
+    #[cfg(feature = "threads")]
+    if items.len() > 1 {
+        crate::pool::run_over(items, f);
+        return;
+    }
+    for (i, m) in items.iter_mut().enumerate() {
+        f(i, m);
+    }
 }
 
 /// A value index as the device tables hold it.
@@ -3938,10 +4079,16 @@ mod tests {
 
     // A hand-written store for the tiled scatter: one self array of
     // 2-wide entities and one cross array over pairs of them.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct TwoArrays {
         selfs: SelfBlockArray<2, 3, f64>,
         cross: CrossBlockArray<2, 2, 4, f64>,
+    }
+
+    impl BlockStore for TwoArrays {
+        fn footprint(&self) -> StoreFootprint {
+            StoreFootprint { self_blocks: self.selfs.len(), cross_blocks: self.cross.len(), coo_entries: 0, bytes: 0 }
+        }
     }
 
     impl TileSource for TwoArrays {
@@ -3998,6 +4145,83 @@ mod tests {
         s1.cross.block_mut(false, 0).add_residual_cross(&[-0.2, 0.9], &[1.1, 0.4]);
         s1.cross.block_mut(false, 1).add_residual_cross(&[0.6, -0.3], &[0.8, -1.2]);
         vec![s0, s1]
+    }
+
+    /// The stores bound each on a thread of its own, into parts appended
+    /// in store order, are the stores bound one after the other with one
+    /// binder: the same tiles, panels and positions, and closed, the same
+    /// stream. With one thread or one store the binding is that one.
+    #[test]
+    fn stores_bound_on_threads_are_the_stores_bound_in_order() {
+        let stores: std::vec::Vec<TwoArrays> = (0..3).flat_map(|_| two_stores()).collect();
+        let bind = |store: &TwoArrays, binder: &mut HessianBinder, out: &mut PositionStream, s: usize| {
+            store.selfs.bind_hessian_positions(binder, out, s, 0);
+            store.cross.bind_hessian_positions(binder, out, s, 1);
+        };
+        let mut want = PositionStream::new();
+        for (s, store) in stores.iter().enumerate() {
+            bind(store, &mut HessianBinder::Tiled(&mut dense_tiles), &mut want, s);
+        }
+        assert!(want.tiles.len() >= 12, "two blocks a store at least");
+        let binders = || -> TileBind<'static> { Box::new(dense_tiles) };
+        for threads in [1, 2, 6, 13] {
+            for stores in [&stores[..], &stores[..1]] {
+                let mut want = PositionStream::new();
+                for (s, store) in stores.iter().enumerate() {
+                    bind(store, &mut HessianBinder::Tiled(&mut dense_tiles), &mut want, s);
+                }
+                let mut got = PositionStream::new();
+                bind_stores(stores, &binders, &mut got, threads, &bind);
+                assert_eq!((&got.tiles, &got.panels, &got.positions, got.tiled), (&want.tiles, &want.panels, &want.positions, want.tiled), "{threads} threads, {} stores", stores.len());
+                want.finish(stores.len());
+                got.finish_on(stores.len(), threads);
+                assert_eq!((&got.tiles, &got.chunks, got.covered, got.stores), (&want.tiles, &want.chunks, want.covered, want.stores), "{threads} threads, {} stores: closed", stores.len());
+            }
+        }
+    }
+
+    /// `finish_on` on threads closes a stream as `finish` does, on a
+    /// stream of many entries on few tiles bound in no order: the tiles in
+    /// the same order (a tile's entries in binding order), the same chunks
+    /// and the same cells covered.
+    #[test]
+    fn finish_on_threads_is_finish() {
+        // 5000 tiles of up to 4 by 3 cells, 100 to a panel, 16 cells apart
+        let tile = |t: usize| {
+            let (rows, cols) = (1 + t % 4, 1 + (t / 4) % 3);
+            let panel = (t / 100) * 100_000;
+            (panel + (t % 100) * 16, rows, panel, rows, cols)
+        };
+        let mut x = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as usize
+        };
+        let n = 9 * FINISH_MIN + 123;
+        let mut stream = PositionStream::new();
+        stream.tiled = true;
+        let mut seen = std::collections::BTreeSet::new();
+        for k in 0..n {
+            let t = next() % 5000;
+            seen.insert(t);
+            let (base, stride, panel, rows, cols) = tile(t);
+            stream.push_tile(base, stride, panel, k % 5, k % 2, k, rows, cols);
+        }
+        let covered: usize = seen.iter().map(|&t| tile(t).3 * tile(t).4).sum();
+        for stores in [1, 4, 8] {
+            let mut want = stream.clone();
+            want.finish(stores);
+            assert_eq!(want.covered, covered);
+            assert!(want.tiles.windows(2).all(|w| w[0].base < w[1].base || (w[0].base == w[1].base && w[0].index < w[1].index)), "by tile, then in binding order");
+            for threads in [2, 3, 8, 32] {
+                let mut got = stream.clone();
+                got.finish_on(stores, threads);
+                assert_eq!((&got.tiles, &got.chunks, got.covered, got.stores), (&want.tiles, &want.chunks, want.covered, want.stores), "{stores} stores, {threads} threads");
+                assert!(got.panels.is_empty());
+            }
+        }
     }
 
     fn bind_two_stores(stores: &[TwoArrays], chunks: usize) -> PositionStream {

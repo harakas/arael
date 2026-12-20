@@ -939,8 +939,8 @@ same counts.
 that region, so the gap between them is the dispatch and the wake-up, and
 the gap between `max` and `mean` is the imbalance. A `bind` line, when
 the solve bound its stores to a pattern, is that one-time binding: the
-scatter stream's build, with its sort and its cut into one range per
-thread.
+scatter stream's build, each store on a thread of its own, with its sort
+and its cut into one range per thread.
 
 A `seq` root prints a line saying so in place of the rows. The
 same is in `LmResult::threads` for a caller that would rather read it
@@ -972,7 +972,9 @@ ranges of equal count.
 
 Of the analysis, the exact pricing of the routes runs its three
 symbolic factorizations side by side, and the whole-system block route
-prices its candidate orderings the same way; the rest is sequential.
+prices its candidate orderings the same way. The binding of the stores
+to the pattern runs a store on each thread, and sorts the tiles on the
+threads. The rest is sequential.
 
 In a solve on a GPU the threads run what stays on the host: the
 analysis, and the assembly when it does not run on the GPU.
