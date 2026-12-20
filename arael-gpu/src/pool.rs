@@ -7,7 +7,8 @@
 //! quarter more, rounded up to a size class): a solve of a slightly
 //! changed structure allocates nothing either. A large request gets the
 //! size asked, rounded up to 16 MiB, and takes a free block only when
-//! that block is at most an eighth larger. When no free block fits a large
+//! that block is at most an eighth larger, or less than 16 MiB larger: a
+//! block serves the request it was made for. When no free block fits a large
 //! request, the free large blocks go back to the driver before the fresh
 //! one is made: a structure that has changed left them, and they would
 //! stay reserved for nothing. The room to spare of large blocks is what a
@@ -171,14 +172,16 @@ impl<R> Pool<R> {
     }
 
     /// Whether a free block of `cap` bytes serves a request of `bytes`. A
-    /// large request takes a block at most an eighth larger: a larger one
-    /// is kept for the request it was made for. A request that is not large
-    /// takes any block of the size classes.
+    /// large request takes a block at most an eighth larger, or less than a
+    /// [`GRANULE`] larger: a larger one is kept for the request it was made
+    /// for, and a block made for a request (rounded up to a granule, more
+    /// than an eighth for requests of 64 to 128 MiB) serves it again. A
+    /// request that is not large takes any block of the size classes.
     fn fits(&self, cap: usize, bytes: usize) -> bool {
         if cap < bytes {
             false
         } else if bytes >= self.large {
-            cap - bytes <= bytes / 8
+            cap - bytes <= bytes / 8 || cap - bytes < GRANULE
         } else {
             self.large == usize::MAX || cap <= class_size(self.large - 1)
         }
@@ -364,6 +367,33 @@ mod tests {
         }
         assert_eq!((pool.allocations(), pool.reserved_bytes()), (sizes.len(), reserved));
         assert!(driver.released().is_empty());
+    }
+
+    /// A large block rounded up to a granule more than an eighth over its
+    /// request (requests of 64 to 128 MiB) serves that request again. The
+    /// requests of a Ladybug-372 GPU solve, solved four times, allocate
+    /// once and give nothing back.
+    #[test]
+    fn a_large_block_serves_its_own_request_again() {
+        let (pool, driver) = (Pool::<usize>::new(), Driver::default());
+        for bytes in (LARGE..2 * LARGE).step_by(3 * MIB + 7) {
+            let t = driver.alloc(&pool, bytes).unwrap();
+            pool.give(t.cap, bytes, t.mem);
+            let again = driver.alloc(&pool, bytes).unwrap();
+            assert!(!again.fresh && again.cap == t.cap, "{bytes}");
+            pool.give(again.cap, bytes, again.mem);
+        }
+        let (pool, driver) = (Pool::<usize>::new(), Driver::default());
+        let sizes = [1_268_736, 43_337_728, 8_273_920, 72_656_896, 16_273_408, 58_656_768, 5_274_112];
+        assert!(sizes[3] >= LARGE && sizes[3].next_multiple_of(GRANULE) - sizes[3] > sizes[3] / 8);
+        for _ in 0..4 {
+            let held: Vec<_> = sizes.map(|bytes| (bytes, driver.alloc(&pool, bytes).unwrap())).into();
+            for (bytes, t) in held {
+                pool.give(t.cap, bytes, t.mem);
+            }
+        }
+        assert_eq!(pool.allocations(), sizes.len());
+        assert!(driver.released().is_empty(), "{:?}", driver.released());
     }
 
     /// A small request after a large solve must not hold the solve's block.

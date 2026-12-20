@@ -873,7 +873,8 @@ pub trait Device: Send + Sync {
     /// A fresh block below 64 MiB has room for a quarter more, and a solve
     /// of a slightly changed structure allocates nothing either. From
     /// 64 MiB on a block has the size asked, rounded up to 16 MiB, and
-    /// serves a request at most an eighth smaller. When no free block fits
+    /// serves a request at most an eighth smaller or less than 16 MiB
+    /// smaller, the one it was made for among them. When no free block fits
     /// such a request, the free blocks of 64 MiB and more go back to the
     /// driver first, after everything queued has run. When the driver
     /// refuses a fresh block, every free block goes back and the block is

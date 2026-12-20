@@ -1062,7 +1062,7 @@ The state holds little more memory than its solves use:
 | Buffer | Size | Handed out again |
 |---|---|---|
 | below 64 MiB | a quarter more than asked, rounded up to a size class | to any request it holds: a solve of a slightly changed structure allocates nothing |
-| 64 MiB and more | the size asked, rounded up to 16 MiB | to a request at most an eighth smaller |
+| 64 MiB and more | the size asked, rounded up to 16 MiB | to a request at most an eighth or less than 16 MiB smaller: the one it was made for again |
 
 When no free buffer fits a request of 64 MiB or more, the free buffers of
 that size go back to the driver before the new one is made, so a
