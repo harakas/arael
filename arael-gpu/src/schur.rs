@@ -2089,9 +2089,11 @@ fn part_size(words: &[u32], nt: usize, units: u32, split_pairs: u32, at_once: u3
     }
     let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
     let units = units.max(1) as u64;
-    // the steps of the tiles alone on a block, and the others by pairs
+    // the steps of the tiles alone on a block, and the others counted by
+    // pairs, up to the largest of them (not `split_pairs`, which may be
+    // u32::MAX)
     let mut steps = 0u64;
-    let mut shared = vec![0u64; split_pairs as usize + 1];
+    let mut shared = Vec::<u64>::new();
     for w in ptr.windows(2) {
         let pairs = (w[1] - w[0]) as u64;
         if units == 1 {
@@ -2099,6 +2101,9 @@ fn part_size(words: &[u32], nt: usize, units: u32, split_pairs: u32, at_once: u3
         } else if pairs > split_pairs as u64 {
             steps += pairs.div_ceil(units);
         } else {
+            if pairs as usize >= shared.len() {
+                shared.resize(pairs as usize + 1, 0);
+            }
             shared[pairs as usize] += 1;
         }
     }
@@ -2700,7 +2705,8 @@ mod tests {
             }
             words
         };
-        let size = |pairs: &[u32], units: u32, at_once: u32, least: u32, most: u32| part_size(&words_of(pairs), pairs.len(), units, 128, at_once, least, most);
+        let size_split = |pairs: &[u32], units: u32, split_pairs: u32, at_once: u32, least: u32, most: u32| part_size(&words_of(pairs), pairs.len(), units, split_pairs, at_once, least, most);
+        let size = |pairs: &[u32], units: u32, at_once: u32, least: u32, most: u32| size_split(pairs, units, 128, at_once, least, most);
         // one tile of 600 pairs alone (150 steps), four of 8 on a block (8
         // steps): 79 steps a block at 2 at once, 316 pairs, cut at 474
         assert_eq!(size(&[600, 8, 8, 8, 8], 4, 2, 1, 4096), 474);
@@ -2719,6 +2725,11 @@ mod tests {
         // a least above the most takes the most; no most, no cut
         assert_eq!(size(&[600, 8, 8, 8, 8], 4, 1536, 512, 300), 300);
         assert_eq!(size(&large, 4, 1536, 128, 0), 0);
+        // no tile alone (`split_pairs` u32::MAX, counts sized by the tiles,
+        // not by it): 600 | 8 8 8 and 8, so 608 steps, 304 a block at 2 at
+        // once, 1216 pairs, cut at 1824
+        assert_eq!(size_split(&[600, 8, 8, 8, 8], 4, u32::MAX, 2, 1, 4096), 1824);
+        assert_eq!(size_split(&large, 4, u32::MAX, 1536, 128, 4096), 4096);
     }
 
     /// The tiles of more than `part_pairs` pairs are cut into parts: a cut
