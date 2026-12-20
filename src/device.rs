@@ -1323,6 +1323,9 @@ type Resolver<'a> = arael_faer::bsc::PositionResolver<'a, arael_faer::SparseInde
 /// Lookups a thread takes at least before the work is split over more.
 pub(crate) const PAR_MIN: usize = 8 * 1024;
 
+/// Slots (entity slots, cross tiles) a thread of [`tiles`] takes at least.
+const TILES_MIN: usize = 1024;
+
 /// `f` over `0..n` cut into at most `threads` ranges of at least `min`,
 /// on arael's worker pool (`arael_faer::pool`, the sweeps' threads), each
 /// range with its own clone of `r`, the results in range order; on the
@@ -2071,7 +2074,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 }
             }
         }
-        let mut t = tiles(&shape, &st, &slots, &cross_slots, &Resolver::new(pattern), (threads, PAR_MIN));
+        let mut t = tiles(&shape, &st, &slots, &cross_slots, &Resolver::new(pattern), (threads, TILES_MIN));
         let owners = all_tile_owners(&t, pattern.nblocks(), (threads, PAR_MIN));
         let groups = groups(&shape, &st, &slots, &cross_slots, &owners, (threads, PAR_MIN));
         let zero_h = stores(&shape, &groups, &mut t, pattern.nblocks());

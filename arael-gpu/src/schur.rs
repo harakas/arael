@@ -433,7 +433,7 @@ struct Elimination<'a> {
 }
 
 /// Observers a thread of a reduction's plan takes at least.
-const PLAN_MIN_OBSERVERS: usize = 1 << 15;
+const PLAN_MIN_OBSERVERS: usize = 1 << 11;
 
 /// A range of eliminated blocks of a reduction's plan: its sums, and the
 /// offsets it starts at (the earlier ranges' sums). W's offsets are not

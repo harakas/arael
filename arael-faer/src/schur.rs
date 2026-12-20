@@ -659,7 +659,7 @@ pub fn schur_symbolic<I: Index>(
 
 /// Observer pairs and copies a thread takes at least before S's pattern
 /// is split over more.
-const PATTERN_MIN_WORK: usize = 1 << 16;
+const PATTERN_MIN_WORK: usize = 1 << 12;
 
 /// [`schur_symbolic`] with S's pattern built on up to `threads` threads
 /// of arael's worker pool ([`crate::pool`]).
@@ -694,7 +694,7 @@ impl<I> Default for PatternPart<I> {
 
 /// Observers a thread takes at least before the per-observer lists are
 /// split over more.
-const ELIM_MIN_OBSERVERS: usize = 1 << 15;
+const ELIM_MIN_OBSERVERS: usize = 1 << 11;
 
 /// One range of columns of the Schur symbolic's scan over H's tiles: per
 /// eliminated block its observers in the range (counted, then where the
