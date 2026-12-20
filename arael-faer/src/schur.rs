@@ -359,9 +359,6 @@ pub struct SchurSymbolic<I: Index> {
     /// workspace sizing: max panel elements / max eliminated width
     max_panel: usize,
     max_ew: usize,
-    /// every GEMM tile shape this reduction needs, with the number of calls
-    /// carried by each -- see [`SchurSymbolic::gemm_shapes`]
-    shapes: Vec<((usize, usize, usize), usize)>,
     /// flops one [`schur_reduce`] costs: the observer-pair GEMMs, which
     /// dominate it. a caller weighing the reduction against factorizing the
     /// whole system needs this, and it is free to accumulate here.
@@ -392,9 +389,35 @@ impl<I: Index> SchurSymbolic<I> {
     ///
     /// Covers every stage: the pair GEMMs, the reduction's `wb == 1` rhs
     /// update, and [`schur_backsub`]'s `wb == 1` update -- the last two run
-    /// once per observer per eliminated block.
-    pub fn gemm_shapes(&self) -> &[((usize, usize, usize), usize)] {
-        &self.shapes
+    /// once per observer per eliminated block. Counted on each call, from
+    /// the observer lists: a pass over every observer.
+    pub fn gemm_shapes(&self) -> Vec<((usize, usize, usize), usize)> {
+        let mut shapes: Vec<((usize, usize, usize), usize)> = Vec::new();
+        let mut count = |k: (usize, usize, usize), n: usize| match shapes.iter_mut().find(|(sk, _)| *sk == k) {
+            Some((_, c)) => *c += n,
+            None => shapes.push((k, n)),
+        };
+        // per eliminated block: its observers' widths so far, with their counts
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for (e, &ew) in self.elim_w.iter().enumerate() {
+            let ew = ew.zx();
+            seen.clear();
+            for &w in &self.obs_w[self.elim_obs_ptr[e].zx()..self.elim_obs_ptr[e + 1].zx()] {
+                let w = w.zx();
+                // the pairs (a, b), a <= b, counted at b against the widths
+                // of the observers up to it (b's own included)
+                match seen.iter_mut().find(|(sw, _)| *sw == w) {
+                    Some((_, c)) => *c += 1,
+                    None => seen.push((w, 1)),
+                }
+                for &(wa, c) in &seen {
+                    count((wa, ew, w), c);
+                }
+                count((w, ew, 1), 1);
+                count((ew, w, 1), 1);
+            }
+        }
+        shapes
     }
     /// flops one [`schur_reduce`] costs (its observer-pair GEMMs). Free to
     /// read; the symbolic pass accumulates it.
@@ -746,7 +769,6 @@ struct ElimPart<'a, I> {
     max_ew: usize,
     total_pairs: usize,
     reduce_flops: f64,
-    shapes: Vec<((usize, usize, usize), usize)>,
     /// The first eliminated block of the range without a diagonal block.
     missing: Option<usize>,
 }
@@ -754,8 +776,6 @@ struct ElimPart<'a, I> {
 impl<I: Index> ElimPart<'_, I> {
     fn fill(&mut self, sh: &ElimShared<'_, I>) {
         let h = sh.h;
-        // per eliminated block: its observers' widths so far, with their counts
-        let mut seen_widths: Vec<(usize, usize)> = Vec::new();
         for slot in self.slots.clone() {
             let ls = slot - self.slots.start;
             let e = sh.eliminated[slot];
@@ -766,27 +786,12 @@ impl<I: Index> ElimPart<'_, I> {
             self.diag[ls] = d;
             let list = &sh.obs[sh.obs_ptr[slot]..sh.obs_ptr[slot + 1]];
             let ew = h.col_span(e).len();
-            // Which GEMM shapes this problem actually needs, and how many
-            // contributions each carries. The widths are in hand here, so the
-            // census is free; a caller uses it to see whether the reduction is
-            // running on unrolled kernels or on the nano-gemm fallback. Every
-            // stage counts: the pair GEMMs, the reduction's one-column rhs
-            // update, and back-substitution's one-column update with the widths
-            // the other way round.
-            let shapes = &mut self.shapes;
-            let mut count_shape = |wa: usize, we: usize, wb: usize, n: usize| {
-                match shapes.iter_mut().find(|(k, _)| *k == (wa, we, wb)) {
-                    Some((_, c)) => *c += n,
-                    None => shapes.push(((wa, we, wb), n)),
-                }
-            };
             // one pass over the observers, each width read once: the observer
-            // arrays, whether all observers share a width and orientation, the
-            // census, and the sums of the flops' closed form
+            // arrays, whether all observers share a width and orientation, and
+            // the sums of the flops' closed form
             let mut panel_cols = 0usize;
             let mut uniform = list.first().map(|&(_, tr, ob)| (h.col_span(ob.zx()).len(), tr));
             let (mut sum_w, mut sum_w2) = (0.0f64, 0.0f64);
-            seen_widths.clear();
             for (i, &(hb, tr, oblk)) in list.iter().enumerate() {
                 let o = sh.obs_ptr[slot] + i - self.obs_base;
                 let span = h.col_span(oblk.zx());
@@ -802,18 +807,6 @@ impl<I: Index> ElimPart<'_, I> {
                 if uniform.is_some_and(|(uw, ut)| uw != w || ut != tr) {
                     uniform = None;
                 }
-                // the pairs (a, b), a <= b, counted at b against the widths of
-                // the observers up to it (b's own included): a few widths, not
-                // every a
-                match seen_widths.iter_mut().find(|(sw, _)| *sw == w) {
-                    Some((_, c)) => *c += 1,
-                    None => seen_widths.push((w, 1)),
-                }
-                for &(wa, c) in &seen_widths {
-                    count_shape(wa, ew, w, c);
-                }
-                count_shape(w, ew, 1, 1);
-                count_shape(ew, w, 1, 1);
                 sum_w += w as f64;
                 sum_w2 += (w * w) as f64;
             }
@@ -1030,7 +1023,6 @@ fn symbolic<I: Index>(
                 max_ew: 0,
                 total_pairs: 0,
                 reduce_flops: 0.0,
-                shapes: Vec::new(),
                 missing: None,
             })
             .collect()
@@ -1046,7 +1038,6 @@ fn symbolic<I: Index>(
     let mut total_pairs = 0usize;
     // each term an integer below 2^53: the sum is exact in any order
     let mut reduce_flops = 0.0f64;
-    let mut shapes: Vec<((usize, usize, usize), usize)> = Vec::new();
     for t in &tasks {
         if let Some(block) = t.missing {
             return Err(SchurError::MissingDiagonal { block });
@@ -1055,13 +1046,6 @@ fn symbolic<I: Index>(
         max_ew = max_ew.max(t.max_ew);
         total_pairs += t.total_pairs;
         reduce_flops += t.reduce_flops;
-        // in the order the shapes are first met, as one range would list them
-        for &(k, n) in &t.shapes {
-            match shapes.iter_mut().find(|(sk, _)| *sk == k) {
-                Some((_, c)) => *c += n,
-                None => shapes.push((k, n)),
-            }
-        }
     }
     drop(tasks);
     drop(shared);
@@ -1314,7 +1298,6 @@ fn symbolic<I: Index>(
         stamp: Stamp::new(),
         tile_pairs,
         copy_ptr,
-        shapes,
         max_panel,
         max_ew,
         reduce_flops,
@@ -3767,7 +3750,7 @@ mod tests {
         // The one-column updates run once per observation, so they need a
         // kernel as much as the pair GEMMs do. A census that skipped them
         // would let those stages sit on the fallback unseen.
-        for &((wa, we, wb), _) in sym.gemm_shapes() {
+        for &((wa, we, wb), _) in &sym.gemm_shapes() {
             assert!(has_fixed_kernel(wa, we, wb), "no kernel for ({}, {}, {})", wa, we, wb);
         }
     }
