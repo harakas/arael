@@ -2181,7 +2181,9 @@ fn shared_camera_graphs_survive_changes_to_the_observation_lists() {
 /// [`shared_camera_graphs_survive_changes_to_the_observation_lists`] of
 /// the f32 scene, on every device, Metal's included: the session ends where
 /// a fresh solver on the same device does (the f32 routes of the device and
-/// the CPU part by about 1e-4 in four steps).
+/// the CPU part by about 1e-4 in four steps). Two f32 solves on one device
+/// end up to about 1.5e-5 apart: the split camera sums add their parts in
+/// a varying order.
 #[test]
 fn f32_shared_camera_graphs_survive_changes_to_the_observation_lists() {
     use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
@@ -2198,7 +2200,7 @@ fn f32_shared_camera_graphs_survive_changes_to_the_observation_lists() {
             assert!(looped(session.solver().gpu_report()), "{}", label(&d));
             assert!(result.accepted_iterations >= 2, "{}", label(&d));
             let (a, b) = (result.end_cost, reference.end_cost);
-            assert!((a - b).abs() <= 1e-5 * b, "{} split {split}: {a} vs {b}", label(&d));
+            assert!((a - b).abs() <= 5e-5 * b, "{} split {split}: {a} vs {b}", label(&d));
         }
     }
 }
