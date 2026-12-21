@@ -400,6 +400,13 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         }
     }
 
+    fn big_update_targets(&self) -> Option<(usize, usize)> {
+        match &self.solve {
+            Solve::Factor { factor, .. } => Some(factor.big_update_targets()),
+            Solve::Cg(_) => None,
+        }
+    }
+
     fn solve_reduced(&mut self, hvals: &[T], grad: &[T], delta: &mut [T]) -> Result<Option<SolveStats>, DeviceFailure> {
         let dev = self.dev.clone();
         let _scope = Scope::new(&*dev, "solve_reduced");

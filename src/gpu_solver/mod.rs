@@ -101,6 +101,10 @@ pub(crate) trait GpuSolver<T>: Send {
     /// The device factor's levels that take the wide update, with its block
     /// and tile (`GpuFactor::wide_update_levels`); `None` without a device factor.
     fn wide_factor_levels(&self) -> Option<(usize, u32, u32)>;
+    /// The device factor's targets of big updates in pair tiles and in
+    /// target tiles (`GpuFactor::big_update_targets`); `None` without a
+    /// device factor.
+    fn big_update_targets(&self) -> Option<(usize, usize)>;
     /// One damped solve on the device from the damped H's tile values and
     /// the gradient, the step into `delta`, with what it took; `None` when
     /// an eliminated block or S is not positive definite.

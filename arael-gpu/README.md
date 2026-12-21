@@ -114,7 +114,8 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `diag_warps` | warps per diagonal tile: 1 or 4 | 4 NVIDIA and AMD, 1 Apple and the CPU device |
 | `trsv_wide` | the narrowest supernode whose triangular solves run over many blocks | 512 discrete, 1024 integrated |
 | `trsv_block` | columns per launch of those solves | 128 discrete, 256 integrated |
-| `pair_tiles` | whether a big update is tiled in its own rows and columns | off in f32 discrete, else on |
+| `pair_tiles` | whether every target's big updates are tiled in their own rows and columns (pair tiles) or in the target's (target tiles) | per target by `pair_tiles_above` |
+| `pair_tiles_above` | a target's big updates take pair tiles when target tiles execute more than this many times their multiply-adds | 2 in f32 discrete, else 0 (pair tiles) |
 | `lookahead` | whether a column group's trailing update overlaps the next group's steps, on the side stream | off |
 | `wide_syrk_bytes` | a level whose panel-step supernodes hold at least this many bytes takes the wide update (`wide_syrk_block`, `wide_syrk_tile`) | the L2 cache discrete, none integrated or with no cache size reported |
 | `wide_syrk_block`, `wide_syrk_tile` | the column group and tile of the wide update | 512 and 128 in f32 (256 and 64 on Apple), 256 and 32 in f64 |

@@ -247,6 +247,9 @@ pub struct GpuSupernodal<F: Scalar, D: Device> {
     wide_block: u32,
     /// The wide update's tile ([`GpuSupernodalParams::wide_syrk_tile`]).
     wide_tile: u32,
+    /// The targets of big updates in pair tiles and in target tiles
+    /// ([`GpuSupernodalParams::pair_tiles_above`]).
+    big_update_targets: (usize, usize),
     /// Rows per block of `k_trsm` ([`GpuSupernodalParams::trsm_rows`]).
     trsm_rows: u32,
     /// Threads per block of `k_potf2`: its warps
@@ -337,6 +340,10 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         let plan = Plan::new(sn, asym);
         let lw = build_levels(&plan, params, dev.arch(), dev.l2_cache_bytes(), fs);
         let any_wide = lw.iter().any(|w| w.wide);
+        let big_update_targets = {
+            let count = |items: &[u32], words: usize| items.chunks(words).map(|it| it[0]).collect::<std::collections::BTreeSet<u32>>().len();
+            lw.iter().fold((0, 0), |(p, t), w| (p + count(&w.pair_tiles, plan::PAIR_TILE), t + count(&w.big_items, plan::BIG_ITEM)))
+        };
         let lu = params.lane_unroll.unwrap_or(if fs == 4 { 4 } else { 8 });
         assert!(lu >= 2 && lu.is_multiple_of(2), "the lane unroll is even and at least 2");
         // room for every array and its alignment, so the block is not regrown
@@ -516,6 +523,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             syrk_block,
             wide_block,
             wide_tile,
+            big_update_targets,
             trsm_rows,
             potf2_threads: diag_warps * NB as u32,
             n_inv: n_inv as u32,
@@ -552,6 +560,13 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// of that update.
     pub fn wide_update_levels(&self) -> (usize, u32, u32) {
         (self.levels.iter().filter(|l| l.wide).count(), self.wide_block, self.wide_tile)
+    }
+
+    /// The supernodes whose big descendant updates take pair tiles, and
+    /// those whose updates take target tiles
+    /// ([`GpuSupernodalParams::pair_tiles_above`]).
+    pub fn big_update_targets(&self) -> (usize, usize) {
+        self.big_update_targets
     }
 
     /// The device the factor runs on.
@@ -980,6 +995,14 @@ impl<D: Device> GpuFactor<D> {
             GpuFactor::F64(f) => f.wide_update_levels(),
         }
     }
+
+    /// As [`GpuSupernodal::big_update_targets`].
+    pub fn big_update_targets(&self) -> (usize, usize) {
+        match self {
+            GpuFactor::F32(f) => f.big_update_targets(),
+            GpuFactor::F64(f) => f.big_update_targets(),
+        }
+    }
 }
 
 /// The kernel sizes the device chooses ([`GpuSupernodalParams`]'s
@@ -1092,6 +1115,7 @@ mod tests {
             trsv_wide: None,
             trsv_block: None,
             pair_tiles: None,
+            pair_tiles_above: None,
             lookahead: None,
             wide_syrk_bytes: None,
             wide_syrk_block: None,
@@ -1121,6 +1145,13 @@ mod tests {
     /// `cut_updates`: both on every device, whichever it takes by default.
     fn both_big_updates() -> [GpuSupernodalParams; 2] {
         [false, true].map(|p| GpuSupernodalParams { pair_tiles: Some(p), ..cut_updates() })
+    }
+
+    /// The big updates of `sn` split between the two by target: half the
+    /// targets in pair tiles, half in target tiles, cut as `cut_updates`.
+    fn mixed_big_updates(sn: &SupernodalSymbolic, a: &SymbolicSparseBlockColMat<SparseIndex>, arch: &crate::Arch) -> GpuSupernodalParams {
+        let ratios = plan::tile_work_ratios(&Plan::new(sn, a), &cut_updates(), arch);
+        GpuSupernodalParams { pair_tiles: None, pair_tiles_above: Some(plan::split_ratio(&ratios)), ..cut_updates() }
     }
 
     /// Every supernode the small kernel holds on it, however wide or tall.
@@ -1187,7 +1218,11 @@ mod tests {
         let [targets, pairs] = both_big_updates().map(|kn| plan::build_levels(&Plan::new(&sn, a.symbolic()), &kn, dev.arch(), dev.l2_cache_bytes(), 8));
         assert!(targets.iter().any(|w| w.big_items.chunks(plan::BIG_ITEM).any(|it| it[7] == 1)), "a tile cut between items");
         assert!(pairs.iter().any(|w| w.pair_tiles.chunks(plan::PAIR_TILE).any(|it| it[7] != 0)), "a pair tile cut along k");
-        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere()].into_iter().chain(both_syrks()).chain(both_big_updates()) {
+        // the mixed plan takes both kinds
+        let mixed = mixed_big_updates(&sn, a.symbolic(), dev.arch());
+        let lw = plan::build_levels(&Plan::new(&sn, a.symbolic()), &mixed, dev.arch(), dev.l2_cache_bytes(), 8);
+        assert!(lw.iter().any(|w| !w.big_items.is_empty()) && lw.iter().any(|w| !w.pair_tiles.is_empty()), "targets in target tiles and in pair tiles");
+        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()) {
             let mut g = GpuSupernodal::<f64, _>::new(&dev, &sn, a.symbolic(), &params, Wide::F64).unwrap();
             assert!(sn.n_supernodes() > 20, "a tree with levels");
             if params.chain_flops_f64 == f64::INFINITY {
@@ -1228,7 +1263,8 @@ mod tests {
         let tiles: Vec<&[u32]> = pairs.iter().flat_map(|w| w.pair_tiles.chunks(plan::PAIR_TILE)).collect();
         assert!(tiles.iter().any(|it| it[2] == it[3]) && tiles.iter().any(|it| it[2] != it[3]), "diagonal and other pair tiles");
         assert!(tiles.iter().any(|it| it[7] != 0), "a pair tile cut along k");
-        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere()].into_iter().chain(both_syrks()).chain(both_big_updates()) {
+        let mixed = mixed_big_updates(&sn, a.symbolic(), dev.arch());
+        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()) {
             let mut g = GpuSupernodal::<f32, _>::new(&dev, &sn, a.symbolic(), &params, wide(&*dev)).unwrap();
             if params.chain_flops_f32 == f64::INFINITY {
                 assert!(g.chained_levels() > 0 && g.chained_levels() == g.path_levels(), "the levels of one small supernode in chains");

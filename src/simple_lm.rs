@@ -7813,11 +7813,17 @@ impl<T> SparseFaer<T> {
         Ok(())
     }
 
-    /// Logs the device factor's levels that take the wide update, if any.
-    fn log_wide_factor(&self) {
+    /// Logs the device factor's routes: the levels that take the wide
+    /// update, if any, and how its big updates are tiled.
+    fn log_device_factor(&self) {
         #[cfg(feature = "gpu")]
-        if let Some((n, block, tile)) = self.gpu.solver.as_ref().and_then(|g| g.wide_factor_levels()).filter(|w| w.0 > 0) {
-            info!("gpu: the factor's {n} largest levels update in blocks of {block} columns, tiles of {tile} (their panels outgrow the device's cache)");
+        if let Some(g) = self.gpu.solver.as_ref() {
+            if let Some((n, block, tile)) = g.wide_factor_levels().filter(|w| w.0 > 0) {
+                info!("gpu: the factor's {n} largest levels update in blocks of {block} columns, tiles of {tile} (their panels outgrow the device's cache)");
+            }
+            if let Some((pairs, tiles)) = g.big_update_targets().filter(|t| t.0 + t.1 > 0) {
+                info!("gpu: the factor's big updates: {pairs} targets in pair tiles, {tiles} in target tiles");
+            }
         }
     }
 
@@ -8563,7 +8569,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 sn.n_supernodes(),
                 sn.factor_val_count(),
             );
-            self.log_wide_factor();
+            self.log_device_factor();
         }
         self.sn_whole = order_kind.map(|k| (Arc::new(hsym.clone()), k));
         self.sn_sym = Some(Arc::new(sn));
@@ -10094,7 +10100,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 Some(arael_gpu::TileOrder::Pairs) => info!("gpu: the reduced system's tiles are formed by pair count, most first"),
                 None => {}
             }
-            self.log_wide_factor();
+            self.log_device_factor();
         }
         self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)
     }

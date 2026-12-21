@@ -250,12 +250,22 @@ pub struct GpuSupernodalParams {
     /// multiple of 32. `None` (the default) takes the device's value
     /// ([`Self::trsv_block_on`]).
     pub trsv_block: Option<u32>,
-    /// Whether a big descendant update is cut into tiles of its own rows
-    /// and columns, each added into the target atomically (`true`), or into
-    /// the target's 64 x 64 tiles, each summing the parts of several
-    /// updates before it is written (`false`). `None` (the default) takes
-    /// the device's value ([`Self::pair_tiles_on`]).
+    /// Whether every target's big descendant updates are cut into pair
+    /// tiles (`true`) or into target tiles (`false`). A pair tile is a
+    /// 64 x 64 tile of an update's own rows and columns, added into the
+    /// target atomically. A target tile is a 64 x 64 tile of the target,
+    /// summing the parts of several updates before it is written. `None`
+    /// (the default) chooses per target by
+    /// [`pair_tiles_above`](Self::pair_tiles_above).
     pub pair_tiles: Option<bool>,
+    /// With [`pair_tiles`](Self::pair_tiles) unset, a target's big updates
+    /// take pair tiles when their target tiles execute more than this many
+    /// times the pair tiles' multiply-adds. A target tile executes whole
+    /// for every update that lands in it, so an update whose rows spread
+    /// over many tiles executes mostly zeros there. 0: pair tiles for every
+    /// target. `None` (the default) takes the device's value
+    /// ([`Self::pair_tiles_above_on`]).
+    pub pair_tiles_above: Option<f64>,
     /// Whether the panel steps look ahead: the last step of a column group
     /// ([`syrk_block`](Self::syrk_block)) updates the next group's columns
     /// first, and the rest of its update runs on the main stream while the
@@ -368,12 +378,36 @@ impl GpuSupernodalParams {
         self.trsv_block.unwrap_or(if arch.integrated { 256 } else { 128 })
     }
 
-    /// The [`pair_tiles`](Self::pair_tiles) used on the device `arch` for a
-    /// factor of `fs`-byte scalars (4 or 8): the value set, else `true` on
-    /// an integrated GPU and the CPU device, and on a discrete GPU `true`
-    /// for an f64 factor, `false` for an f32 one.
-    pub fn pair_tiles_on(&self, arch: &crate::Arch, fs: usize) -> bool {
-        self.pair_tiles.unwrap_or(arch.integrated || fs == 8)
+    /// The [`pair_tiles_above`](Self::pair_tiles_above) used on the device
+    /// `arch` for a factor of `fs`-byte scalars (4 or 8): 0 with
+    /// [`pair_tiles`](Self::pair_tiles) `true`, infinity with it `false`,
+    /// else the value set, else 0 on an integrated GPU and the CPU device
+    /// and for an f64 factor, 2 for an f32 factor on a discrete GPU.
+    ///
+    /// ```
+    /// use arael_gpu::{Arch, GpuSupernodalParams, Vendor};
+    /// let arch = Arch {
+    ///     name: "a discrete GPU".into(),
+    ///     vendor: Vendor::Nvidia,
+    ///     target: "sm_89".into(),
+    ///     warp: 32,
+    ///     shared_bytes: 48 << 10,
+    ///     multiprocessors: 128,
+    ///     has_f64: true,
+    ///     flushes_subnormals: false,
+    ///     integrated: false,
+    /// };
+    /// let params = GpuSupernodalParams::default();
+    /// assert_eq!((params.pair_tiles_above_on(&arch, 4), params.pair_tiles_above_on(&arch, 8)), (2.0, 0.0));
+    /// let off = GpuSupernodalParams { pair_tiles: Some(false), ..params };
+    /// assert_eq!(off.pair_tiles_above_on(&arch, 8), f64::INFINITY);
+    /// ```
+    pub fn pair_tiles_above_on(&self, arch: &crate::Arch, fs: usize) -> f64 {
+        match self.pair_tiles {
+            Some(true) => 0.0,
+            Some(false) => f64::INFINITY,
+            None => self.pair_tiles_above.unwrap_or(if arch.integrated || fs == 8 { 0.0 } else { 2.0 }),
+        }
     }
 
     /// The [`lookahead`](Self::lookahead) used on the device `arch`: the
@@ -456,6 +490,7 @@ impl Default for GpuSupernodalParams {
             trsv_wide: None,
             trsv_block: None,
             pair_tiles: None,
+            pair_tiles_above: None,
             lookahead: None,
             wide_syrk_bytes: None,
             wide_syrk_block: None,
@@ -807,14 +842,16 @@ const MIN_ITEM_WORK: f64 = (TB * TB * TK * 2) as f64;
 /// for a factor of `fs`-byte scalars: every supernode's work sorted into
 /// its level and cut into blocks, with the sizes of `kn` that the device
 /// chooses (the panel steps' `syrk_block`, `syrk_tile` and `trsm_rows`, or
-/// their wide update's, the solve's `gemv_work`).
+/// their wide update's, the solve's `gemv_work`, the targets in pair tiles
+/// by `pair_tiles_above`).
 pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arch, l2: usize, fs: usize) -> Vec<LevelWork> {
     let narrow = (kn.syrk_block_on(arch, fs) as usize, kn.syrk_tile_on(arch, fs));
     let wide_sizes = (kn.wide_syrk_block_on(arch, fs) as usize, kn.wide_syrk_tile_on(arch, fs));
     let wide_bytes = kn.wide_syrk_bytes_on(arch, l2);
     let trsm_rows = kn.trsm_rows_on(arch);
     let gemv_work = kn.gemv_work_on(arch);
-    let pair_tiles = kn.pair_tiles_on(arch, fs);
+    let pair_tiles_above = kn.pair_tiles_above_on(arch, fs);
+    assert!(pair_tiles_above >= 0.0, "pair_tiles_above {pair_tiles_above} is at least 0");
     let mut lw: Vec<LevelWork> = (0..p.nlevels).map(|_| LevelWork::default()).collect();
     let mut g_works = vec![0usize; p.nlevels];
     let mut small_pairs: Vec<Vec<usize>> = vec![Vec::new(); p.nlevels];
@@ -879,48 +916,30 @@ pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arc
                 small_pairs[p.level[s]].push(pi);
             }
         }
-        if pair_tiles {
-            // the big pairs' TB x TB tiles of their own m x kw blocks, those
-            // reaching the lower part (pair row i >= column j: the first kw
-            // rows are the target's columns, and the maps increase)
-            let tb = TB as u32;
+        // the big pairs in pair tiles, or in target tiles unless those
+        // execute more than `pair_tiles_above` times the pair tiles' work
+        let ranges: Vec<TileRanges> = if pair_tiles_above == 0.0 { Vec::new() } else { bigs.iter().map(|&pi| tile_ranges(p, pi)).collect() };
+        let in_pair_tiles = pair_tiles_above == 0.0
+            || (pair_tiles_above.is_finite() && {
+                let dq = |pi: usize| p.dims[2 * p.pairs[pi].d as usize];
+                let target: f64 = bigs.iter().zip(&ranges).map(|(&pi, (rr, cc))| slab_work(dq(pi)) * lower_tiles(rr, cc) as f64).sum();
+                let pair: f64 = bigs.iter().map(|&pi| pair_tile_cuts(&p.pairs[pi]).map(|(i0, j0, _, _)| pair_tile_work(dq(pi), i0 == j0)).sum::<f64>()).sum();
+                target > pair_tiles_above * pair
+            });
+        if in_pair_tiles {
             for &pi in &bigs {
-                let pr = &p.pairs[pi];
-                for i0 in (0..pr.m).step_by(TB) {
-                    for j0 in (0..pr.kw.min(i0 + tb)).step_by(TB) {
-                        w.pair_tiles.extend_from_slice(&[s as u32, pi as u32, i0, j0, (pr.m - i0).min(tb), (pr.kw - j0).min(tb), 0, 0]);
-                    }
+                for (i0, j0, nr, nc) in pair_tile_cuts(&p.pairs[pi]) {
+                    w.pair_tiles.extend_from_slice(&[s as u32, pi as u32, i0, j0, nr, nc, 0, 0]);
                 }
             }
             continue;
         }
-        // the big pairs' rectangles per tile of the target: the maps are monotonic,
-        // so the rows of a pair landing in one tile row are a range, likewise the
-        // columns; tiles above the diagonal are skipped
+        // the big pairs' rectangles per target tile; tiles above the
+        // diagonal are skipped
         let mut btiles: HashMap<u64, Vec<BigRect>> = HashMap::new();
-        for &pi in &bigs {
-            let pr = &p.pairs[pi];
-            let rmap = &p.rmap[p.pr_rmap[pi] as usize..][..pr.m as usize];
-            let cmap = &p.cmap[p.pr_cmap[pi] as usize..][..pr.kw as usize];
-            let tb = TB as u32;
-            let ranges = |map: &[u32]| -> Vec<(u32, u32, u32)> {
-                let mut out = Vec::new();
-                let mut i = 0usize;
-                while i < map.len() {
-                    let t = map[i] / tb;
-                    let mut i1 = i;
-                    while i1 < map.len() && map[i1] / tb == t {
-                        i1 += 1;
-                    }
-                    out.push((t, i as u32, i1 as u32));
-                    i = i1;
-                }
-                out
-            };
-            let rr = ranges(rmap);
-            let cc = ranges(cmap);
-            for r in &rr {
-                for c in &cc {
+        for (&pi, (rr, cc)) in bigs.iter().zip(&ranges) {
+            for r in rr {
+                for c in cc {
                     if r.0 >= c.0 {
                         btiles
                             .entry(((r.0 as u64) << 20) | c.0 as u64)
@@ -1210,6 +1229,54 @@ fn split_big(w: &mut LevelWork, p: &Plan, blocks: usize) {
     w.big_items = items.concat();
 }
 
+/// A pair's rows and its columns by the target tile row (column) they land
+/// in: (tile, first, end) per tile, in order.
+type TileRanges = (Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>);
+
+/// [`TileRanges`] of pair `pi`. The row and column maps increase, so the
+/// rows landing in one tile row are a range, likewise the columns.
+fn tile_ranges(p: &Plan, pi: usize) -> TileRanges {
+    let pr = &p.pairs[pi];
+    let ranges = |map: &[u32]| -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < map.len() {
+            let t = map[i] / TB as u32;
+            let mut i1 = i;
+            while i1 < map.len() && map[i1] / TB as u32 == t {
+                i1 += 1;
+            }
+            out.push((t, i as u32, i1 as u32));
+            i = i1;
+        }
+        out
+    };
+    (ranges(&p.rmap[p.pr_rmap[pi] as usize..][..pr.m as usize]), ranges(&p.cmap[p.pr_cmap[pi] as usize..][..pr.kw as usize]))
+}
+
+/// The target tiles a pair lands in at or below the target's diagonal:
+/// the (row range, column range) combinations of its [`TileRanges`] with
+/// tile row >= tile column.
+fn lower_tiles(rr: &[(u32, u32, u32)], cc: &[(u32, u32, u32)]) -> usize {
+    let mut j = 0;
+    rr.iter()
+        .map(|r| {
+            while j < cc.len() && cc[j].0 <= r.0 {
+                j += 1;
+            }
+            j
+        })
+        .sum()
+}
+
+/// The TB x TB pair tiles of `pr`'s m x kw block that reach its lower part
+/// (pair row i >= column j: the first kw rows are the target's columns,
+/// and the maps increase): first row, first column, rows, columns.
+fn pair_tile_cuts(pr: &Pair) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
+    let tb = TB as u32;
+    (0..pr.m).step_by(TB).flat_map(move |i0| (0..pr.kw.min(i0 + tb)).step_by(TB).map(move |j0| (i0, j0, (pr.m - i0).min(tb), (pr.kw - j0).min(tb))))
+}
+
 /// The multiply-adds `k_big_pair` executes for a pair tile over `k`
 /// columns: the whole TB x TB tile, 10 of its 16 sub-blocks on a diagonal
 /// tile (`diag`, the others lie above the diagonal).
@@ -1254,11 +1321,48 @@ fn slab_work(k: u32) -> f64 {
     (TB * TB) as f64 * k.next_multiple_of(TK as u32) as f64
 }
 
+/// Per target, the multiply-adds of its big updates in target tiles
+/// (from a plan of target tiles only) over those in pair tiles (from a
+/// plan of pair tiles only), by target, on the device `arch`.
+#[cfg(test)]
+pub(crate) fn tile_work_ratios(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arch) -> std::collections::BTreeMap<u32, f64> {
+    use std::collections::BTreeMap;
+    let dq = |pi: u32| p.dims[2 * p.pairs[pi as usize].d as usize];
+    let (mut target, mut pair) = (BTreeMap::<u32, f64>::new(), BTreeMap::<u32, f64>::new());
+    for w in build_levels(p, &GpuSupernodalParams { pair_tiles: Some(false), ..*kn }, arch, 0, 8) {
+        for r in w.big_rects.chunks(5) {
+            *target.entry(p.pairs[r[0] as usize].s).or_default() += slab_work(dq(r[0]));
+        }
+    }
+    for w in build_levels(p, &GpuSupernodalParams { pair_tiles: Some(true), ..*kn }, arch, 0, 8) {
+        for it in w.pair_tiles.chunks(PAIR_TILE) {
+            *pair.entry(it[0]).or_default() += pair_tile_work(if it[7] > 0 { it[7] - it[6] } else { dq(it[1]) }, it[2] == it[3]);
+        }
+    }
+    assert_eq!(target.keys().collect::<Vec<_>>(), pair.keys().collect::<Vec<_>>(), "the same targets in both plans");
+    target.iter().map(|(&s, t)| (s, t / pair[&s])).collect()
+}
+
+/// A [`GpuSupernodalParams::pair_tiles_above`] that splits `ratios`
+/// ([`tile_work_ratios`]) near their middle: at the gap between two
+/// different ratios closest to it, so about half the targets take pair
+/// tiles, the others target tiles.
+#[cfg(test)]
+pub(crate) fn split_ratio(ratios: &std::collections::BTreeMap<u32, f64>) -> f64 {
+    let mut sorted: Vec<f64> = ratios.values().copied().collect();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    let gap = (1..sorted.len()).filter(|&i| sorted[i - 1] < sorted[i]).min_by_key(|&i| i.abs_diff(mid));
+    let i = gap.unwrap_or_else(|| panic!("targets of different ratios: {sorted:?}"));
+    (sorted[i - 1] + sorted[i]) / 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::grid_spd;
     use arael_faer::supernodal::{SupernodalParams, nd_block_order};
+    use std::collections::BTreeSet;
 
     fn analyse(k: usize) -> (Plan, SupernodalSymbolic, SymbolicSparseBlockColMat<SparseIndex>) {
         let (a, _, _) = grid_spd(k, &[3, 6], 7);
@@ -1445,6 +1549,7 @@ mod tests {
             trsv_wide: None,
             trsv_block: None,
             pair_tiles: Some(false),
+            pair_tiles_above: None,
             lookahead: None,
             wide_syrk_bytes: None,
             wide_syrk_block: None,
@@ -1513,17 +1618,44 @@ mod tests {
         }
     }
 
-    /// Unset, the big updates take pair tiles on an integrated device and
-    /// for an f64 factor on a discrete one; set, what it says on every
-    /// device.
+    /// Unset, every target's big updates take pair tiles on an integrated
+    /// device and for an f64 factor on a discrete one, and an f32 factor
+    /// on a discrete one chooses per target; set, what it says on every
+    /// device, `pair_tiles` over `pair_tiles_above`.
     #[test]
     fn the_pair_tiles_are_the_devices_unless_set() {
         let unset = GpuSupernodalParams::default();
         let (int, dis) = (arch(2, 32, true), discrete(128));
-        assert_eq!((unset.pair_tiles_on(&int, 8), unset.pair_tiles_on(&int, 4)), (true, true));
-        assert_eq!((unset.pair_tiles_on(&dis, 8), unset.pair_tiles_on(&dis, 4)), (true, false));
-        let set = GpuSupernodalParams { pair_tiles: Some(false), ..unset };
-        assert_eq!((set.pair_tiles_on(&int, 4), set.pair_tiles_on(&dis, 8)), (false, false));
+        assert_eq!((unset.pair_tiles_above_on(&int, 8), unset.pair_tiles_above_on(&int, 4)), (0.0, 0.0));
+        assert_eq!((unset.pair_tiles_above_on(&dis, 8), unset.pair_tiles_above_on(&dis, 4)), (0.0, 2.0));
+        let above = GpuSupernodalParams { pair_tiles_above: Some(3.0), ..unset };
+        assert_eq!((above.pair_tiles_above_on(&int, 8), above.pair_tiles_above_on(&dis, 4)), (3.0, 3.0));
+        let off = GpuSupernodalParams { pair_tiles: Some(false), ..above };
+        assert_eq!((off.pair_tiles_above_on(&int, 4), off.pair_tiles_above_on(&dis, 8)), (f64::INFINITY, f64::INFINITY));
+        let on = GpuSupernodalParams { pair_tiles: Some(true), ..above };
+        assert_eq!(on.pair_tiles_above_on(&dis, 4), 0.0);
+    }
+
+    /// With `pair_tiles_above` between the targets' ratios of target-tile
+    /// to pair-tile work, the targets above it take pair tiles and the
+    /// others target tiles, in one plan; every element is still summed over
+    /// its k once.
+    #[test]
+    fn each_target_takes_the_tiles_its_ratio_picks() {
+        let (p, _, _) = analyse(40);
+        let base = every_kernel_busy();
+        let ratios = tile_work_ratios(&p, &base, &discrete(1));
+        let above = split_ratio(&ratios);
+        let kn = GpuSupernodalParams { pair_tiles: None, pair_tiles_above: Some(above), ..base };
+        for multiprocessors in [1, 10_000] {
+            check_coverage_of(40, &kn, multiprocessors, true);
+            let lw = build_levels(&p, &kn, &discrete(multiprocessors), TEST_L2, 8);
+            let in_pairs: BTreeSet<u32> = lw.iter().flat_map(|w| w.pair_tiles.chunks(PAIR_TILE).map(|it| it[0])).collect();
+            let in_targets: BTreeSet<u32> = lw.iter().flat_map(|w| w.big_items.chunks(BIG_ITEM).map(|it| it[0])).collect();
+            for (&s, &r) in &ratios {
+                assert_eq!((in_pairs.contains(&s), in_targets.contains(&s)), (r > above, r <= above), "target {s}, ratio {r}, above {above}");
+            }
+        }
     }
 
     /// The big updates tiled in the pairs' own rows and columns: every
