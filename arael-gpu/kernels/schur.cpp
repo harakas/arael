@@ -196,8 +196,10 @@ DEVICE_INLINE void tile_products(THREAD R* acc, THREAD const u32* ij, u32 n, u32
 // Each pair's expanded record (PX_REC words) for k_schur_tiles, grouped by
 // tile of S from the tile's first pair (ST_PAIR_PTR): of its observer of
 // the tile's row block (oa) the value offset of W in w, of its observer of
-// the column block (ob) the value offset of its coupling tile in h and its
-// sizes. Once per structure, a thread a pair: its eliminated block found
+// the column block (ob) the value offset of its coupling tile in h; ob's
+// sizes are the column's SK_PAIR_DIMS, or, when the column's observers
+// differ in sizes (PAIR_MIXED), written at PAIR_SIDE_AT plus the pair's
+// place. Once per structure, a thread a pair: its eliminated block found
 // among the blocks' first pairs (SE_PAIR_PTR), within the block its k-th
 // pair, by ob then oa: (oa, ob) = (first + i, first + j) with k = j (j + 1)
 // / 2 + i, i <= j (so kept(oa) <= kept(ob)); the tile of row kept(oa)
@@ -251,7 +253,7 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
     u32 at = plan[H.w[ST_PAIR_PTR] + lo] + atomic_add(cnt + lo, 1u);
     px[PX_REC * at + PX_W_OFF] = plan[H.w[SO] + SO_REC * oa + SO_W_OFF];
     px[PX_REC * at + PX_C_OFF] = rb[SO_CA_OFF];
-    px[PX_REC * at + PX_DIMS] = rb[SO_DIMS];
+    if (plan[H.w[SK_PAIR_DIMS] + b] & PAIR_MIXED) px[H.w[PAIR_SIDE_AT] + at] = rb[SO_DIMS];
 }
 
 // df32: registers uncapped, as capped to fit more blocks the accumulators of
@@ -285,12 +287,16 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
     SHARED_PTR R* cs = cs_all + (unit * TILE_GROUPS + g) * KW * EW;
     u32 val = plan[H.w[ST_VAL_OFF] + t];
     u32 wr = plan[H.w[ST_WR] + t];
-    u32 wc = plan[H.w[ST_WC] + t];
     u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
     u32 copy = plan[H.w[ST_COPY_OFF] + t];
     u32 p0 = plan[H.w[ST_PAIR_PTR] + t];
     u32 p1 = plan[H.w[ST_PAIR_PTR] + t + 1];
+    // the column block's word (SK_PAIR_DIMS): its width, the tile's
+    // columns, and the sizes of the pairs' observers of it, or PAIR_MIXED
+    // (a word per pair, k_schur_pairs)
+    u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
+    u32 wc = DIMS_WO(cd);
     bool diag = a == b;
     // the entries computed: a diagonal tile's upper ones, column by column
     u32 n = diag ? wr * (wr + 1) / 2 : wr * wc;
@@ -328,12 +334,12 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
         // ob observes the tile's column block: C_ob has wc rows
         u32 wb = 0u;
         if (p < p1) {
-            // the pair's expanded record (k_schur_pairs): W_oa's place, C_ob's
-            // and ob's sizes (both observe the pair's eliminated block)
+            // the pair's expanded record (k_schur_pairs): W_oa's place and
+            // C_ob's; ob's sizes (both observe the pair's eliminated block)
             u32 pr = PX_REC * p;
             woff = pairs[pr + PX_W_OFF];
             cb = pairs[pr + PX_C_OFF];
-            u32 db = pairs[pr + PX_DIMS];
+            u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
             we = DIMS_WE(db);
             tb = DIMS_TRANS(db);
             wb = wc;
@@ -427,8 +433,11 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
     SHARED_PTR R* ws = ws_all + (unit * TILE_GROUPS + g) * KW * EW;
     SHARED_PTR R* cs = cs_all + (unit * TILE_GROUPS + g) * KW * EW;
     u32 wr = plan[H.w[ST_WR] + t];
-    u32 wc = plan[H.w[ST_WC] + t];
-    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
+    u32 b = plan[H.w[ST_B] + t];
+    bool diag = plan[H.w[ST_A] + t] == b;
+    // the column block's word, as in k_schur_tiles
+    u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
+    u32 wc = DIMS_WO(cd);
     u32 p0 = part[PT_Q0];
     u32 p1 = part[PT_Q1];
     u32 out = part[PT_OUT];
@@ -464,7 +473,7 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
             u32 pr = PX_REC * p;
             woff = pairs[pr + PX_W_OFF];
             cb = pairs[pr + PX_C_OFF];
-            u32 db = pairs[pr + PX_DIMS];
+            u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
             we = DIMS_WE(db);
             tb = DIMS_TRANS(db);
             wb = wc;

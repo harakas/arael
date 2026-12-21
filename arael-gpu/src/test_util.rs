@@ -170,7 +170,18 @@ pub fn ba_like(np: usize, nl: usize, seed: u64) -> (SparseBlockColMat<SparseInde
 /// as the intrinsics of a camera all images share. Its tile of S has a
 /// pair a landmark, and its tiles with the poses are not square.
 pub fn ba_like_shared(np: usize, nl: usize, shared: usize, seed: u64) -> (SparseBlockColMat<SparseIndex, f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
-    let half = nl / 2;
+    ba_like_with(np, nl, shared, false, seed)
+}
+
+/// [`ba_like_shared`] with every landmark of width 3 and before the poses,
+/// as a bundle adjustment's points: all observers of a kept block have the
+/// same sizes.
+pub fn ba_like_uniform(np: usize, nl: usize, shared: usize, seed: u64) -> (SparseBlockColMat<SparseIndex, f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
+    ba_like_with(np, nl, shared, true, seed)
+}
+
+fn ba_like_with(np: usize, nl: usize, shared: usize, uniform: bool, seed: u64) -> (SparseBlockColMat<SparseIndex, f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
+    let half = if uniform { nl } else { nl / 2 };
     // block ids: landmarks 0..half, poses half..half+np, landmarks half+np..,
     // then the shared block
     let nblk = np + nl + (shared != 0) as usize;
@@ -182,7 +193,7 @@ pub fn ba_like_shared(np: usize, nl: usize, shared: usize, seed: u64) -> (Sparse
         if b == shared_id {
             shared
         } else if is_landmark(b) {
-            if landmark_index(b) % 7 == 3 { 2 } else { 3 }
+            if !uniform && landmark_index(b) % 7 == 3 { 2 } else { 3 }
         } else {
             6
         }
