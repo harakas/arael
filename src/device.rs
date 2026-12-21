@@ -1388,8 +1388,30 @@ type Resolver<'a> = arael_faer::bsc::PositionResolver<'a, arael_faer::SparseInde
 /// Lookups a thread takes at least before the work is split over more.
 pub(crate) const PAR_MIN: usize = 8 * 1024;
 
-/// Slots (entity slots, cross tiles) a thread of [`tiles`] takes at least.
-const TILES_MIN: usize = 1024;
+/// The work a thread of [`tiles`] takes at least, by the cost of an item:
+/// a split wakes the worker pool's threads, which only pays where each
+/// takes enough work. `From<usize>` sets all three to one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TilesMin {
+    /// Entity slots, a tile lookup each.
+    entity: usize,
+    /// Cross tiles, looked up in batches ([`CrossTiles`]).
+    cross: usize,
+    /// The passes of a word or two an item: the cross arrays' fill, the
+    /// check of the rows' order, the scan for each cross slot's first row.
+    cheap: usize,
+}
+
+impl From<usize> for TilesMin {
+    fn from(n: usize) -> Self {
+        TilesMin { entity: n, cross: n, cheap: n }
+    }
+}
+
+/// The device tiles' minimums: small solves (a pose graph of a few thousand
+/// poses, a bundle adjustment of a few dozen cameras) split their lookups,
+/// not their cheap passes.
+const TILES_MIN: TilesMin = TilesMin { entity: 2048, cross: 4096, cheap: PAR_MIN };
 
 /// `f` over `0..n` cut into at most `threads` ranges of at least `min`,
 /// on arael's worker pool (`arael_faer::pool`, the sweeps' threads), each
@@ -1605,8 +1627,8 @@ impl CrossTiles {
 }
 
 /// The tiles of the structure `st` in the pattern `r` resolves, on up to
-/// `threads` threads of at least `min` lookups each: per entity table
-/// `(base, stride, start)` per slot,
+/// `threads` threads of at least `min`'s work each ([`TilesMin`]): per
+/// entity table `(base, stride, start)` per slot,
 /// per cross array `(base, stride, flip)` per slot its instances name,
 /// `flip` 1 when the second side's span is the lower-numbered one and lies
 /// on the tile's rows. Zeros where a side is fixed throughout.
@@ -1616,9 +1638,10 @@ fn tiles(
     slots: &[usize],
     cross_slots: &[usize],
     r: &Resolver<'_>,
-    (threads, min): (usize, usize),
+    (threads, min): (usize, impl Into<TilesMin>),
 ) -> Tiles {
     use crate::store::{device_word, tile_extent};
+    let min: TilesMin = min.into();
     let sym = r.symbolic();
     // a diagonal block square, a cross tile between whole tiles whole
     assert!(sym.parts().0 == sym.parts().1, "H's rows and columns are cut alike");
@@ -1636,7 +1659,7 @@ fn tiles(
     for (e, &ns) in slots.iter().enumerate() {
         // per range its records and keys, whether each of its tiles is its
         // block, whether it has a tile
-        let parts: Vec<(Vec<u32>, Vec<Key>, bool, bool)> = par_ranges(ns, threads, min, r, |range, r| {
+        let parts: Vec<(Vec<u32>, Vec<Key>, bool, bool)> = par_ranges(ns, threads, min.entity, r, |range, r| {
             let (mut all, mut any) = (true, false);
             let mut recs = Vec::with_capacity(3 * range.len());
             let mut keys = Vec::with_capacity(range.len());
@@ -1662,7 +1685,7 @@ fn tiles(
         ekey.push(parts.iter().map(|p| &p.1[..]).collect::<Vec<_>>().concat());
     }
     let mut cross: Vec<Vec<u32>> = cross_slots.iter().map(|&n| vec![0u32; 3 * n]).collect();
-    let mut cross_block: Vec<Vec<u32>> = cross_slots.iter().map(|&n| filled(n, NO_BLOCK, (threads, min))).collect();
+    let mut cross_block: Vec<Vec<u32>> = cross_slots.iter().map(|&n| filled(n, NO_BLOCK, (threads, min.cheap))).collect();
     let cols = Columns::new(sym);
     let mut done: Vec<Vec<bool>> = cross_slots.iter().map(|&n| vec![false; n]).collect();
     for (c, k) in shape.constraints.iter().enumerate() {
@@ -1675,7 +1698,7 @@ fn tiles(
         // and a range of rows starts the runs of a range of slots, which
         // it writes alone. Per pair, whether its slots come so.
         let ns_sides = k.sides.len();
-        let sorted: Vec<bool> = par_ranges(nrows, threads, min, r, |range, _| {
+        let sorted: Vec<bool> = par_ranges(nrows, threads, min.cheap, r, |range, _| {
             let mut ok = vec![true; k.pairs.len()];
             for row in range.start.max(1)..range.end {
                 let (prev, this) = (&rows[(row - 1) * w + ns_sides..row * w], &rows[row * w + ns_sides..(row + 1) * w]);
@@ -1699,7 +1722,7 @@ fn tiles(
             let (ka, kb) = (&ekey[ea][..], &ekey[eb][..]);
             let slot = |row: usize| rows[row * w + q] as usize;
             if sorted[p] {
-                let parts = threads.min(nrows / min.max(1)).max(1);
+                let parts = threads.min(nrows / min.cross.max(1)).max(1);
                 let step = nrows.div_ceil(parts).max(1);
                 let row_cuts: Vec<usize> = (0..=parts).map(|t| (t * step).min(nrows)).collect();
                 // a range starts the runs of the slots above the one its
@@ -1744,7 +1767,7 @@ fn tiles(
                 let first: Vec<core::sync::atomic::AtomicU32> = (0..ns).map(|_| core::sync::atomic::AtomicU32::new(u32::MAX)).collect();
                 {
                     let done = &done[x];
-                    par_ranges(nrows, threads, min, r, |range, _| {
+                    par_ranges(nrows, threads, min.cheap, r, |range, _| {
                         for row in range {
                             let s = slot(row);
                             if !done[s] {
@@ -1754,7 +1777,7 @@ fn tiles(
                     });
                 }
                 // per range of slots, its slices of the records, blocks and marks
-                let parts = threads.min(ns / min.max(1)).max(1);
+                let parts = threads.min(ns / min.cross.max(1)).max(1);
                 let step = ns.div_ceil(parts).max(1);
                 let mut tasks: Vec<(usize, &mut [u32], &mut [u32], &mut [bool])> = cross[x]
                     .chunks_mut(3 * step)
@@ -3514,6 +3537,19 @@ mod tests {
         let one = tiles(&shape, &st, &[s0, s1], &[nrows], &r, (1, usize::MAX));
         let many = tiles(&shape, &st, &[s0, s1], &[nrows], &r, (4, 1));
         assert_eq!(one, many);
+        // each kind of work split while the others are not, and the
+        // minimums the layout takes
+        let none = usize::MAX;
+        let mixes = [
+            TilesMin { entity: 1, cross: none, cheap: none },
+            TilesMin { entity: none, cross: 1, cheap: none },
+            TilesMin { entity: none, cross: none, cheap: 1 },
+            TilesMin { entity: 1, cross: 1, cheap: none },
+            TILES_MIN,
+        ];
+        for min in mixes {
+            assert_eq!(tiles(&shape, &st, &[s0, s1], &[nrows], &r, (4, min)), one, "{min:?}");
+        }
         // every slot's tile is the one the resolver gives its two entities
         // from their first live indices
         let agrees = |t: &Tiles, r: &Resolver<'_>| {
@@ -3555,6 +3591,9 @@ mod tests {
         for par in [(1, usize::MAX), (4, 1)] {
             assert_eq!(tiles(&shape, &st_rev, &[s0, s1], &[nrows], &r, par), one, "{par:?}");
         }
+        for min in mixes {
+            assert_eq!(tiles(&shape, &st_rev, &[s0, s1], &[nrows], &r, (4, min)), one, "{min:?}");
+        }
         // three rows a slot, in runs that straddle the threads' ranges (43
         // rows each), and the same rows reversed
         let run_rows = |order: &mut dyn Iterator<Item = usize>| -> Vec<u32> { order.flat_map(|k| [cols[0][k / 3], cols[1][k / 3], (k / 3) as u32]).collect() };
@@ -3565,6 +3604,10 @@ mod tests {
         assert_eq!(tiles(&shape, &st_runs, &[s0, s1], &[nrows / 3], &r, (7, 1)), runs);
         for par in [(1, usize::MAX), (7, 1)] {
             assert_eq!(tiles(&shape, &st_runs_rev, &[s0, s1], &[nrows / 3], &r, par), runs, "{par:?}");
+        }
+        for min in mixes {
+            assert_eq!(tiles(&shape, &st_runs, &[s0, s1], &[nrows / 3], &r, (7, min)), runs, "{min:?}");
+            assert_eq!(tiles(&shape, &st_runs_rev, &[s0, s1], &[nrows / 3], &r, (7, min)), runs, "{min:?}");
         }
         // the fixed entities have no tile, the others one each, all of its block
         assert_eq!(one.entity[0][21..24], [0, 0, 0]);
