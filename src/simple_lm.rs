@@ -4797,6 +4797,37 @@ pub(crate) fn partition_idx(partition: &[usize]) -> std::vec::Vec<SparseIndex> {
     partition.iter().map(|&p| p as SparseIndex).collect()
 }
 
+/// The positions in `hsym`'s values of H's `n` diagonal scalars, by the
+/// block partition `partition`, into `out` (damping and extract_diagonal
+/// read and write through them). H is stored upper with each column's
+/// rows ascending, so a column's diagonal block is its last; a column
+/// whose last block is not the diagonal is searched, and one without a
+/// diagonal block is `UnconstrainedParameter` of its first parameter.
+fn diagonal_positions(
+    hsym: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
+    partition: &[usize],
+    n: usize,
+    out: &mut Vec<ValueIndex>,
+) -> Result<(), SetupError> {
+    out.clear();
+    out.resize(n, ValueIndex::MAX);
+    for b in 0..partition.len() - 1 {
+        let w = partition[b + 1] - partition[b];
+        let col = hsym.col_range(b);
+        let diag = col
+            .clone()
+            .next_back()
+            .filter(|&x| hsym.blk_row(x) == b)
+            .or_else(|| col.clone().find(|&x| hsym.blk_row(x) == b))
+            .ok_or(SetupError::UnconstrainedParameter { param: partition[b] })?;
+        let base = hsym.val_range(diag).start;
+        for k in 0..w {
+            out[partition[b] + k] = value_index(base + k * (w + 1));
+        }
+    }
+    Ok(())
+}
+
 /// Why the reduced system got the ordering it got. A fill-reducing
 /// ordering pays only where there is fill to reduce: marginalizing shared
 /// landmarks makes the reduced system dense, and on such a matrix AMD
@@ -8249,7 +8280,6 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             return Err(SetupError::IterativeSchurWithoutReduction.into());
         }
         let n = *partition.last().unwrap();
-        let nblk = partition.len() - 1;
         // No scalar CSC, no Schur, no faer factorization on this route.
         matrix.csc = None;
         self.schur = None;
@@ -8260,19 +8290,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
 
         // Scalar diagonal positions inside the block Hessian's diagonal tiles
         // (damping and extract_diagonal read and write through these).
-        self.bdiag_pos.clear();
-        self.bdiag_pos.resize(n, ValueIndex::MAX);
-        for b in 0..nblk {
-            let w = partition[b + 1] - partition[b];
-            let diag = hsym
-                .col_range(b)
-                .find(|&x| hsym.blk_row(x) == b)
-                .ok_or(SetupError::UnconstrainedParameter { param: partition[b] })?;
-            let base = hsym.val_range(diag).start;
-            for k in 0..w {
-                self.bdiag_pos[partition[b] + k] = value_index(base + k * (w + 1));
-            }
-        }
+        diagonal_positions(&hsym, &partition, n, &mut self.bdiag_pos)?;
 
         // Band factorization structure over the whole Hessian, and the scatter
         // map into the block Hessian.
@@ -8378,19 +8396,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
 
         // Scalar diagonal positions inside the block Hessian's diagonal tiles
         // (damping and extract_diagonal read and write through these).
-        self.bdiag_pos.clear();
-        self.bdiag_pos.resize(n, ValueIndex::MAX);
-        for b in 0..nblk {
-            let w = partition[b + 1] - partition[b];
-            let diag = hsym
-                .col_range(b)
-                .find(|&x| hsym.blk_row(x) == b)
-                .ok_or(SetupError::UnconstrainedParameter { param: partition[b] })?;
-            let base = hsym.val_range(diag).start;
-            for k in 0..w {
-                self.bdiag_pos[partition[b] + k] = value_index(base + k * (w + 1));
-            }
-        }
+        diagonal_positions(&hsym, &partition, n, &mut self.bdiag_pos)?;
 
         // The block-level twin of full_symbolic's ordering rule: a NAMED
         // marginalize set (the caller's or the model's -- never one the
@@ -9241,20 +9247,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             info!("schur: grouping {}, {} candidate pairs, {alone} kept blocks alone, max live width {}",
                 grouping_report.status, grouping_report.candidates, grouping_report.width);
         }
-        let nblk = partition.len() - 1;
-        self.bdiag_pos.clear();
-        self.bdiag_pos.resize(n, ValueIndex::MAX);
-        for b in 0..nblk {
-            let w = partition[b + 1] - partition[b];
-            let diag = hsym
-                .col_range(b)
-                .find(|&x| hsym.blk_row(x) == b)
-                .ok_or(SetupError::UnconstrainedParameter { param: partition[b] })?;
-            let base = hsym.val_range(diag).start;
-            for k in 0..w {
-                self.bdiag_pos[partition[b] + k] = value_index(base + k * (w + 1));
-            }
-        }
+        diagonal_positions(&hsym, &partition, n, &mut self.bdiag_pos)?;
 
         let schur = arael_faer::schur::schur_symbolic_threaded(&hsym, &eliminated, self.ctx.threads()).map_err(|e| match e {
             arael_faer::schur::SchurError::CoupledEliminated { row, col } => {
@@ -11105,6 +11098,35 @@ pub(crate) fn solve_spd_band_f32(n: usize, kd: usize, band: &mut [f32], b: &mut 
 #[cfg(test)]
 mod tests {
     use super::{ordering_for, ReducedOrdering};
+
+    /// The diagonal positions are the diagonal tiles' diagonals: blocks of
+    /// widths 2, 1, 3, each column's diagonal its last block; then a column
+    /// whose last block is below its diagonal (searched); then a column
+    /// without its diagonal block (an error naming its first parameter).
+    #[test]
+    fn the_diagonal_positions_are_the_diagonal_tiles_diagonals() {
+        use super::{diagonal_positions, SetupError};
+        use arael_faer::bsc::SymbolicSparseBlockColMat;
+        let partition = [0usize, 2, 3, 6];
+        let p = super::partition_idx(&partition);
+        let build = |cells: &[(usize, usize)]| SymbolicSparseBlockColMat::covering(p.clone(), p.clone(), cells.len(), |k| (partition[cells[k].0], partition[cells[k].1]));
+        let want = |h: &SymbolicSparseBlockColMat<super::SparseIndex>| -> Vec<arael_faer::ValueIndex> {
+            (0..3).flat_map(|b| {
+                let t = h.col_range(b).find(|&t| h.blk_row(t) == b).unwrap();
+                let w = partition[b + 1] - partition[b];
+                (0..w).map(move |k| arael_faer::value_index(h.val_range(t).start + k * (w + 1)))
+            }).collect()
+        };
+        let mut out = Vec::new();
+        let upper = build(&[(0, 0), (1, 1), (0, 2), (1, 2), (2, 2)]);
+        diagonal_positions(&upper, &partition, 6, &mut out).unwrap();
+        assert_eq!(out, want(&upper));
+        let lower = build(&[(0, 0), (1, 0), (1, 1), (2, 1), (2, 2)]);
+        diagonal_positions(&lower, &partition, 6, &mut out).unwrap();
+        assert_eq!(out, want(&lower));
+        let missing = build(&[(0, 0), (0, 1), (2, 2)]);
+        assert!(matches!(diagonal_positions(&missing, &partition, 6, &mut out), Err(SetupError::UnconstrainedParameter { param: 2 })));
+    }
 
     #[cfg(feature = "gpu-cpu")]
     #[test]
