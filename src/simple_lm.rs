@@ -10096,7 +10096,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             }
             #[cfg(feature = "gpu")]
             match self.gpu.solver.as_ref().and_then(|g| g.tile_order()) {
-                Some(arael_gpu::TileOrder::Columns) => info!("gpu: the reduced system's tiles are formed column by column"),
+                Some(arael_gpu::TileOrder::Columns) => info!("gpu: the reduced system's tiles are formed column by column, the kept blocks numbered so that neighbours share the most eliminated blocks"),
                 Some(arael_gpu::TileOrder::Pairs) => info!("gpu: the reduced system's tiles are formed by pair count, most first"),
                 None => {}
             }

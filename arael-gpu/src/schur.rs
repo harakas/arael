@@ -227,13 +227,15 @@ pub enum TileOrder {
     /// By pair count, most first: the longest work starts first and a
     /// block's units finish together.
     Pairs,
-    /// Column by column of S: the tiles of a column share their eliminated
-    /// blocks, so blocks that run together read the same values of W and
-    /// H. A block that would outlast the blocks after it goes first, so a
-    /// reduction of few blocks is taken about as [`TileOrder::Pairs`]
-    /// takes it. Faster where W and H's coupling tiles are several times
-    /// the device's cache: a bundle adjustment of millions of
-    /// observations.
+    /// Column by column of S, the kept blocks renumbered so that blocks
+    /// next to each other share many eliminated blocks (a chain, each next
+    /// block the one sharing the most with the last; a block shared by
+    /// nearly all others last): the tiles that run together share their
+    /// eliminated blocks, so they read the same values of W and H. A block
+    /// that would outlast the blocks after it goes first, so a reduction of
+    /// few blocks is taken about as [`TileOrder::Pairs`] takes it. Faster
+    /// where W and H's coupling tiles are several times the device's cache:
+    /// a bundle adjustment of millions of observations.
     Columns,
 }
 
@@ -2250,14 +2252,15 @@ const TILE_END_PART: u64 = 64;
 /// [`TileOrder::Pairs`]: the tiles by pair count, most first, so the
 /// longest work starts first and a block's units finish together.
 ///
-/// [`TileOrder::Columns`]: column by column of S, a column's split tiles
-/// in its rows' order, then its other tiles by pair count (those left of
-/// a last block go with the next column's). The blocks the launch would
-/// wait for at its end are then put first ([`long_blocks_first`], by a
-/// block's time: a split tile's pairs over the units, a group's largest
-/// tile, both steps of a unit; `at_once` blocks run at once): every block
-/// of a small reduction, which is then taken longest first, and a few of
-/// the last columns' of a large one.
+/// [`TileOrder::Columns`]: column by column of S in the kept blocks'
+/// [`locality_numbering`], a tile in the column of the later of its two
+/// blocks: a column's split tiles in its rows' order, then its other
+/// tiles by pair count (those left of a last block go with the next
+/// column's). The blocks the launch would wait for at its end are then put
+/// first ([`long_blocks_first`], by a block's time: a split tile's pairs
+/// over the units, a group's largest tile, both steps of a unit; `at_once`
+/// blocks run at once): every block of a small reduction, which is then
+/// taken longest first, and a few of the last columns' of a large one.
 #[allow(clippy::too_many_arguments)]
 fn tile_blocks(words: &[u32], nt: usize, nk: usize, units: usize, split_pairs: u32, part_pairs: u32, order: TileOrder, at_once: u32) -> Vec<u32> {
     let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
@@ -2288,11 +2291,46 @@ fn tile_blocks(words: &[u32], nt: usize, nk: usize, units: usize, split_pairs: u
         return out;
     }
     let col = &words[words[SK_T_PTR] as usize..][..nk + 1];
+    let rows = &words[words[ST_A] as usize..][..nt];
+    // the tiles by column and row in the locality numbering: by row, then
+    // by column keeping the rows' order (a tile's row is one of a column's)
+    let num = locality_numbering(words, nt, nk);
+    let place = |k: usize, t: u32| {
+        let (x, y) = (num[k], num[rows[t as usize] as usize]);
+        (x.max(y) as usize, x.min(y) as usize)
+    };
+    let (mut at, mut row_at) = (vec![0usize; nk + 1], vec![0usize; nk + 1]);
+    for k in 0..nk {
+        for t in (col[k]..col[k + 1]).filter(uncut) {
+            let (c, r) = place(k, t);
+            at[c + 1] += 1;
+            row_at[r + 1] += 1;
+        }
+    }
+    for k in 0..nk {
+        at[k + 1] += at[k];
+        row_at[k + 1] += row_at[k];
+    }
+    let mut by_row = vec![(0u32, 0u32); at[nk]];
+    for k in 0..nk {
+        for t in (col[k]..col[k + 1]).filter(uncut) {
+            let (c, r) = place(k, t);
+            by_row[row_at[r]] = (c as u32, t);
+            row_at[r] += 1;
+        }
+    }
+    let mut keyed = vec![0u32; at[nk]];
+    let mut fill = at.clone();
+    for &(c, t) in &by_row {
+        keyed[fill[c as usize]] = t;
+        fill[c as usize] += 1;
+    }
+    drop(by_row);
     // each block's time, in steps of a unit
     let mut time: Vec<u32> = Vec::new();
     let mut small: Vec<u32> = Vec::new();
     for k in 0..nk {
-        for t in (col[k]..col[k + 1]).filter(uncut) {
+        for &t in &keyed[at[k]..at[k + 1]] {
             if pairs(t) > split_pairs {
                 alone(&mut out, t);
                 time.push(pairs(t).div_ceil(units as u32));
@@ -2309,6 +2347,103 @@ fn tile_blocks(words: &[u32], nt: usize, nk: usize, units: usize, split_pairs: u
         small.drain(..full);
     }
     long_blocks_first(&time, at_once).into_iter().flat_map(|i| out[rec * i..rec * (i + 1)].iter().copied()).collect()
+}
+
+/// A kept block whose tiles of S off its diagonal number more than this
+/// many times the median of the blocks that have any is a hub of
+/// [`locality_numbering`].
+const HUB_DEGREE: u64 = 4;
+
+/// A numbering of the plan's `nk` kept blocks (old to new) in which blocks
+/// next to each other share many eliminated blocks: a chain over S's `nt`
+/// tiles (`words`: their rows at `ST_A`, the columns' first tiles at
+/// `SK_T_PTR`, their pairs at `ST_PAIR_PTR`), each next block the one not
+/// yet numbered whose tile with the last block has the most pairs. Forming
+/// S by its columns in this numbering, the columns that run together read
+/// the same rows of W, which stay in the device's cache.
+///
+/// The chain starts at a block of fewest tiles off the diagonal. When the
+/// last block has no neighbour left, it goes on from the latest block that
+/// has one, and when no block has, from the next block of fewest tiles (a
+/// part of S not connected to the rest). A hub, a block with more than
+/// [`HUB_DEGREE`] times the median tiles of the blocks that have any (a
+/// camera shared by every image), is left out of the chain and numbered
+/// last: it shares the most pairs with every block. Ties go to the lower
+/// index.
+fn locality_numbering(words: &[u32], nt: usize, nk: usize) -> Vec<u32> {
+    let rows = &words[words[ST_A] as usize..][..nt];
+    let col = &words[words[SK_T_PTR] as usize..][..nk + 1];
+    let pair_ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
+    // each tile off the diagonal as (row, column, pairs)
+    let edges = || (0..nk).flat_map(move |b| (col[b] as usize..col[b + 1] as usize).map(move |t| (rows[t] as usize, b, pair_ptr[t + 1] - pair_ptr[t]))).filter(|&(a, b, _)| a != b);
+    let mut deg = vec![0u32; nk];
+    for (a, b, _) in edges() {
+        deg[a] += 1;
+        deg[b] += 1;
+    }
+    let mut sorted: Vec<u32> = deg.iter().copied().filter(|&d| d != 0).collect();
+    sorted.sort_unstable();
+    let bound = sorted.get(sorted.len() / 2).map_or(0, |&d| d as u64 * HUB_DEGREE);
+    let hub: Vec<bool> = deg.iter().map(|&d| d as u64 > bound).collect();
+    // the chain's starts: the blocks by tiles, fewest first
+    let mut by_deg: Vec<u32> = (0..nk as u32).collect();
+    by_deg.sort_unstable_by_key(|&k| (deg[k as usize], k));
+    // each block's neighbours that are not hubs, with the pairs they share
+    let mut ptr = vec![0usize; nk + 1];
+    for (a, b, _) in edges().filter(|&(a, b, _)| !hub[a] && !hub[b]) {
+        ptr[a + 1] += 1;
+        ptr[b + 1] += 1;
+    }
+    for k in 0..nk {
+        ptr[k + 1] += ptr[k];
+    }
+    let mut adj = vec![(0u32, 0u32); ptr[nk]];
+    let mut fill = ptr.clone();
+    for (a, b, w) in edges().filter(|&(a, b, _)| !hub[a] && !hub[b]) {
+        adj[fill[a]] = (b as u32, w);
+        fill[a] += 1;
+        adj[fill[b]] = (a as u32, w);
+        fill[b] += 1;
+    }
+    drop(fill);
+    let mut seen = hub.clone();
+    // the neighbour not numbered yet sharing the most pairs with block k
+    let strongest = |k: u32, seen: &[bool]| {
+        let mut best: Option<(u32, u32)> = None;
+        for &(v, w) in &adj[ptr[k as usize]..ptr[k as usize + 1]] {
+            if !seen[v as usize] && best.is_none_or(|(bv, bw)| w > bw || (w == bw && v < bv)) {
+                best = Some((v, w));
+            }
+        }
+        best.map(|b| b.0)
+    };
+    let mut order: Vec<u32> = Vec::with_capacity(nk);
+    // the numbered blocks that may have neighbours left, latest last
+    let mut open: Vec<u32> = Vec::new();
+    let mut starts = by_deg.iter().copied();
+    let mut next = starts.find(|&s| !seen[s as usize]);
+    while let Some(k) = next {
+        seen[k as usize] = true;
+        order.push(k);
+        open.push(k);
+        next = None;
+        while let Some(&last) = open.last() {
+            next = strongest(last, &seen);
+            if next.is_some() {
+                break;
+            }
+            open.pop();
+        }
+        if next.is_none() {
+            next = starts.find(|&s| !seen[s as usize]);
+        }
+    }
+    order.extend((0..nk as u32).filter(|&k| hub[k as usize]));
+    let mut num = vec![0u32; nk];
+    for (i, &k) in order.iter().enumerate() {
+        num[k as usize] = i as u32;
+    }
+    num
 }
 
 /// The order to run blocks of `time` steps each in, on a device that runs
@@ -2895,7 +3030,8 @@ mod tests {
 
     /// The tiles by columns: every tile not cut is in one block, a tile of
     /// more than `split_pairs` pairs alone and the others grouped; with no
-    /// block moved the split tiles are in the columns' order, and with the
+    /// block moved the split tiles are in the order of their columns, then
+    /// rows, in the kept blocks' locality numbering, and with the
     /// device running blocks at once the blocks are the same, reordered as
     /// `long_blocks_first` orders their times.
     #[test]
@@ -2905,8 +3041,14 @@ mod tests {
         let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
         let (nt, nk) = (p.nt as usize, p.nk as usize);
         let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
-        let (ptr, tb) = (at(ST_PAIR_PTR, nt + 1), at(ST_B, nt));
+        let (ptr, ta, tb) = (at(ST_PAIR_PTR, nt + 1), at(ST_A, nt), at(ST_B, nt));
         let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
+        // a tile's column and row in the locality numbering
+        let num = locality_numbering(&p.words, nt, nk);
+        let place = |t: u32| {
+            let (x, y) = (num[tb[t as usize] as usize], num[ta[t as usize] as usize]);
+            (x.max(y), x.min(y))
+        };
         let (units, split_pairs, part_pairs) = (4usize, 20u32, 50u32);
         let rec = units + 1;
         let plain = tile_blocks(&p.words, nt, nk, units, split_pairs, part_pairs, TileOrder::Columns, 0);
@@ -2924,8 +3066,8 @@ mod tests {
         for t in 0..nt as u32 {
             assert_eq!(seen[t as usize], !is_cut(pairs(t), part_pairs) as u32, "tile {t} of {} pairs", pairs(t));
         }
-        let alone: Vec<u32> = items.iter().filter(|i| i[0] != 0).map(|i| tb[i[1] as usize]).collect();
-        assert!(alone.len() > 50 && alone.windows(2).all(|x| x[0] <= x[1]), "the split tiles by column");
+        let alone: Vec<(u32, u32)> = items.iter().filter(|i| i[0] != 0).map(|i| place(i[1])).collect();
+        assert!(alone.len() > 50 && alone.windows(2).all(|x| x[0] < x[1]), "the split tiles by column, then row, in the numbering");
         // a group's tiles by pair count, from one column or the one before
         // it (what a column leaves of a last block goes with the next)
         let groups: Vec<&&[u32]> = items.iter().filter(|i| i[0] == 0).collect();
@@ -3658,6 +3800,86 @@ mod tests {
         // one unit: a block per tile, in storage order
         let one = tile_blocks(&p.words, p.nt as usize, p.nk as usize, 1, split_pairs, 0, TileOrder::Pairs, 0);
         assert_eq!(one, (0..p.nt).flat_map(|t| [0, t]).collect::<Vec<u32>>());
+    }
+
+    /// The plan words [`locality_numbering`] reads for `nk` kept blocks and
+    /// the tiles `edges` off the diagonal (block, block, pairs; each once,
+    /// either way round), with every diagonal tile (1 pair): the tiles by
+    /// column, rows ascending. Returns the words and the tile count.
+    fn structure_plan(nk: usize, edges: &[(u32, u32, u32)]) -> (Vec<u32>, usize) {
+        let mut cols: Vec<Vec<(u32, u32)>> = (0..nk as u32).map(|k| vec![(k, 1)]).collect();
+        for &(a, b, pairs) in edges {
+            cols[a.max(b) as usize].push((a.min(b), pairs));
+        }
+        let (mut rows, mut pair_ptr) = (Vec::new(), vec![0u32]);
+        let mut ptr = vec![0u32];
+        for c in &mut cols {
+            c.sort_unstable();
+            assert!(c.windows(2).all(|x| x[0].0 < x[1].0), "a tile once");
+            for &(r, pairs) in c.iter() {
+                rows.push(r);
+                pair_ptr.push(pair_ptr.last().unwrap() + pairs);
+            }
+            ptr.push(rows.len() as u32);
+        }
+        let nt = rows.len();
+        let mut words = vec![0u32; SHEADER];
+        for (slot, v) in [(ST_A, rows), (SK_T_PTR, ptr), (ST_PAIR_PTR, pair_ptr)] {
+            words[slot] = words.len() as u32;
+            words.extend(v);
+        }
+        (words, nt)
+    }
+
+    /// The locality numbering follows a chain of blocks numbered out of
+    /// order by the pairs they share: each next block the one sharing the
+    /// most with the last. A block that shares more with every other (a
+    /// shared camera) is numbered last, also beside more blocks without
+    /// tiles off the diagonal than with, which come first.
+    #[test]
+    fn the_locality_numbering_follows_the_most_shared_pairs() {
+        let nk = 200u32;
+        // the chain's i-th block is block `hidden(i)`, sharing 5 pairs
+        // with the next and 1 with the one after
+        let hidden = |i: u32| (i * 73) % nk;
+        let chain: Vec<(u32, u32, u32)> = (0..nk - 1).map(|i| (hidden(i), hidden(i + 1), 5)).chain((0..nk - 2).map(|i| (hidden(i), hidden(i + 2), 1))).collect();
+        let in_chain = |num: &[u32], first: u32| (0..nk).all(|i| num[hidden(i) as usize] == first + i);
+        let (words, nt) = structure_plan(nk as usize, &chain);
+        let num = locality_numbering(&words, nt, nk as usize);
+        assert!(in_chain(&num, 0), "the chain in order: {num:?}");
+        // a camera every block shares 100 pairs with
+        let hub = nk;
+        let with_hub: Vec<(u32, u32, u32)> = chain.iter().copied().chain((0..nk).map(|k| (k, hub, 100))).collect();
+        let (words, nt) = structure_plan(nk as usize + 1, &with_hub);
+        let num = locality_numbering(&words, nt, nk as usize + 1);
+        assert_eq!(num[hub as usize], nk, "the hub last");
+        assert!(in_chain(&num, 0), "the chain in order with the hub: {num:?}");
+        // 2 * nk blocks without edges: the hub is judged by the blocks with
+        // edges; the lone blocks first, by index
+        let all = 3 * nk + 1;
+        let (words, nt) = structure_plan(all as usize, &with_hub);
+        let num = locality_numbering(&words, nt, all as usize);
+        assert_eq!(num[hub as usize], all - 1, "the hub last, among lone blocks");
+        assert!((nk + 1..all).all(|k| num[k as usize] == k - nk - 1), "the lone blocks first");
+        assert!(in_chain(&num, 2 * nk), "the chain in order among lone blocks: {num:?}");
+    }
+
+    /// Where the last block has no neighbour left, the chain goes on from
+    /// the latest block that has one: a spine of 5 blocks sharing 5 pairs
+    /// each, block j with a leaf (block 5 + j) sharing 3. From the first
+    /// leaf (fewest tiles, lowest index) the chain runs the spine, then
+    /// takes the leaves back from its end.
+    #[test]
+    fn the_locality_numbering_goes_back_to_the_latest_open_block() {
+        let spine = (0..4u32).map(|j| (j, j + 1, 5));
+        let leaves = (0..5u32).map(|j| (j, 5 + j, 3));
+        let (words, nt) = structure_plan(10, &spine.chain(leaves).collect::<Vec<_>>());
+        let num = locality_numbering(&words, nt, 10);
+        let mut order = vec![0u32; 10];
+        for (k, &n) in num.iter().enumerate() {
+            order[n as usize] = k as u32;
+        }
+        assert_eq!(order, [5, 0, 1, 2, 3, 4, 9, 8, 7, 6]);
     }
 
     /// The plan words [`issued_products`] reads, for tiles of (rows,
