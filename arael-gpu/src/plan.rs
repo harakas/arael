@@ -262,6 +262,23 @@ pub struct GpuSupernodalParams {
     /// next group's steps run on the side stream ([`crate::Lane`]). `None`
     /// (the default) takes the device's value ([`Self::lookahead_on`]).
     pub lookahead: Option<bool>,
+    /// The least size, in bytes, of a level's panel-step supernodes (their
+    /// factor values) from which the level's panel steps take the wide
+    /// update: [`wide_syrk_block`](Self::wide_syrk_block) and
+    /// [`wide_syrk_tile`](Self::wide_syrk_tile) in place of
+    /// [`syrk_block`](Self::syrk_block) and [`syrk_tile`](Self::syrk_tile).
+    /// A trailing part larger than the device's cache is read from memory
+    /// at every update; wider blocks update it less often. `None` (the
+    /// default) takes the device's value ([`Self::wide_syrk_bytes_on`]).
+    pub wide_syrk_bytes: Option<usize>,
+    /// The [`syrk_block`](Self::syrk_block) of a level that takes the wide
+    /// update. `None` (the default) takes the device's value
+    /// ([`Self::wide_syrk_block_on`]).
+    pub wide_syrk_block: Option<u32>,
+    /// The [`syrk_tile`](Self::syrk_tile) of a level that takes the wide
+    /// update. `None` (the default) takes the device's value
+    /// ([`Self::wide_syrk_tile_on`]).
+    pub wide_syrk_tile: Option<u32>,
 }
 
 impl GpuSupernodalParams {
@@ -365,6 +382,51 @@ impl GpuSupernodalParams {
         let _ = arch;
         self.lookahead.unwrap_or(false)
     }
+
+    /// The [`wide_syrk_bytes`](Self::wide_syrk_bytes) used on the device
+    /// `arch` with an `l2`-byte cache: the value set, else `l2` on a
+    /// discrete GPU, and `usize::MAX` (no level) on an integrated GPU and
+    /// the CPU device, whose [`syrk_block`](Self::syrk_block) is wide
+    /// already, and on a discrete GPU that reports no cache size (`l2`
+    /// zero, [`crate::Device::l2_cache_bytes`]).
+    ///
+    /// ```
+    /// use arael_gpu::{Arch, GpuSupernodalParams, Vendor};
+    /// let arch = Arch {
+    ///     name: "a discrete GPU".into(),
+    ///     vendor: Vendor::Nvidia,
+    ///     target: "sm_89".into(),
+    ///     warp: 32,
+    ///     shared_bytes: 48 << 10,
+    ///     multiprocessors: 128,
+    ///     has_f64: true,
+    ///     flushes_subnormals: false,
+    ///     integrated: false,
+    /// };
+    /// let params = GpuSupernodalParams::default();
+    /// assert_eq!(params.wide_syrk_bytes_on(&arch, 72 << 20), 72 << 20);
+    /// assert_eq!(params.wide_syrk_bytes_on(&arch, 0), usize::MAX);
+    /// let integrated = Arch { integrated: true, ..arch };
+    /// assert_eq!(params.wide_syrk_bytes_on(&integrated, 72 << 20), usize::MAX);
+    /// ```
+    pub fn wide_syrk_bytes_on(&self, arch: &crate::Arch, l2: usize) -> usize {
+        self.wide_syrk_bytes.unwrap_or(if arch.integrated || l2 == 0 { usize::MAX } else { l2 })
+    }
+
+    /// The [`wide_syrk_block`](Self::wide_syrk_block) used on the device
+    /// `arch`: the value set, else 256.
+    pub fn wide_syrk_block_on(&self, arch: &crate::Arch) -> u32 {
+        let _ = arch;
+        self.wide_syrk_block.unwrap_or(256)
+    }
+
+    /// The [`wide_syrk_tile`](Self::wide_syrk_tile) used on the device
+    /// `arch` for a factor of `fs`-byte scalars (4 or 8): the value set,
+    /// else 64 for an f32 factor and 32 for an f64 one.
+    pub fn wide_syrk_tile_on(&self, arch: &crate::Arch, fs: usize) -> u32 {
+        let _ = arch;
+        self.wide_syrk_tile.unwrap_or(if fs == 4 { 64 } else { 32 })
+    }
 }
 
 impl Default for GpuSupernodalParams {
@@ -392,6 +454,9 @@ impl Default for GpuSupernodalParams {
             trsv_block: None,
             pair_tiles: None,
             lookahead: None,
+            wide_syrk_bytes: None,
+            wide_syrk_block: None,
+            wide_syrk_tile: None,
         }
     }
 }
@@ -676,6 +741,9 @@ pub(crate) struct LevelWork {
     pub bg_items: Vec<u32>,
     /// The widest big target: the number of panel steps is `ceil(maxq_big / NB)`.
     pub maxq_big: u32,
+    /// Whether the level's panel steps take the wide update
+    /// ([`GpuSupernodalParams::wide_syrk_bytes`]).
+    pub wide: bool,
     /// Per panel step, the trsm and syrk grid sizes, as the kernels count
     /// them (the syrk's for [`build_levels`]' blocks, [`syrk_update`]).
     pub trsm_grid: Vec<u32>,
@@ -732,13 +800,15 @@ const MIN_PAIR_WORK: f64 = 2048.0;
 /// The least work (multiply-adds) a big item is cut down to.
 const MIN_ITEM_WORK: f64 = (TB * TB * TK * 2) as f64;
 
-/// The level schedule of `p` on the device `arch` for a factor of `fs`-byte
-/// scalars: every supernode's work sorted into its level and cut into
-/// blocks, with the sizes of `kn` that the device chooses (the panel steps'
-/// `syrk_block`, `syrk_tile` and `trsm_rows`, the solve's `gemv_work`).
-pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arch, fs: usize) -> Vec<LevelWork> {
-    let syrk_block = kn.syrk_block_on(arch, fs) as usize;
-    let syrk_tile = kn.syrk_tile_on(arch, fs);
+/// The level schedule of `p` on the device `arch`, with an `l2`-byte cache,
+/// for a factor of `fs`-byte scalars: every supernode's work sorted into
+/// its level and cut into blocks, with the sizes of `kn` that the device
+/// chooses (the panel steps' `syrk_block`, `syrk_tile` and `trsm_rows`, or
+/// their wide update's, the solve's `gemv_work`).
+pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arch, l2: usize, fs: usize) -> Vec<LevelWork> {
+    let narrow = (kn.syrk_block_on(arch, fs) as usize, kn.syrk_tile_on(arch, fs));
+    let wide_sizes = (kn.wide_syrk_block_on(arch) as usize, kn.wide_syrk_tile_on(arch, fs));
+    let wide_bytes = kn.wide_syrk_bytes_on(arch, l2);
     let trsm_rows = kn.trsm_rows_on(arch);
     let gemv_work = kn.gemv_work_on(arch);
     let pair_tiles = kn.pair_tiles_on(arch, fs);
@@ -897,9 +967,13 @@ pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arc
         pair_pieces(w, p, pairs, blocks);
         wide_trsv(w, p, wide, trsv_block);
     }
-    // the panel steps' grid sizes
+    // the panel steps' grid sizes, a level's in the wide sizes when its
+    // panel-step supernodes reach wide_bytes
     let lookahead = kn.lookahead_on(arch);
     for w in &mut lw {
+        let bytes: usize = w.big_targets.iter().map(|&s| p.dims[2 * s as usize] as usize * p.dims[2 * s as usize + 1] as usize * fs).sum();
+        w.wide = !w.big_targets.is_empty() && bytes >= wide_bytes;
+        let (syrk_block, syrk_tile) = if w.wide { wide_sizes } else { narrow };
         let mut j = 0u32;
         while j < w.maxq_big {
             let step = j as usize / NB;
@@ -1204,6 +1278,10 @@ mod tests {
         arch(multiprocessors, 32, false)
     }
 
+    /// The cache of the test devices, larger than any test problem's level:
+    /// no level takes the wide update unless a test sets its bound.
+    const TEST_L2: usize = 72 << 20;
+
     /// Every element of every descendant update that the factor needs (at
     /// or below the target's diagonal) is in exactly one small piece or big
     /// rectangle, over all of its k once (a big item may cover a k range),
@@ -1217,7 +1295,7 @@ mod tests {
     /// [`check_coverage`] on a `k x k` grid.
     fn check_coverage_of(k: usize, kn: &GpuSupernodalParams, multiprocessors: u32, both_kernels: bool) {
         let (p, _, _) = analyse(k);
-        let lw = build_levels(&p, kn, &discrete(multiprocessors), 8);
+        let lw = build_levels(&p, kn, &discrete(multiprocessors), TEST_L2, 8);
         let dq = |pi: usize| p.dims[2 * p.pairs[pi].d as usize];
         // per element of a pair, the k it is summed over
         let mut hits: Vec<Vec<u32>> = p.pairs.iter().map(|pr| vec![0u32; (pr.m * pr.kw) as usize]).collect();
@@ -1365,6 +1443,9 @@ mod tests {
             trsv_block: None,
             pair_tiles: Some(false),
             lookahead: None,
+            wide_syrk_bytes: None,
+            wide_syrk_block: None,
+            wide_syrk_tile: None,
         }
     }
 
@@ -1381,7 +1462,7 @@ mod tests {
         let kn = every_kernel_busy();
         check_coverage_of(40, &kn, 10_000, true);
         let (p, _, _) = analyse(40);
-        let (whole, cut) = (build_levels(&p, &kn, &discrete(1), 8), build_levels(&p, &kn, &discrete(10_000), 8));
+        let (whole, cut) = (build_levels(&p, &kn, &discrete(1), TEST_L2, 8), build_levels(&p, &kn, &discrete(10_000), TEST_L2, 8));
         let items = |lw: &[LevelWork]| lw.iter().map(|w| w.big_items.len() / BIG_ITEM).sum::<usize>();
         assert!(items(&cut) > items(&whole), "{} items against {}", items(&cut), items(&whole));
         let k_ranges = cut.iter().flat_map(|w| w.big_items.chunks(BIG_ITEM)).filter(|it| it[6] != 0).count();
@@ -1411,7 +1492,7 @@ mod tests {
             check_coverage_of(40, &kn, multiprocessors, true);
             let blocks = (multiprocessors * kn.blocks_per_sm) as f64;
             let mut levels = 0;
-            for w in build_levels(&p, &kn, &discrete(multiprocessors), 8) {
+            for w in build_levels(&p, &kn, &discrete(multiprocessors), TEST_L2, 8) {
                 let rect_work = |r: u32| slab_work(dq(w.big_rects[5 * r as usize]));
                 let total: f64 = (0..(w.big_rects.len() / 5) as u32).map(rect_work).sum();
                 let cap = (total / blocks).max(MIN_ITEM_WORK);
@@ -1453,7 +1534,7 @@ mod tests {
         check_coverage_of(40, &kn, 1, true);
         check_coverage_of(40, &kn, 10_000, true);
         let (p, _, _) = analyse(40);
-        let cut = build_levels(&p, &kn, &discrete(10_000), 8);
+        let cut = build_levels(&p, &kn, &discrete(10_000), TEST_L2, 8);
         assert!(cut.iter().all(|w| w.big_items.is_empty() && w.big_rects.is_empty()));
         assert!(cut.iter().flat_map(|w| w.pair_tiles.chunks(PAIR_TILE)).any(|it| it[7] != 0), "a pair tile cut along k");
     }
@@ -1470,7 +1551,7 @@ mod tests {
         for multiprocessors in [1, 4, 10_000] {
             let blocks = (multiprocessors * kn.blocks_per_sm) as f64;
             let mut levels = 0;
-            for w in build_levels(&p, &kn, &discrete(multiprocessors), 8) {
+            for w in build_levels(&p, &kn, &discrete(multiprocessors), TEST_L2, 8) {
                 let works: Vec<f64> = w.pair_tiles.chunks(PAIR_TILE).map(work).collect();
                 let cap = (works.iter().sum::<f64>() / blocks).max(MIN_ITEM_WORK);
                 assert!(works.windows(2).all(|x| x[0] >= x[1]), "{multiprocessors} SMs: items not longest first: {works:?}");
@@ -1497,7 +1578,7 @@ mod tests {
         let bound = works[works.len() / 2];
         assert!(works[0] <= bound && bound < works[works.len() - 1], "the grid has narrow supernodes either side of {bound}");
         let kn = GpuSupernodalParams { small_flops: bound, ..GpuSupernodalParams::default() };
-        let lw = build_levels(&p, &kn, &discrete(128), 8);
+        let lw = build_levels(&p, &kn, &discrete(128), TEST_L2, 8);
         for w in &lw {
             for &s in &w.small_targets {
                 assert!(work(s as usize) <= bound, "supernode {s} is small at {} multiply-adds", work(s as usize));
@@ -1516,7 +1597,7 @@ mod tests {
     fn small_updates_are_cut_to_fill_the_device() {
         let (p, _, _) = analyse(40);
         let kn = GpuSupernodalParams::default();
-        let (whole, cut) = (build_levels(&p, &kn, &discrete(1), 8), build_levels(&p, &kn, &discrete(10_000), 8));
+        let (whole, cut) = (build_levels(&p, &kn, &discrete(1), TEST_L2, 8), build_levels(&p, &kn, &discrete(10_000), TEST_L2, 8));
         let items = |lw: &[LevelWork]| lw.iter().map(|w| w.pair_items.len() / PAIR_ITEM).sum::<usize>();
         assert!(items(&cut) > items(&whole), "{} pieces against {}", items(&cut), items(&whole));
         check_coverage_of(40, &kn, 1, false);
@@ -1535,7 +1616,7 @@ mod tests {
         let k = widths[widths.len() / 2];
         assert!(widths[0] < k, "the grid has narrower and wider descendants than {k}");
         let kn = GpuSupernodalParams { big_pair_flops: f64::INFINITY, wide_pair_k: k, wide_pair_flops: 0.0, ..GpuSupernodalParams::default() };
-        let lw = build_levels(&p, &kn, &discrete(128), 8);
+        let lw = build_levels(&p, &kn, &discrete(128), TEST_L2, 8);
         let (mut big, mut small) = (0, 0);
         for w in &lw {
             for r in w.big_rects.chunks(5) {
@@ -1560,7 +1641,7 @@ mod tests {
     #[test]
     fn chains_take_runs_of_small_levels() {
         let (p, _, _) = analyse(24);
-        let lw = build_levels(&p, &GpuSupernodalParams::default(), &discrete(128), 8);
+        let lw = build_levels(&p, &GpuSupernodalParams::default(), &discrete(128), TEST_L2, 8);
         let work = |w: &LevelWork| w.pair_work + w.small_work;
         let items = |w: &LevelWork| (w.pair_items.len() / PAIR_ITEM) as u32;
         let mut works: Vec<f64> = lw.iter().map(work).collect();
@@ -1589,7 +1670,7 @@ mod tests {
     #[test]
     fn solve_chains_take_runs_of_single_supernodes() {
         let (p, _, _) = analyse(24);
-        let lw = build_levels(&p, &GpuSupernodalParams::default(), &discrete(128), 8);
+        let lw = build_levels(&p, &GpuSupernodalParams::default(), &discrete(128), TEST_L2, 8);
         let mut works: Vec<f64> = lw.iter().filter(|w| w.level_sn.len() == 1).map(|w| w.solve_work).collect();
         works.sort_by(f64::total_cmp);
         assert!(works.len() > 2, "the grid has levels of one supernode");
@@ -1706,7 +1787,7 @@ mod tests {
         for block in [32u32, 64, 128] {
             let kn = GpuSupernodalParams { trsv_wide: Some(33), trsv_block: Some(block), ..GpuSupernodalParams::default() };
             let mut wides = 0;
-            for w in build_levels(&p, &kn, &discrete(128), 8) {
+            for w in build_levels(&p, &kn, &discrete(128), TEST_L2, 8) {
                 let wide: Vec<(u32, u32)> = w.level_sn.iter().map(|&s| (s, p.dims[2 * s as usize])).filter(|&(_, q)| q >= 33).collect();
                 let mut seen: Vec<u32> = w.narrow.iter().copied().chain(wide.iter().map(|&(s, _)| s)).collect();
                 let mut all = w.level_sn.clone();
@@ -1810,7 +1891,7 @@ mod tests {
         let count = |a: &crate::Arch| {
             let work = kn.gemv_work_on(a);
             let mut items = 0;
-            for w in build_levels(&p, &kn, a, 8) {
+            for w in build_levels(&p, &kn, a, TEST_L2, 8) {
                 for it in w.bg_items.chunks(3) {
                     let (s, c0, c1) = (it[0] as usize, it[1], it[2]);
                     let rows = (p.dims[2 * s + 1] - p.dims[2 * s]) as usize;
@@ -1828,6 +1909,49 @@ mod tests {
         };
         let (int, dis) = (count(&arch(2, 32, true)), count(&discrete(128)));
         assert!(dis > int, "GEMV items: discrete {dis}, integrated {int}");
+    }
+
+    /// A level takes the wide update when its panel-step supernodes reach
+    /// `wide_syrk_bytes`: its steps' grids are those of the wide sizes set
+    /// for every level, the other levels' those of the narrow sizes; with
+    /// the bound unset, a discrete device's is its cache, and an integrated
+    /// device or a discrete one that reports no cache takes no wide level.
+    #[test]
+    fn the_levels_past_the_wide_bound_take_the_wide_update() {
+        let (p, _, _) = analyse(40);
+        let base = GpuSupernodalParams { small_flops: 0.0, lookahead: Some(true), ..GpuSupernodalParams::default() };
+        let grids = |w: &LevelWork| (w.trsm_grid.clone(), w.syrk_grid.clone(), w.syrk_near_grid.clone(), w.syrk_far_grid.clone());
+        let bytes = |w: &LevelWork| -> usize { w.big_targets.iter().map(|&s| p.dims[2 * s as usize] as usize * p.dims[2 * s as usize + 1] as usize * 8).sum() };
+        let build = |kn: &GpuSupernodalParams| build_levels(&p, kn, &discrete(128), TEST_L2, 8);
+        let narrow = build(&GpuSupernodalParams { wide_syrk_bytes: Some(usize::MAX), ..base });
+        let wide = build(&GpuSupernodalParams { wide_syrk_bytes: Some(0), wide_syrk_block: Some(128), wide_syrk_tile: Some(64), ..base });
+        let wide_everywhere = build(&GpuSupernodalParams { syrk_block: Some(128), syrk_tile: Some(64), wide_syrk_bytes: Some(usize::MAX), ..base });
+        let stepped = narrow.iter().filter(|w| !w.big_targets.is_empty()).count();
+        assert!(stepped >= 2, "levels with panel steps: {stepped}");
+        // the bound at the largest level's size: that level wide, the rest not
+        let largest = narrow.iter().map(bytes).max().unwrap();
+        let mixed = build(&GpuSupernodalParams { wide_syrk_bytes: Some(largest), wide_syrk_block: Some(128), wide_syrk_tile: Some(64), ..base });
+        let (mut n_wide, mut n_narrow) = (0, 0);
+        for l in 0..narrow.len() {
+            assert!(!narrow[l].wide && wide[l].wide == !narrow[l].big_targets.is_empty());
+            assert_eq!(grids(&wide[l]), grids(&wide_everywhere[l]), "level {l}: the wide sizes");
+            let expect = mixed[l].wide == (bytes(&mixed[l]) >= largest && !mixed[l].big_targets.is_empty());
+            assert!(expect, "level {l}: {} bytes, bound {largest}", bytes(&mixed[l]));
+            if mixed[l].wide {
+                n_wide += 1;
+                assert_eq!(grids(&mixed[l]), grids(&wide[l]), "level {l}");
+            } else {
+                n_narrow += (!mixed[l].big_targets.is_empty()) as usize;
+                assert_eq!(grids(&mixed[l]), grids(&narrow[l]), "level {l}");
+            }
+        }
+        assert!(n_wide >= 1 && n_narrow >= 1, "wide levels {n_wide}, narrow ones {n_narrow}");
+        // unset: the discrete device's cache, none on an integrated device
+        let unset = GpuSupernodalParams { wide_syrk_bytes: None, ..base };
+        let below = build_levels(&p, &unset, &discrete(128), largest, 8);
+        assert!(below.iter().any(|w| w.wide));
+        assert!(build_levels(&p, &unset, &arch(2, 32, true), 0, 8).iter().all(|w| !w.wide));
+        assert!(build_levels(&p, &unset, &discrete(128), 0, 8).iter().all(|w| !w.wide));
     }
 
     /// The trailing updates of a block's steps cover every column past each

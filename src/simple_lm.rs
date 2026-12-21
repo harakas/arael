@@ -7813,6 +7813,14 @@ impl<T> SparseFaer<T> {
         Ok(())
     }
 
+    /// Logs the device factor's levels that take the wide update, if any.
+    fn log_wide_factor(&self) {
+        #[cfg(feature = "gpu")]
+        if let Some((n, block, tile)) = self.gpu.solver.as_ref().and_then(|g| g.wide_factor_levels()).filter(|w| w.0 > 0) {
+            info!("gpu: the factor's {n} largest levels update in blocks of {block} columns, tiles of {tile} (their panels outgrow the device's cache)");
+        }
+    }
+
     /// The time since the setup's last lap (or its start); zero when the
     /// setup is not timed, and the clock is then not read.
     fn setup_lap(&mut self) -> Duration {
@@ -8555,6 +8563,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 sn.n_supernodes(),
                 sn.factor_val_count(),
             );
+            self.log_wide_factor();
         }
         self.sn_whole = order_kind.map(|k| (Arc::new(hsym.clone()), k));
         self.sn_sym = Some(Arc::new(sn));
@@ -10085,6 +10094,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 Some(arael_gpu::TileOrder::Pairs) => info!("gpu: the reduced system's tiles are formed by pair count, most first"),
                 None => {}
             }
+            self.log_wide_factor();
         }
         self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)
     }

@@ -15,8 +15,8 @@
 //! GPU_SOLVE_CHAIN_WORK, GPU_GATHER_WORK, GPU_GEMV_WORK, GPU_BLOCKS_PER_SM,
 //! GPU_SYRK_BLOCK, GPU_SYRK_TILE, GPU_TRSM_ROWS, GPU_POTF2_UNROLL (0 or 1),
 //! GPU_DIAG_WARPS (1 or 4), GPU_TRSV_WIDE, GPU_TRSV_BLOCK, GPU_PAIR_TILES
-//! (0 or 1) and GPU_LOOKAHEAD (0 or 1) override the device's
-//! `GpuSupernodalParams`;
+//! (0 or 1), GPU_LOOKAHEAD (0 or 1), GPU_WIDE_SYRK_BYTES, GPU_WIDE_SYRK_BLOCK
+//! and GPU_WIDE_SYRK_TILE override the device's `GpuSupernodalParams`;
 //! GPU_CHECK_FACTOR=1 compares the f64 factor with the CPU's, supernode by
 //! supernode, and checks 50 more factorizations;
 //! GPU_ORDER picks the elimination order, `amd` (the default) or `nd`
@@ -130,6 +130,15 @@ fn params() -> GpuSupernodalParams {
     if let Some(v) = var("GPU_LOOKAHEAD") {
         p.lookahead = Some(v != 0.0);
     }
+    if let Some(v) = var("GPU_WIDE_SYRK_BYTES") {
+        p.wide_syrk_bytes = Some(if v >= usize::MAX as f64 { usize::MAX } else { v as usize });
+    }
+    if let Some(v) = var("GPU_WIDE_SYRK_BLOCK") {
+        p.wide_syrk_block = Some(v as u32);
+    }
+    if let Some(v) = var("GPU_WIDE_SYRK_TILE") {
+        p.wide_syrk_tile = Some(v as u32);
+    }
     p
 }
 
@@ -218,8 +227,9 @@ fn run<D: Device>(
             f.solve_device((&xb, 0)).unwrap();
             dev.sync().unwrap();
         });
+        let (wide_levels, wide_block, wide_tile) = f.wide_update_levels();
         println!(
-            "{:<4} {:?}: factor {:8.2} ms (min {:8.2}), solve {:7.2} ms (min {:7.2}); solution against the CPU's {:.1e}",
+            "{:<4} {:?}: factor {:8.2} ms (min {:8.2}), solve {:7.2} ms (min {:7.2}); solution against the CPU's {:.1e}; {wide_levels} levels in the wide update ({wide_block} x {wide_tile})",
             D::RUNTIME,
             precision,
             median(factor.clone()),

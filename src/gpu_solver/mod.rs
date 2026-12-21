@@ -98,6 +98,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// (`GpuSchur::tile_order`); `None` without a reduction, and with one
     /// unit a block.
     fn tile_order(&self) -> Option<arael_gpu::TileOrder>;
+    /// The device factor's levels that take the wide update, with its block
+    /// and tile (`GpuFactor::wide_update_levels`); `None` without a device factor.
+    fn wide_factor_levels(&self) -> Option<(usize, u32, u32)>;
     /// One damped solve on the device from the damped H's tile values and
     /// the gradient, the step into `delta`, with what it took; `None` when
     /// an eliminated block or S is not positive definite.

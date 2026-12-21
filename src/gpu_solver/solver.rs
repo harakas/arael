@@ -393,6 +393,13 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.schur.as_ref().and_then(|s| s.tile_order())
     }
 
+    fn wide_factor_levels(&self) -> Option<(usize, u32, u32)> {
+        match &self.solve {
+            Solve::Factor { factor, .. } => Some(factor.wide_update_levels()),
+            Solve::Cg(_) => None,
+        }
+    }
+
     fn solve_reduced(&mut self, hvals: &[T], grad: &[T], delta: &mut [T]) -> Result<Option<SolveStats>, DeviceFailure> {
         let dev = self.dev.clone();
         let _scope = Scope::new(&*dev, "solve_reduced");
