@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/resource.h>
+
 namespace bench {
 
 // Kept in step with harness/src/probe.rs.
@@ -133,7 +135,11 @@ inline std::string cpus_allowed() {
     return "?";
 }
 
+// Peak resident set of this process, in MB: VmHWM on Linux, getrusage's
+// ru_maxrss elsewhere (bytes on macOS, kilobytes on the BSDs). As
+// harness/src/mem.rs peak_rss_mb.
 inline double peak_rss_mb() {
+#if defined(__linux__)
     std::ifstream st("/proc/self/status");
     std::string line;
     while (std::getline(st, line)) {
@@ -142,6 +148,15 @@ inline double peak_rss_mb() {
         }
     }
     return 0;
+#else
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+#if defined(__APPLE__)
+    return usage.ru_maxrss / (1024.0 * 1024.0);
+#else
+    return usage.ru_maxrss / 1024.0;
+#endif
+#endif
 }
 
 // Repeat `f` until `budget_s` seconds elapse (at least once, at most `cap`
