@@ -227,8 +227,8 @@ pub struct GpuSupernodalParams {
     /// ([`Self::trsm_rows_on`]).
     pub trsm_rows: Option<u32>,
     /// Rows and columns of a tile of the panel steps' trailing update, a
-    /// block per tile: 32 or 64. `None` (the default) takes the device's
-    /// value ([`Self::syrk_tile_on`]).
+    /// block per tile: 32, 64, or 128 for an f32 factor off Metal. `None`
+    /// (the default) takes the device's value ([`Self::syrk_tile_on`]).
     pub syrk_tile: Option<u32>,
     /// Whether a warp that factors a 32-column diagonal tile alone runs its
     /// 32 pivot steps unrolled (`true`) or in a loop (`false`). Without
@@ -414,18 +414,21 @@ impl GpuSupernodalParams {
     }
 
     /// The [`wide_syrk_block`](Self::wide_syrk_block) used on the device
-    /// `arch`: the value set, else 256.
-    pub fn wide_syrk_block_on(&self, arch: &crate::Arch) -> u32 {
-        let _ = arch;
-        self.wide_syrk_block.unwrap_or(256)
+    /// `arch` for a factor of `fs`-byte scalars (4 or 8): the value set,
+    /// else 512 where the wide tile is 128 ([`Self::wide_syrk_tile_on`]),
+    /// otherwise 256.
+    pub fn wide_syrk_block_on(&self, arch: &crate::Arch, fs: usize) -> u32 {
+        let wide_tile = Self { wide_syrk_tile: None, ..*self }.wide_syrk_tile_on(arch, fs);
+        self.wide_syrk_block.unwrap_or(if wide_tile == 128 { 512 } else { 256 })
     }
 
     /// The [`wide_syrk_tile`](Self::wide_syrk_tile) used on the device
     /// `arch` for a factor of `fs`-byte scalars (4 or 8): the value set,
-    /// else 64 for an f32 factor and 32 for an f64 one.
+    /// else 128 for an f32 factor (64 on Apple GPUs, whose f32 tiles are at
+    /// most 64) and 32 for an f64 one.
     pub fn wide_syrk_tile_on(&self, arch: &crate::Arch, fs: usize) -> u32 {
-        let _ = arch;
-        self.wide_syrk_tile.unwrap_or(if fs == 4 { 64 } else { 32 })
+        let f32_tile = if arch.vendor == crate::Vendor::Apple { 64 } else { 128 };
+        self.wide_syrk_tile.unwrap_or(if fs == 4 { f32_tile } else { 32 })
     }
 }
 
@@ -807,7 +810,7 @@ const MIN_ITEM_WORK: f64 = (TB * TB * TK * 2) as f64;
 /// their wide update's, the solve's `gemv_work`).
 pub(crate) fn build_levels(p: &Plan, kn: &GpuSupernodalParams, arch: &crate::Arch, l2: usize, fs: usize) -> Vec<LevelWork> {
     let narrow = (kn.syrk_block_on(arch, fs) as usize, kn.syrk_tile_on(arch, fs));
-    let wide_sizes = (kn.wide_syrk_block_on(arch) as usize, kn.wide_syrk_tile_on(arch, fs));
+    let wide_sizes = (kn.wide_syrk_block_on(arch, fs) as usize, kn.wide_syrk_tile_on(arch, fs));
     let wide_bytes = kn.wide_syrk_bytes_on(arch, l2);
     let trsm_rows = kn.trsm_rows_on(arch);
     let gemv_work = kn.gemv_work_on(arch);

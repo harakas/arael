@@ -813,8 +813,11 @@ KERNEL_THREADS(TRSM_ROWS) void k_trsm(GLOBAL const u32* RESTRICT panels, u32 npa
 #error "supernodal.cpp: SYRK_BLOCK is a multiple of NB"
 #endif
 
-#if SYRK_TB != 32 && SYRK_TB != 64
-#error "supernodal.cpp: SYRK_TB is 32 or 64"
+#if SYRK_TB != 32 && SYRK_TB != 64 && SYRK_TB != 128
+#error "supernodal.cpp: SYRK_TB is 32, 64 or 128"
+#endif
+#if SYRK_TB == 128 && (ARAEL_METAL || SCALAR_BYTES != 4)
+#error "supernodal.cpp: SYRK_TB 128 is f32's, not on Metal"
 #endif
 // A k_syrk thread's accumulator rows (and columns) in its tile, 16 apart.
 #define SYRK_R (SYRK_TB / 16)
@@ -841,6 +844,81 @@ template <u32 R, bool DIAG> DEVICE_INLINE void tile_slab(THREAD F (&acc)[R * R],
         }
     }
 }
+
+// The slab of KS columns at `col` (column stride ld) a thread loads for
+// mma_put or quads_put, KS T / THREADS values of each side: rows ra + i of
+// A for i < na and rb + i of B for i < nb, columns k < nk; zeros
+// elsewhere. Loaded into registers while the slab before is multiplied, so
+// the loads' latency hides behind its products.
+template <u32 T, u32 KS>
+DEVICE_INLINE void slab_fetch(THREAD F (&va)[KS * T / THREADS], THREAD F (&vb)[KS * T / THREADS], GLOBAL const F* factor, u32 col, u32 ld, u32 ra, u32 rb, u32 nk, u32 na, u32 nb, u32 t) {
+#pragma unroll
+    for (u32 u = 0; u < KS * T / THREADS; u++) {
+        u32 e = t + u * THREADS;
+        u32 k = e / T;
+        u32 i = e - k * T;
+        va[u] = k < nk && i < na ? factor[col + k * ld + ra + i] : F(0);
+        vb[u] = k < nk && i < nb ? factor[col + k * ld + rb + i] : F(0);
+    }
+}
+
+// The quads layout: k_syrk's tiles of 128. Not on Metal, whose f32 tiles
+// are TILE_MMA's.
+#if !ARAEL_METAL
+// Four staged f32 values in one 16-byte aligned record, so a thread reads
+// them with one load.
+struct alignas(16) Quad {
+    F v[4];
+};
+
+// The quads layout of a staged column of 16 R values (R a multiple of 4):
+// a thread's values, rows tx + 16 r, lie four at a time at
+// 64 (r / 4) + 4 tx + r % 4, so tile_slab_quads reads them in quads; the
+// quads of 8 neighbouring tx are 128 consecutive bytes.
+DEVICE_INLINE u32 quad_pos(u32 i) {
+    u32 r = i / 16;
+    return (r / 4) * 64 + (i % 16) * 4 + r % 4;
+}
+
+// tile_slab over the quads layout: a thread's R rows and R columns of a
+// staged column in R / 2 loads.
+template <u32 R, bool DIAG> DEVICE_INLINE void tile_slab_quads(THREAD F (&acc)[R * R], SHARED_PTR const F* sa, SHARED_PTR const F* sb, u32 nk, u32 tx, u32 ty) {
+    for (u32 kk = 0; kk < nk; kk++) {
+        F a[R];
+        F b[R];
+#pragma unroll
+        for (u32 g = 0; g < R / 4; g++) {
+            Quad qa = *(SHARED_PTR const Quad*)(sa + kk * 16 * R + 64 * g + 4 * tx);
+            Quad qb = *(SHARED_PTR const Quad*)(sb + kk * 16 * R + 64 * g + 4 * ty);
+#pragma unroll
+            for (u32 j = 0; j < 4; j++) {
+                a[4 * g + j] = qa.v[j];
+                b[4 * g + j] = qb.v[j];
+            }
+        }
+#pragma unroll
+        for (u32 r = 0; r < R; r++) {
+#pragma unroll
+            for (u32 c = 0; c < R; c++) {
+                if (!DIAG || r >= c) acc[r * R + c] += a[r] * b[c];
+            }
+        }
+    }
+}
+
+// slab_fetch's values into the slabs in the quads layout, column k of A at
+// sa[k T], of B at sb[k T].
+template <u32 T, u32 KS> DEVICE_INLINE void quads_put(THREAD F (&va)[KS * T / THREADS], THREAD F (&vb)[KS * T / THREADS], SHARED_PTR F* sa, SHARED_PTR F* sb, u32 t) {
+#pragma unroll
+    for (u32 u = 0; u < KS * T / THREADS; u++) {
+        u32 e = t + u * THREADS;
+        u32 k = e / T;
+        u32 p = k * T + quad_pos(e - k * T);
+        sa[p] = va[u];
+        sb[p] = vb[u];
+    }
+}
+#endif
 
 // TILE_MMA: Metal's f32 tile products (k_syrk, k_big_pair) run on SIMD-group
 // matrices, 8 x 8 blocks the hardware multiplies and accumulates
@@ -897,24 +975,7 @@ DEVICE_INLINE void mma_slab(THREAD simdgroup_float8x8 (&c)[MMA_R(T)][MMA_C(T)], 
     }
 }
 
-// The slab of KS columns at `col` (column stride ld) a thread loads for
-// mma_put, KS T / THREADS values of each side: rows ra + i of A for i < na
-// and rb + i of B for i < nb, columns k < nk; zeros elsewhere. Loaded into
-// registers while the slab before is multiplied, so the loads' latency
-// hides behind its products.
-template <u32 T, u32 KS>
-DEVICE_INLINE void mma_fetch(THREAD F (&va)[KS * T / THREADS], THREAD F (&vb)[KS * T / THREADS], GLOBAL const F* factor, u32 col, u32 ld, u32 ra, u32 rb, u32 nk, u32 na, u32 nb, u32 t) {
-#pragma unroll
-    for (u32 u = 0; u < KS * T / THREADS; u++) {
-        u32 e = t + u * THREADS;
-        u32 k = e / T;
-        u32 i = e - k * T;
-        va[u] = k < nk && i < na ? factor[col + k * ld + ra + i] : F(0);
-        vb[u] = k < nk && i < nb ? factor[col + k * ld + rb + i] : F(0);
-    }
-}
-
-// mma_fetch's values into the slabs, column k of A at sa[k T], of B at sb[k T].
+// slab_fetch's values into the slabs, column k of A at sa[k T], of B at sb[k T].
 template <u32 T, u32 KS> DEVICE_INLINE void mma_put(THREAD F (&va)[KS * T / THREADS], THREAD F (&vb)[KS * T / THREADS], SHARED_PTR F* sa, SHARED_PTR F* sb, u32 t) {
 #pragma unroll
     for (u32 u = 0; u < KS * T / THREADS; u++) {
@@ -951,7 +1012,9 @@ template <u32 T> DEVICE_INLINE void mma_store(THREAD simdgroup_float8x8 (&c)[MMA
 // first slab); the loop's trip count is constant, so with SYRK_BLOCK = NB
 // it is a single pass. A thread takes the
 // rows tx + 16 r and columns ty + 16 c, so neighbouring threads read and
-// write neighbouring rows; with TILE_MMA the SIMD groups take the tile's
+// write neighbouring rows; in tiles of 128 the slabs are staged in the
+// quads layout (quad_pos) and the next slab is loaded during the products;
+// with TILE_MMA the SIMD groups take the tile's
 // 8 x 8 blocks, and its products reach the threads through shared memory.
 // The block index walks the panels' tile counts.
 // The block of a panel's tile (0, 0), which alone writes the next diagonal
@@ -960,8 +1023,11 @@ template <u32 T> DEVICE_INLINE void mma_store(THREAD simdgroup_float8x8 (&c)[MMA
 // multiprocessor: potf2_full would take it to 168 registers, one block;
 // held, it spills a little in the tail, which measured faster on bundle
 // adjustment's wide steps and 1.5% slower on SLAM's narrow ones. With four
-// warps it fits two blocks unheld (89 registers on an NVIDIA GPU).
-#if SCALAR_BYTES == 8 && POTF2_UNROLL && DIAG_WARPS == 1
+// warps it fits two blocks unheld (89 registers on an NVIDIA GPU). Tiles of
+// 128 are held to two blocks too: 128 registers without a spill on an
+// NVIDIA GPU, against 168 and one block unheld, which leaves a tile's
+// read and write of its values with no other block's products beside it.
+#if (SCALAR_BYTES == 8 && POTF2_UNROLL && DIAG_WARPS == 1) || SYRK_TB == 128
 #define SYRK_ENTRY KERNEL_THREADS_BLOCKS(THREADS, 2)
 #else
 #define SYRK_ENTRY KERNEL_THREADS(THREADS)
@@ -973,8 +1039,8 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     SHARED_PTR F* sa = sm;
     SHARED_PTR F* sb = sm + NB * SYRK_TB;
 #else
-    SHARED F sa[NB * SYRK_TB];
-    SHARED F sb[NB * SYRK_TB];
+    alignas(16) SHARED F sa[NB * SYRK_TB];
+    alignas(16) SHARED F sb[NB * SYRK_TB];
 #endif
     // the block's panel: the panels' tiles counted in turn from their
     // records, up to the block's (a step one load, no head read)
@@ -1011,7 +1077,6 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     u32 ncols = min(c1 - col0, SYRK_TB);
     u32 panel = rec[PANEL_OFF];
     u32 t = thread_x();
-    const u32 nt = THREADS;
 #if TILE_MMA
     u32 sg = t / 32;
     simdgroup_float8x8 acc[MMA_R(SYRK_TB)][MMA_C(SYRK_TB)];
@@ -1021,7 +1086,7 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     u32 nsl = min((k1 - k0 + NB - 1) / NB, SYRK_BLOCK / NB);
     F va[NB * SYRK_TB / THREADS];
     F vb[NB * SYRK_TB / THREADS];
-    mma_fetch<SYRK_TB, NB>(va, vb, factor, panel + k0 * h, h, row0, col0, min(k1 - k0, NB), nrows, ncols, t);
+    slab_fetch<SYRK_TB, NB>(va, vb, factor, panel + k0 * h, h, row0, col0, min(k1 - k0, NB), nrows, ncols, t);
     for (u32 sl = 0; sl < nsl; sl++) {
         u32 nk = min(k1 - k0 - sl * NB, NB);
         // the previous slab's reads are done
@@ -1030,7 +1095,7 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         BARRIER();
         if (sl + 1 < nsl) {
             u32 kb = k0 + (sl + 1) * NB;
-            mma_fetch<SYRK_TB, NB>(va, vb, factor, panel + kb * h, h, row0, col0, min(k1 - kb, NB), nrows, ncols, t);
+            slab_fetch<SYRK_TB, NB>(va, vb, factor, panel + kb * h, h, row0, col0, min(k1 - kb, NB), nrows, ncols, t);
         }
         // the branch is uniform: a block's tile is diagonal or not
         if (ti == tj) {
@@ -1060,13 +1125,38 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         }
     }
 #endif
+#if SYRK_R == 8
+    // tiles of 128: the slabs in the quads layout, the next one's loads in
+    // flight while one is multiplied
+    u32 nsl = min((k1 - k0 + NB - 1) / NB, SYRK_BLOCK / NB);
+    F va[NB * SYRK_TB / THREADS];
+    F vb[NB * SYRK_TB / THREADS];
+    slab_fetch<SYRK_TB, NB>(va, vb, factor, panel + k0 * h, h, row0, col0, min(k1 - k0, NB), nrows, ncols, t);
+    for (u32 sl = 0; sl < nsl; sl++) {
+        u32 nk = min(k1 - k0 - sl * NB, NB);
+        // the previous slab's reads are done
+        if (sl > 0) BARRIER();
+        quads_put<SYRK_TB, NB>(va, vb, sa, sb, t);
+        BARRIER();
+        if (sl + 1 < nsl) {
+            u32 kb = k0 + (sl + 1) * NB;
+            slab_fetch<SYRK_TB, NB>(va, vb, factor, panel + kb * h, h, row0, col0, min(k1 - kb, NB), nrows, ncols, t);
+        }
+        // the branch is uniform: a block's tile is diagonal or not
+        if (ti == tj) {
+            tile_slab_quads<SYRK_R, true>(acc, sa, sb, nk, tx, ty);
+        } else {
+            tile_slab_quads<SYRK_R, false>(acc, sa, sb, nk, tx, ty);
+        }
+    }
+#else
     for (u32 sl = 0; sl < SYRK_BLOCK / NB; sl++) {
         u32 kb = k0 + sl * NB;
         if (kb >= k1) break;
         u32 nk = min(k1 - kb, NB);
         // the previous slab's reads are done
         if (sl > 0) BARRIER();
-        for (u32 e = t; e < NB * SYRK_TB; e += nt) {
+        for (u32 e = t; e < NB * SYRK_TB; e += THREADS) {
             u32 k = e / SYRK_TB;
             u32 i = e - k * SYRK_TB;
             F va = F(0);
@@ -1085,12 +1175,13 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         }
     }
 #endif
+#endif
 #if TILE_MMA
     // every group's reads of the slabs done: the products take their place
     BARRIER();
     mma_store<SYRK_TB>(acc, sm, sg);
     BARRIER();
-    for (u32 e = t; e < SYRK_TB * SYRK_TB; e += nt) {
+    for (u32 e = t; e < SYRK_TB * SYRK_TB; e += THREADS) {
         u32 jj = e / SYRK_TB;
         u32 i = e - jj * SYRK_TB;
         if (i < nrows && jj < ncols && row0 + i >= col0 + jj) factor[panel + (col0 + jj) * h + row0 + i] -= sm[e];
@@ -1177,14 +1268,14 @@ KERNEL_THREADS(THREADS) void k_big_pair(GLOBAL const u32* RESTRICT items, GLOBAL
     // in flight while one is multiplied
     F va[PAIR_KS * TB / THREADS];
     F vb[PAIR_KS * TB / THREADS];
-    mma_fetch<TB, PAIR_KS>(va, vb, factor, dp + kb * dh, dh, i0, j0, min(k_end - kb, PAIR_KS), nr, nc, t);
+    slab_fetch<TB, PAIR_KS>(va, vb, factor, dp + kb * dh, dh, i0, j0, min(k_end - kb, PAIR_KS), nr, nc, t);
     for (u32 k0 = kb; k0 < k_end; k0 += PAIR_KS) {
         u32 nk = min(k_end - k0, PAIR_KS);
         // the previous slab's reads are done
         if (k0 > kb) BARRIER();
         mma_put<TB, PAIR_KS>(va, vb, sa, sb, t);
         BARRIER();
-        if (k0 + PAIR_KS < k_end) mma_fetch<TB, PAIR_KS>(va, vb, factor, dp + (k0 + PAIR_KS) * dh, dh, i0, j0, min(k_end - k0 - PAIR_KS, PAIR_KS), nr, nc, t);
+        if (k0 + PAIR_KS < k_end) slab_fetch<TB, PAIR_KS>(va, vb, factor, dp + (k0 + PAIR_KS) * dh, dh, i0, j0, min(k_end - k0 - PAIR_KS, PAIR_KS), nr, nc, t);
         // the branch is uniform: a block's tile is diagonal or not
         if (i0 == j0) {
             mma_slab<TB, true>(acc, sa, sb, nk, sg);

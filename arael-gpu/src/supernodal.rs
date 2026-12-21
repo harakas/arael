@@ -322,11 +322,15 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         let trsm_rows = params.trsm_rows_on(dev.arch());
         assert!(trsm_rows as usize >= NB && (NB * NB).is_multiple_of(trsm_rows as usize), "trsm_rows {trsm_rows} is at least {NB} and divides {NB} * {NB}");
         let syrk_tile = params.syrk_tile_on(dev.arch(), fs);
-        assert!(syrk_tile == 32 || syrk_tile == 64, "syrk_tile {syrk_tile} is 32 or 64");
-        let wide_block = params.wide_syrk_block_on(dev.arch());
+        // tiles of 128 in f32 only (their f64 slabs outgrow the static
+        // shared memory), and not on Metal, whose f32 tiles take its
+        // SIMD-group matrices
+        let tile_ok = |t: u32| t == 32 || t == 64 || (t == 128 && fs == 4 && D::RUNTIME != "metal");
+        assert!(tile_ok(syrk_tile), "syrk_tile {syrk_tile} is 32, 64 or 128 (128 in f32, not on Metal)");
+        let wide_block = params.wide_syrk_block_on(dev.arch(), fs);
         assert!(wide_block as usize >= NB && (wide_block as usize).is_multiple_of(NB), "wide_syrk_block {wide_block} is a multiple of {NB}");
         let wide_tile = params.wide_syrk_tile_on(dev.arch(), fs);
-        assert!(wide_tile == 32 || wide_tile == 64, "wide_syrk_tile {wide_tile} is 32 or 64");
+        assert!(tile_ok(wide_tile), "wide_syrk_tile {wide_tile} is 32, 64 or 128 (128 in f32, not on Metal)");
         let diag_warps = params.diag_warps_on(dev.arch());
         assert!(diag_warps == 1 || diag_warps == 4, "diag_warps {diag_warps} is 1 or 4");
         let sizes = DeviceSizes { syrk_block, syrk_tile, trsm_rows, potf2_unroll: params.potf2_unroll_on(dev.arch()), diag_warps, trsv_block: params.trsv_block_on(dev.arch()) };
@@ -1370,8 +1374,8 @@ mod tests {
     }
 
     /// Supernodes wider than two blocks of 128 columns, with rows below them
-    /// and widths no multiple of NB: the factor of `k_syrk` in tiles of 32
-    /// and 64, each in blocks of NB, 64, 128 and 256 columns
+    /// and widths no multiple of NB: the factor of `k_syrk` in tiles of 32,
+    /// 64 and 128 (f32, not on Metal), each in blocks of NB, 64, 128 and 256 columns
     /// (`plan::syrk_update`), with the lookahead and without, of
     /// `k_trsm` in blocks of 32, 64 and 128 rows, and with the wide update
     /// on every level or on the largest only (`wide_syrk_bytes`) is the
@@ -1388,19 +1392,22 @@ mod tests {
         let mut ctx = SupernodalContext::new();
         supernodal_factorize(&sn, &a, &mut cpu, &mut ctx, 1).unwrap();
         let dev = device();
-        let blocks = [32, 64].into_iter().flat_map(|t| {
+        let tiles: &[u32] = if <TestDevice as Device>::RUNTIME == "metal" { &[32, 64] } else { &[32, 64, 128] };
+        let blocks = tiles.iter().copied().flat_map(|t| {
             [NB as u32, 64, 128, 256].into_iter().flat_map(move |b| {
                 [false, true].map(|la| GpuSupernodalParams { syrk_block: Some(b), syrk_tile: Some(t), lookahead: Some(la), ..GpuSupernodalParams::default() })
             })
         });
         let rows = [32, 64, 128].map(|r| GpuSupernodalParams { trsm_rows: Some(r), ..GpuSupernodalParams::default() });
         let unrolls = [(1, false), (1, true), (4, false), (4, true)].map(|(w, u)| GpuSupernodalParams { diag_warps: Some(w), potf2_unroll: Some(u), ..GpuSupernodalParams::default() });
-        // the wide update (blocks of 256 in tiles of 64, of 128 in tiles of
-        // 32) on every level, and on the levels of the largest panel-step
-        // values in f32 (more of them in f64), the rest in blocks of NB
+        // the wide update (blocks of 256 in tiles of 64 and 128, of 128 in
+        // tiles of 32) on every level, and on the levels of the largest
+        // panel-step values in f32 (more of them in f64), the rest in
+        // blocks of NB
         let lw = plan::build_levels(&Plan::new(&sn, a.symbolic()), &GpuSupernodalParams::default(), dev.arch(), 0, 4);
         let largest = lw.iter().map(|w| w.big_targets.iter().map(|&s| sn.supernode_dims(s as usize)).map(|(q, h)| q * h * 4).sum::<usize>()).max().unwrap();
-        let wides = [(0, 256, 64, false), (0, 128, 32, true), (largest, 256, 64, false), (largest, 256, 64, true)].map(|(bytes, b, t, la)| GpuSupernodalParams {
+        let wides = [(0, 256, 64, false), (0, 128, 32, true), (0, 128, 128, true), (largest, 256, 64, false), (largest, 256, 64, true), (largest, 512, 128, false)];
+        let wides = wides.into_iter().filter(|w| tiles.contains(&w.2)).map(|(bytes, b, t, la)| GpuSupernodalParams {
             syrk_block: Some(NB as u32),
             syrk_tile: Some(32),
             lookahead: Some(la),
@@ -1420,13 +1427,16 @@ mod tests {
                 assert!(wide_levels > 0 && (bytes == 0) == (narrow_levels == 0), "wide levels {wide_levels}, narrow {narrow_levels}, {sizes:?}");
             }
             let widest = (0..sn.n_supernodes()).map(|s| sn.supernode_dims(s).0).max().unwrap();
-            if params.lookahead == Some(true) && widest > 2 * params.syrk_block.unwrap() as usize {
+            // the block of the widest supernode's level: the wide one where every level is wide
+            let block = if params.wide_syrk_bytes == Some(0) { params.wide_syrk_block } else { params.syrk_block };
+            if params.lookahead == Some(true) && widest > 2 * block.unwrap() as usize {
                 // the lookahead splits some block's last update: there are
                 // columns past the next block
                 let g = GpuSupernodal::<f32, _>::new(&dev, &sn, a.symbolic(), &params, wide(&*dev)).unwrap();
                 assert!(g.levels.iter().any(|l| l.syrk_far_grid.iter().any(|&n| n > 0)), "no update split by the lookahead, {sizes:?}");
             }
-            if f64s {
+            // tiles of 128 are f32's
+            if f64s && params.syrk_tile != Some(128) && params.wide_syrk_tile != Some(128) {
                 let mut g = GpuSupernodal::<f64, _>::new(&dev, &sn, a.symbolic(), &params, Wide::F64).unwrap();
                 g.factorize(a.vals()).unwrap();
                 let err = factor_err(&sn, &g.factor_values().unwrap(), &cpu);

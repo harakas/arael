@@ -108,7 +108,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `gemv_work` | multiply-adds per block of the backward solve's product | 2048 discrete, 16384 integrated |
 | `lane_unroll` | loads per loop pass of the backward solve's dot products | 8 in f64, 4 in f32 |
 | `syrk_block` | the column group of the panel steps' trailing update | 32 discrete, 256 Apple, other integrated 256 in f32 and 128 in f64 |
-| `syrk_tile` | the tile of the trailing update: 32 or 64 | 64 in f32 integrated, else 32 |
+| `syrk_tile` | the tile of the trailing update: 32, 64, or 128 in f32 off Metal | 64 in f32 integrated, else 32 |
 | `trsm_rows` | rows per block of the panel steps' solve below a diagonal tile | the warp width discrete, 64 integrated |
 | `potf2_unroll` | whether a diagonal tile's pivot steps are unrolled | on discrete, off integrated |
 | `diag_warps` | warps per diagonal tile: 1 or 4 | 4 NVIDIA and AMD, 1 Apple and the CPU device |
@@ -117,7 +117,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `pair_tiles` | whether a big update is tiled in its own rows and columns | off in f32 discrete, else on |
 | `lookahead` | whether a column group's trailing update overlaps the next group's steps, on the side stream | off |
 | `wide_syrk_bytes` | a level whose panel-step supernodes hold at least this many bytes takes the wide update (`wide_syrk_block`, `wide_syrk_tile`) | the L2 cache discrete, none integrated or with no cache size reported |
-| `wide_syrk_block`, `wide_syrk_tile` | the column group and tile of the wide update | 256; 64 in f32, 32 in f64 |
+| `wide_syrk_block`, `wide_syrk_tile` | the column group and tile of the wide update | 512 and 128 in f32 (256 and 64 on Apple), 256 and 32 in f64 |
 
 `GpuSchurParams` (the reduction):
 
