@@ -528,6 +528,9 @@ pub struct DeviceCheck {
     /// structure's (checked). A block no kept constraint writes is not
     /// among them.
     pub blocks: usize,
+    /// The split sums of the form with the most parts
+    /// ([`DeviceAssembly::split_sums`]).
+    pub split: SplitSums,
 }
 
 /// Threads per block of every assembly kernel (`kernels/assembly.cpp`).
@@ -874,7 +877,7 @@ impl Layout {
 /// live entries where [`warp_chunks_pay`], split over more warps where
 /// those leave the device idle) and per pair's cross tiles (a
 /// thread per slot and chunk of live entries; for cross slots of many
-/// instances a warp per slot and chunk).
+/// instances a warp per slot and chunk, split likewise, [`cross_sum`]).
 struct ConstraintKernels<K> {
     gh: K,
     csum: K,
@@ -991,8 +994,8 @@ pub struct AssemblyForms {
     pub cross_chunk: Option<usize>,
     /// The sums of sides of many instances a slot ([`heavy_sums_on`]).
     pub heavy: Option<HeavySums>,
-    /// The warps the device is taken to run at once, which a split side
-    /// fills ([`side_sum`]); 0 splits no side.
+    /// The warps the device is taken to run at once, which a split side or
+    /// pair fills ([`split_parts`]); 0 splits none.
     pub warps_at_once: Option<usize>,
 }
 
@@ -1052,18 +1055,76 @@ fn side_sum(instances: usize, slots: usize, entries: usize, live: usize, heavy: 
             }
         };
     }
-    if let Some(warps) = slots.checked_mul(live.div_ceil(ENTRY_CHUNK as usize)) {
-        let parts = (at_once / warps).min(instances.div_ceil(slots) / MIN_STRIPE).min(16384 / warps);
-        if parts >= 2 {
-            return SideSum::Split { parts };
-        }
+    match split_parts(instances, slots, live, at_once) {
+        Some(parts) => SideSum::Split { parts },
+        None => SideSum::Warps,
     }
-    SideSum::Warps
 }
 
-/// The fewest instances of a slot, on average, a part of a split side
-/// takes ([`side_sum`]): a warp's pass.
+/// The parts a warp-form sum of `instances` over `slots` slots, `live`
+/// listed entries, splits into on a device that runs `at_once` warps at
+/// once: as many as fill the device, each of at least [`MIN_STRIPE`]
+/// instances of a slot on average, at most 16,384 warps in all; `None`
+/// below 2 parts. A side's sums ([`side_sum`]) and a pair's cross tiles
+/// ([`cross_sum`]) take the same rule.
+///
+/// ```text
+/// 6 slots, 52,928 instances, 12 live entries, 6,144 warps at once
+/// -> 12 warps unsplit; min(6,144 / 12, 8,822 / 32, 16,384 / 12) = 275 parts
+/// ```
+fn split_parts(instances: usize, slots: usize, live: usize, at_once: usize) -> Option<usize> {
+    let warps = slots.checked_mul(live.div_ceil(ENTRY_CHUNK as usize))?;
+    if warps == 0 {
+        return None;
+    }
+    let parts = (at_once / warps).min(instances.div_ceil(slots) / MIN_STRIPE).min(16384 / warps);
+    (parts >= 2).then_some(parts)
+}
+
+/// The fewest instances of a slot, on average, a part of a split sum
+/// takes ([`split_parts`]): a warp's pass.
 const MIN_STRIPE: usize = 32;
+
+/// The split sums of a device assembly ([`DeviceAssembly::split_sums`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitSums {
+    /// The constraint sides that sum in parts.
+    pub sides: usize,
+    /// The pairs of constraint sides whose cross tiles sum in parts.
+    pub pairs: usize,
+    /// The most parts a side or pair takes.
+    pub parts: usize,
+}
+
+/// How a pair of constraint sides reduces its cross tiles. A split pair
+/// writes one partial per stripe, cross slot and live entry before
+/// reducing those partials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossSum {
+    /// A thread per cross slot and chunk of live entries (`reduce_cross`).
+    Threads,
+    /// A warp per cross slot and chunk of live entries (`reduce_cross_warp`).
+    Warps,
+    /// The warps' lists in parts (`k_cross_parts`, `k_cross_finish`).
+    Split { parts: usize },
+}
+
+/// How a pair of `instances` over `slots` cross slots, `live` of its
+/// entries listed, sums on a device that runs `at_once` warps at once: a
+/// thread per slot and chunk below [`HEAVY_SIDE`] instances a slot on
+/// average, else a warp per slot and chunk, split where those warps leave
+/// the device idle ([`split_parts`]). The pose-camera tiles of a local
+/// bundle adjustment, a few images of thousands of observations each,
+/// otherwise leave a dozen warps to read every observation.
+fn cross_sum(instances: usize, slots: usize, live: usize, at_once: usize) -> CrossSum {
+    if slots == 0 || live == 0 || instances / slots < HEAVY_SIDE {
+        return CrossSum::Threads;
+    }
+    match split_parts(instances, slots, live, at_once) {
+        Some(parts) => CrossSum::Split { parts },
+        None => CrossSum::Warps,
+    }
+}
 
 /// The warps of [`WARP`] threads the device `arch` runs at once
 /// ([`arael_gpu::Arch::threads_at_once`]).
@@ -1071,11 +1132,14 @@ fn warps_at_once(arch: &arael_gpu::Arch) -> usize {
     arch.threads_at_once() / WARP
 }
 
-/// All split sides use the same kernels and scratch space in launch
-/// order. The scratch follows the last column of the assembly block.
+/// All split sides and cross pairs use the same kernels and scratch space
+/// in launch order. The scratch follows the last column of the assembly
+/// block.
 struct SplitKernels<K> {
-    parts: K,
-    finish: K,
+    /// `k_entity_parts` and `k_entity_finish`, where some side splits.
+    sides: Option<(K, K)>,
+    /// `k_cross_parts` and `k_cross_finish`, where some pair splits.
+    crosses: Option<(K, K)>,
     bytes: usize,
 }
 
@@ -1175,8 +1239,9 @@ pub struct DeviceAssembly<T, D: Device> {
     /// Per constraint and side, the live entry count and reduction.
     side_sums: Vec<Vec<(usize, SideSum)>>,
     /// Per constraint, per pair: its live entries ([`cross_entries`]), the
-    /// threads (in chunks of `cross_chunk`) a slot of its cross kernel takes.
-    cross_live: Vec<Vec<usize>>,
+    /// threads (in chunks of `cross_chunk`) a slot of its cross kernel
+    /// takes, and its reduction.
+    cross_sums: Vec<Vec<(usize, CrossSum)>>,
     /// The live entries a thread of a cross kernel sums ([`cross_chunk_on`]).
     cross_chunk: usize,
     /// Per constraint, its record's geometry ([`record_geometry`]), the
@@ -2097,6 +2162,21 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             }
             side_sums.push(sides);
         }
+        let mut cross_sums = Vec::with_capacity(shape.constraints.len());
+        for (c, k) in shape.constraints.iter().enumerate() {
+            let mut pairs = Vec::with_capacity(k.pairs.len());
+            for (p, &(_, _, x)) in k.pairs.iter().enumerate() {
+                let (sx, live) = (cross_slots[x], xlive[c][p].len());
+                let sum = cross_sum(counts[c], sx, live, at_once);
+                if let CrossSum::Split { parts } = sum {
+                    scratch = scratch.max(sx * live * parts * route.bytes());
+                }
+                pairs.push((live, sum));
+            }
+            cross_sums.push(pairs);
+        }
+        let split_sides = side_sums.iter().flatten().any(|s| matches!(s.1, SideSum::Split { .. }));
+        let split_crosses = cross_sums.iter().flatten().any(|s| matches!(s.1, CrossSum::Split { .. }));
         let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
         let scalar = if ts == 8 { "double" } else { "float" };
         let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
@@ -2121,8 +2201,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_x{p}")));
             entries.extend((0..k.pairs.len()).map(|p| format!("__dk{c}_xw{p}")));
         }
-        if scratch != 0 {
+        if split_sides {
             entries.extend(["k_entity_parts", "k_entity_finish"].map(String::from));
+        }
+        if split_crosses {
+            entries.extend(["k_cross_parts", "k_cross_finish"].map(String::from));
         }
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut compiled = dev.compile_static(&sources, &defines, &entries)?.into_iter();
@@ -2150,13 +2233,15 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     pair_warps: c.pairs.iter().map(|_| k()).collect(),
                 })
                 .collect(),
-            split: (scratch != 0).then(|| SplitKernels { parts: k(), finish: k(), bytes: scratch }),
+            split: (split_sides || split_crosses).then(|| {
+                let (sides, crosses) = (split_sides.then(|| (k(), k())), split_crosses.then(|| (k(), k())));
+                SplitKernels { sides, crosses, bytes: scratch }
+            }),
         };
         let mut block = dev.alloc(bytes)?;
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
-        let cross_live = xlive.iter().map(|c| c.iter().map(Vec::len).collect()).collect();
         let pack = packing_threads(threads, layout.structure_bytes);
         let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (pack, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
@@ -2171,7 +2256,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             cross_slots,
             counts,
             side_sums,
-            cross_live,
+            cross_sums,
             cross_chunk,
             geometry,
             nh: pattern.val_count(),
@@ -2308,10 +2393,10 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         }
         if let Some(split) = &self.kernels.split {
             v.push(
-                Section::new("entity_partials", l.bytes, split.bytes, self.route.bytes(), self.route.ty())
+                Section::new("split_partials", l.bytes, split.bytes, self.route.bytes(), self.route.ty())
                     .role("V")
                     .group("computed")
-                    .doc("stripe sums per live entity entry, reused across sides"),
+                    .doc("stripe sums per live entry of a split side or cross pair, reused across them"),
             );
         }
         v
@@ -2429,9 +2514,10 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             self.run(&k.gh, n, &[b, l, Arg::U32(n as u32)])?;
             self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
             // per side its entities' tiles and gradients (side_sum);
-            // per pair its cross tiles: a thread per slot and chunk of live
-            // entries, or for cross slots of many instances a warp per slot
-            // and chunk
+            // per pair its cross tiles (cross_sum): a thread per slot and
+            // chunk of live entries, or for cross slots of many instances a
+            // warp per slot and chunk, split where those leave the device
+            // idle
             // the record's row stride and each side's partials' offset in a
             // row ([`record_geometry`])
             let geo = &self.geometry[c];
@@ -2451,7 +2537,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                     SideSum::Skip => {}
                     SideSum::Warps => self.run(kw, warps() * WARP, &args)?,
                     SideSum::Split { parts } => {
-                        let split = self.kernels.split.as_ref().expect("split side kernels");
+                        let split = self.kernels.split.as_ref().and_then(|s| s.sides.as_ref()).expect("split side kernels");
                         let scratch = Arg::Block(&self.block, self.layout.bytes);
                         let (width, rows, stripes) = (Arg::U32(np as u32), Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
                         let rec = self.col(&format!("C{c}_REC"));
@@ -2462,18 +2548,39 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                         let tile = self.col(&format!("E{e}_TILE"));
                         let first = [rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
                         let last = [scratch, off, idx, tile, entries, h, g, width, slots, nlive, stripes];
-                        self.run(&split.parts, warps() * parts * WARP, &first)?;
-                        self.run(&split.finish, se * live * WARP, &last)?;
+                        self.run(&split.0, warps() * parts * WARP, &first)?;
+                        self.run(&split.1, se * live * WARP, &last)?;
                     }
                 }
             }
-            for ((&(i, j, x), (kx, kxw)), &live) in shape.pairs.iter().zip(k.pairs.iter().zip(&k.pair_warps)).zip(&self.cross_live[c]) {
+            let pair_kernels = k.pairs.iter().zip(&k.pair_warps);
+            for (p, ((&(i, j, x), (kx, kxw)), &(live, sum))) in shape.pairs.iter().zip(pair_kernels).zip(&self.cross_sums[c]).enumerate() {
                 let sx = self.cross_slots[x];
-                let args = [b, l, h, stride, offset(i), offset(j), Arg::U32(sx as u32), Arg::U32(live as u32)];
-                if sx > 0 && n >= HEAVY_SIDE * sx {
-                    self.run(kxw, sx * live.div_ceil(ENTRY_CHUNK as usize) * WARP, &args)?;
-                } else {
-                    self.run(kx, sx * live.div_ceil(self.cross_chunk), &args)?;
+                let (slots, nlive) = (Arg::U32(sx as u32), Arg::U32(live as u32));
+                let args = [b, l, h, stride, offset(i), offset(j), slots, nlive];
+                let warps = || sx * live.div_ceil(ENTRY_CHUNK as usize);
+                match sum {
+                    CrossSum::Threads => self.run(kx, sx * live.div_ceil(self.cross_chunk), &args)?,
+                    CrossSum::Warps => self.run(kxw, warps() * WARP, &args)?,
+                    CrossSum::Split { parts } => {
+                        let split = self.kernels.split.as_ref().and_then(|s| s.crosses.as_ref()).expect("split cross kernels");
+                        let scratch = Arg::Block(&self.block, self.layout.bytes);
+                        let (ea, eb) = (shape.sides[i], shape.sides[j]);
+                        let (na, nb) = (Arg::U32(self.shape.entities[ea] as u32), Arg::U32(self.shape.entities[eb] as u32));
+                        let (rows, stripes) = (Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
+                        let rec = self.col(&format!("C{c}_REC"));
+                        let off = self.col(&format!("C{c}_XOFF{p}"));
+                        let inst = self.col(&format!("C{c}_XINST{p}"));
+                        let (slot_a, slot_b) = (self.col(&format!("C{c}_S{i}")), self.col(&format!("C{c}_S{j}")));
+                        let (idx_a, tile_a) = (self.col(&format!("E{ea}_IDX")), self.col(&format!("E{ea}_TILE")));
+                        let (idx_b, tile_b) = (self.col(&format!("E{eb}_IDX")), self.col(&format!("E{eb}_TILE")));
+                        let tile_x = self.col(&format!("X{x}_TILE"));
+                        let entries = self.col(&format!("C{c}_XLIVE{p}"));
+                        let first = [rec, off, inst, slot_a, slot_b, tile_a, tile_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
+                        let last = [scratch, off, inst, slot_a, slot_b, idx_a, tile_a, idx_b, tile_b, tile_x, entries, h, na, nb, slots, nlive, stripes];
+                        self.run(&split.0, warps() * parts * WARP, &first)?;
+                        self.run(&split.1, sx * live * WARP, &last)?;
+                    }
                 }
             }
         }
@@ -2575,14 +2682,19 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         &self.dev
     }
 
-    /// The constraint sides that sum in parts, their warps alone leaving
-    /// the device idle ([`side_sum`]), and the most parts a side takes.
-    pub fn split_sides(&self) -> (usize, usize) {
-        let parts = self.side_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
+    /// The constraint sides and pairs that sum in parts, their warps alone
+    /// leaving the device idle ([`split_parts`]).
+    pub fn split_sums(&self) -> SplitSums {
+        let sides = self.side_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
             SideSum::Split { parts } => Some(parts),
             _ => None,
         });
-        parts.fold((0, 0), |(n, most), p| (n + 1, most.max(p)))
+        let pairs = self.cross_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
+            CrossSum::Split { parts } => Some(parts),
+            _ => None,
+        });
+        let (sides, pairs) = (sides.collect::<Vec<_>>(), pairs.collect::<Vec<_>>());
+        SplitSums { sides: sides.len(), pairs: pairs.len(), parts: sides.iter().chain(&pairs).copied().max().unwrap_or(0) }
     }
 
     /// Whether some side of the root sums by blocks on a device of
@@ -2591,10 +2703,14 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         self.any_side(|sum| matches!(sum, SideSum::Blocks { .. }))
     }
 
-    /// Whether some side of the root takes the warp form, split or not
-    /// (on some device, then, both).
+    /// Whether some side or pair of the root takes the warp form, split or
+    /// not (on some device, then, both).
     fn sums_by_warps(&self) -> bool {
-        self.any_side(|sum| sum == SideSum::Warps)
+        let pair = self.cross_sums.iter().enumerate().any(|(c, sums)| {
+            let pairs = &self.shape.constraints[c].pairs;
+            pairs.iter().zip(sums).any(|(&(_, _, x), &(live, _))| cross_sum(self.counts[c], self.cross_slots[x], live, 0) == CrossSum::Warps)
+        });
+        pair || self.any_side(|sum| sum == SideSum::Warps)
     }
 
     /// Whether `test` holds for the sum of some side of the root on a
@@ -2617,9 +2733,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
 /// chunk of entries a cross kernel's thread may sum (1 and
 /// [`ENTRY_CHUNK`], [`cross_chunk_on`]), for a root with a side that sums
 /// by blocks, once per block size a device may take (32, 64, 128 and 256
-/// threads, [`heavy_sums_on`]), and for a root with a side of the warp
-/// form, once with no side split and once with the most parts
-/// ([`side_sum`]); the check reports the worst.
+/// threads, [`heavy_sums_on`]), and for a root with a side or pair of the
+/// warp form, once with none split and once with the most parts
+/// ([`split_parts`]); the check reports the worst.
 pub fn device_check<T, D>(problem: &mut dyn crate::simple_lm::LmProblemInternals<T>, x0: &[T], x: &[T], dev: &Arc<D>, wide: Wide) -> DeviceCheck
 where
     T: crate::utils::Float + 'static,
@@ -2720,7 +2836,8 @@ where
         };
         let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
         let chain = asm.counts.iter().copied().max().unwrap_or(0);
-        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks };
+        let split = asm.split_sums();
+        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks, split };
         // how far a device cost is off the host's, a NaN farthest
         let off = |cost: f64| if cost.is_nan() { f64::INFINITY } else { (cost - host_cost).abs() };
         check = Some(match check {
@@ -2729,6 +2846,7 @@ where
                 device_cost: if off(this.device_cost) > off(c.device_cost) { this.device_cost } else { c.device_cost },
                 grad_err: worse_error(c.grad_err, this.grad_err),
                 hess_err: worse_error(c.hess_err, this.hess_err),
+                split: if this.split.parts > c.split.parts { this.split } else { c.split },
                 ..c
             },
         });
@@ -3599,6 +3717,33 @@ mod tests {
         let large = |instances, slots| super::side_sum(instances, slots, 54, 8, HeavySums::Blocks(THREADS), 100_000);
         assert_eq!(large(u32::MAX as usize, 1), Split { parts: 16384 });
         assert_eq!(large(u32::MAX as usize, 64), Split { parts: 256 });
+    }
+
+    /// A pair's cross tiles: a thread per slot below HEAVY_SIDE instances a
+    /// slot, else warps, split by the sides' rule (split_parts).
+    #[test]
+    fn split_cross_lists_that_leave_the_device_idle() {
+        use CrossSum::*;
+        // an RTX 4090: 128 multiprocessors of 48 warps
+        let cross_sum = |instances, slots, live| super::cross_sum(instances, slots, live, 6144);
+        assert_eq!(cross_sum(0, 0, 12), Threads);
+        assert_eq!(cross_sum(4096, 1, 0), Threads);
+        // a point's tiles with a pose: one instance a slot
+        assert_eq!(cross_sum(52_928, 52_928, 18), Threads);
+        assert_eq!(cross_sum(63, 1, 12), Threads);
+        assert_eq!(cross_sum(64, 1, 12), Split { parts: 2 });
+        // a local bundle adjustment's 6 free images of about 8,800
+        // observations, a pose and a 2-parameter camera: 12 warps
+        assert_eq!(cross_sum(52_928, 6, 12), Split { parts: 275 });
+        // the ninth entry starts another chunk, doubling the warps
+        assert_eq!(cross_sum(4096 * 64, 64, 8), Split { parts: 96 });
+        assert_eq!(cross_sum(4096 * 64, 64, 9), Split { parts: 48 });
+        // a global one's 3,073 images fill the device
+        assert_eq!(cross_sum(3073 * 1000, 3073, 6), Warps);
+        // no split on a device taken to run no warps (device_check's form)
+        assert_eq!(super::cross_sum(52_928, 6, 12, 0), Warps);
+        // the scratch's bound on a device of 100,000 warps
+        assert_eq!(super::cross_sum(u32::MAX as usize, 1, 8, 100_000), Split { parts: 16384 });
     }
 
     /// AMD's heavy sides: blocks of a wavefront where the slots give every

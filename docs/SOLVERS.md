@@ -1110,11 +1110,13 @@ How much of the solve runs on the GPU depends on the model:
   (Metal).
 
 The device assembly splits the lists of contributions to a few
-entities across thread blocks when one warp per entity would leave the
-GPU idle, on every GPU. For example, hundreds of images can share the
-same camera parameters, and a local bundle adjustment has a few dozen
-images of hundreds of points each. A second pass sums the partial
-results into the gradient and Hessian. The passes reuse up to 1 MiB of
+entities, or to a few cross blocks between two entities, across thread
+blocks when one warp per entity or block would leave the GPU idle, on
+every GPU. For example, hundreds of images can share the same camera
+parameters, and a local bundle adjustment has a few dozen images of
+hundreds of points each, every image's pose and camera sharing one
+cross block. A second pass sums the partial results into the gradient
+and Hessian. The passes reuse up to 1 MiB of
 temporary device storage per assembly. The order of floating-point
 additions can change.
 

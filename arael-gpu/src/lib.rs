@@ -590,8 +590,9 @@ impl<B> Clone for Arg<'_, B> {
 
 impl<B> Copy for Arg<'_, B> {}
 
-/// The most arguments a launch takes.
-pub const MAX_ARGS: usize = 16;
+/// The most arguments a launch takes, within the 31 buffer slots a Metal
+/// kernel has.
+pub const MAX_ARGS: usize = 24;
 
 /// The shape of a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

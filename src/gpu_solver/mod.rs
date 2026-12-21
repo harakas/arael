@@ -115,9 +115,9 @@ pub(crate) trait GpuSolver<T>: Send {
     ) -> Result<(), GpuError>;
     /// Whether the route is built.
     fn has_route(&self) -> bool;
-    /// The route's constraint sides that sum in parts and the most parts a
-    /// side takes (`DeviceAssembly::split_sides`); zeros without a route.
-    fn split_sides(&self) -> (usize, usize);
+    /// The route's constraint sides and pairs that sum in parts
+    /// (`DeviceAssembly::split_sums`); zeros without a route.
+    fn split_sums(&self) -> crate::device::SplitSums;
     /// Whether the device holds the last compute's H and gradient.
     fn route_live(&self) -> bool;
     /// The model's data on the device predates this solve: the solve's

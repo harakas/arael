@@ -459,8 +459,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.route.is_some()
     }
 
-    fn split_sides(&self) -> (usize, usize) {
-        self.route.as_ref().map_or((0, 0), |r| r.asm.split_sides())
+    fn split_sums(&self) -> crate::device::SplitSums {
+        self.route.as_ref().map_or_else(Default::default, |r| r.asm.split_sums())
     }
 
     fn route_live(&self) -> bool {

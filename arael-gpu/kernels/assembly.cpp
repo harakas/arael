@@ -1283,6 +1283,82 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
     }
 }
 
+// Split long cross lists, as k_entity_parts splits a side's: a warp per
+// (cross slot, chunk of ENTRY_CHUNK listed entries, stripe), stripe p
+// taking every parts-th group of 32 of the slot's instances, the products
+// as reduce_cross_warp takes them. na and nb are the sides' entity widths
+// (reduce_cross_warp's NA and NB): when equal, an instance may be reversed
+// and a slot aliased. One pair of kernels serves the whole model, with the
+// geometry and stripe count passed at launch.
+KERNEL_THREADS(256) void k_cross_parts(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
+                                       GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
+                                       GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT tile_a,
+                                       GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT live,
+                                       GLOBAL V* RESTRICT partial, u32 na, u32 nb, u32 rows, u32 rstride, u32 roffa,
+                                       u32 roffb, u32 slots, u32 nlive, u32 parts) {
+    const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
+    const u32 w = global_x() / WARP, lane = global_x() % WARP;
+    const u32 chunk = w / parts, p = w % parts;
+    const u32 x = chunk / chunks, first = (chunk % chunks) * ENTRY_CHUNK;
+    if (x >= slots || off[x] == off[x + 1]) return;
+    const u32 sa = slot_a[inst[off[x]]], sb = slot_b[inst[off[x]]];
+    const bool alias = na == nb && tile_a[sa * 3 + 2] == tile_b[sb * 3 + 2];
+    // the chunk's entries; past the list, entry (0, 0) summed and not stored
+    u32 ei[ENTRY_CHUNK], ej[ENTRY_CHUNK];
+    V acc[ENTRY_CHUNK];
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const u32 entry = first + m < nlive ? live[first + m] : 0u;
+        ei[m] = entry & 0xffffu;
+        ej[m] = entry >> 16;
+        acc[m] = 0.0f;
+    }
+    // A wide index keeps the last stripe's increment from wrapping.
+    for (u64 q = u64(off[x]) + p * WARP + lane; q < off[x + 1]; q += parts * WARP) {
+        const u32 k = inst[q];
+        const bool reversed = !alias && na == nb && slot_a[k] != sa;
+        const u64 at = u64(k) * rows * rstride;
+        for (u32 row = 0; row < rows; row++) {
+            GLOBAL const F* rr = rec + at + u64(row) * rstride;
+#pragma unroll
+            for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], rr + roffa, rr + roffb, ei[m], ej[m], alias, reversed);
+        }
+    }
+#pragma unroll
+    for (u32 m = 0; m < ENTRY_CHUNK; m++) {
+        const V sum = warp_sum(acc[m]);
+        if (lane == m && first + m < nlive) partial[(x * nlive + first + m) * parts + p] = sum;
+    }
+}
+
+// k_cross_parts' stripes summed, a warp per (cross slot, listed entry), and
+// put as reduce_cross_warp puts them. Empty slots left no partials and must
+// not write.
+KERNEL_THREADS(256) void k_cross_finish(GLOBAL const V* RESTRICT partial, GLOBAL const u32* RESTRICT off,
+                                        GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
+                                        GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT idx_a,
+                                        GLOBAL const u32* RESTRICT tile_a, GLOBAL const u32* RESTRICT idx_b,
+                                        GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT tile_x,
+                                        GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 na, u32 nb,
+                                        u32 slots, u32 nlive, u32 parts) {
+    const u32 w = global_x() / WARP, lane = global_x() % WARP;
+    if (w >= slots * nlive) return;
+    const u32 x = w / nlive;
+    if (off[x] == off[x + 1]) return;
+    V v = 0.0f;
+    for (u32 p = lane; p < parts; p += WARP) v += partial[w * parts + p];
+    const V sum = warp_sum(v);
+    if (lane != 0) return;
+    const u32 sa = slot_a[inst[off[x]]], sb = slot_b[inst[off[x]]];
+    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const bool alias = na == nb && start_a == start_b;
+    const u32 entry = live[w - x * nlive];
+    const u32 ei = entry & 0xffffu, ej = entry >> 16;
+    const u32 gi = idx_a[sa * na + ei], gj = idx_b[sb * nb + ej];
+    if (gi == FIXED || gj == FIXED || (alias && ei > ej)) return;
+    cross_put(h, tile_x[x * 3], tile_x[x * 3 + 1], tile_x[x * 3 + 2], start_a, start_b, alias, gi, gj, sum + sum);
+}
+
 // The layout table: the byte offset of each of a model's ARAEL_COLS columns
 // in its block, a launch's parameter (TABLE_PARAM(ArgLayout) L) in every
 // generated constraint kernel.

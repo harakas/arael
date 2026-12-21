@@ -4251,6 +4251,23 @@ fn parent_owned_cross_blocks_of_many_links_assemble_and_solve_on_the_device_as_o
     };
     assembles_and_solves_as_on_the_cpu(shared, "own refs, many links");
     assembles_and_solves_as_on_the_cpu(parent_refs, "parent refs, many links");
+    // the parents' tiles sum in parts (k_cross_parts) in device_check's
+    // form of the most parts, reversed pairs and a node joined to itself
+    // among them
+    splits_a_pair(shared(), "own refs, many links");
+    splits_a_pair(parent_refs(), "parent refs, many links");
+}
+
+/// Whether `s`'s device check, in its form of the most parts, sums the
+/// cross tiles of some pair in parts.
+fn splits_a_pair<P: LmProblemInternals<f64> + RootProblem<f64>>(mut s: P, what: &str) {
+    if !checks_f64(what) {
+        return;
+    }
+    let mut x = Vec::new();
+    s.serialize(&mut x);
+    let chk = arael::__gpu::device_check(&mut s, &x, &perturbed(&x), &device(), arael::__gpu::Wide::F64);
+    assert!(chk.split.pairs > 0, "{what}: {chk:?}");
 }
 
 /// Links whose rows mix their ends' coordinates ([`MxLink`]): cross tiles
@@ -4309,6 +4326,9 @@ fn transposed_cross_products_assemble(fixed: bool, what: &str) {
             assert!(chk.values > 0);
             assert!((chk.device_cost - chk.host_cost).abs() <= tol * chk.host_cost, "{what} {wide:?}: {chk:?}");
             assert!(chk.grad_err < tol && chk.hess_err < tol, "{what} {wide:?}: {chk:?}");
+            // the many links' tiles sum in parts (k_cross_parts) in the
+            // check's form of the most parts
+            assert_eq!(chk.split.pairs > 0, per == MANY_LINKS, "{what} {wide:?}: {chk:?}");
         }
     }
 }
