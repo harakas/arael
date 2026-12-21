@@ -418,14 +418,14 @@ pub fn cut(n: usize, p: usize, t: usize) -> usize {
 #[derive(Clone, Debug, Default)]
 pub struct Cut {
     /// `stores * walks` entries, one row per store.
-    ranges: std::vec::Vec<(u32, u32)>,
+    segments: std::vec::Vec<(u32, u32)>,
     walks: usize,
     stores: usize,
 }
 
 impl Cut {
     /// A cut dividing nothing: the whole model, one store.
-    pub fn new() -> Self { Cut { ranges: std::vec::Vec::new(), walks: 0, stores: 0 } }
+    pub fn new() -> Self { Cut { segments: std::vec::Vec::new(), walks: 0, stores: 0 } }
 
     /// True while no cut has been built.
     pub fn is_empty(&self) -> bool { self.stores == 0 }
@@ -440,7 +440,7 @@ impl Cut {
     /// single answer to "is a store a slice or all of it" -- an empty cut
     /// means whole, everywhere that asks.
     pub fn clear(&mut self) {
-        self.ranges.clear();
+        self.segments.clear();
         self.stores = 0;
         self.walks = 0;
     }
@@ -448,15 +448,15 @@ impl Cut {
     /// Start a cut of `walks` walks over `stores` stores, every range
     /// covering nothing until it is set. Keeps its allocation.
     pub fn reset(&mut self, stores: usize, walks: usize) {
-        self.ranges.clear();
-        self.ranges.resize(stores * walks, (0, 0));
+        self.segments.clear();
+        self.segments.resize(stores * walks, (0, 0));
         self.stores = stores;
         self.walks = walks;
     }
 
     /// Give store `s` the slot range `[lo, hi)` of walk `w`.
     pub fn set(&mut self, s: usize, w: usize, lo: u32, hi: u32) {
-        self.ranges[s * self.walks + w] = (lo, hi);
+        self.segments[s * self.walks + w] = (lo, hi);
     }
 
     /// The ranges store `s` covers, one per walk. Empty while no cut has
@@ -464,7 +464,7 @@ impl Cut {
     #[inline]
     pub fn store(&self, s: usize) -> &[(u32, u32)] {
         if self.is_empty() { return &[]; }
-        &self.ranges[s * self.walks..(s + 1) * self.walks]
+        &self.segments[s * self.walks..(s + 1) * self.walks]
     }
 }
 
@@ -476,8 +476,8 @@ impl Cut {
 /// fill the table in: [`Leaves::range_iter`] clamps `u32::MAX` to the
 /// container's length, so the full range is the plain walk.
 #[inline(always)]
-pub fn walk_range(ranges: &[(u32, u32)], k: usize) -> (u32, u32) {
-    if ranges.is_empty() { (0, u32::MAX) } else { ranges[k] }
+pub fn walk_range(segments: &[(u32, u32)], k: usize) -> (u32, u32) {
+    if segments.is_empty() { (0, u32::MAX) } else { segments[k] }
 }
 
 /// The cross blocks a kept constraint writes: a bit per slot, per cross
@@ -589,9 +589,9 @@ const STRIDE_MASK: ValueIndex = !(TRANSPOSE | ZERO_TILE);
 /// the value buffer, so the blocks that land on one tile are neighbours
 /// in the stream: the scatter writes the first of them over the tile
 /// and adds the rest to it, and needs no zeroed buffer to add into. The
-/// sorted stream is cut into
-/// one range of the buffer per store, for the scatter to run on every
-/// thread ([`scatter_tiles`]). The COO list has no tiles and scatters
+/// sorted stream is cut at segment starts (see [`HessianBinder::Tiled`])
+/// into one range of the buffer per store, for the scatter to run on
+/// every thread ([`scatter_tiles`]). The COO list has no tiles and scatters
 /// through one position per entry after them. Against a pattern without
 /// tiles ([`HessianBinder::Scalar`]) every block and the COO list bind
 /// to one position per entry, and the stores replay them in walk order.
@@ -604,9 +604,9 @@ pub struct PositionStream {
     positions: std::vec::Vec<ValueIndex>,
     /// The tiled blocks: in binding order until `finish`, by tile after.
     tiles: std::vec::Vec<TileEntry>,
-    /// Per tiled block the first value index of its panel, the block
-    /// column its tile lies in. Emptied by `finish`, which cuts on it.
-    panels: std::vec::Vec<ValueIndex>,
+    /// Per tiled block the first value index of its tile's segment
+    /// ([`HessianBinder::Tiled`]). Emptied by `finish`, which cuts on it.
+    segments: std::vec::Vec<ValueIndex>,
     /// Chunk `c` is the tiles `chunks[c].0..chunks[c + 1].0`, writing
     /// the value buffer from `chunks[c].1` up to `chunks[c + 1].1`; the
     /// last pair closes the table with `ValueIndex::MAX` for the
@@ -662,7 +662,7 @@ impl PositionStream {
     /// Room for `n` more tiles.
     pub(crate) fn reserve_tiles(&mut self, n: usize) {
         self.tiles.reserve(n);
-        self.panels.reserve(n);
+        self.segments.reserve(n);
     }
 
     fn resolve(
@@ -675,10 +675,10 @@ impl PositionStream {
             None => (row, col),
             Some(layout) => (layout.to_solver()[row as usize], layout.to_solver()[col as usize]),
         };
-        let (base, stride, panel) = bind(row.min(col), row.max(col));
+        let (base, stride, segment) = bind(row.min(col), row.max(col));
         assert!(stride <= STRIDE_MASK as usize, "tile stride exceeds the Hessian index range");
         let stride = if row > col { stride | TRANSPOSE as usize } else { stride };
-        (base, stride, panel)
+        (base, stride, segment)
     }
 
     /// Bind the lower rectangle of each grouped pair's diagonal tile.
@@ -690,15 +690,15 @@ impl PositionStream {
     pub(crate) fn bind_pair_lower(&mut self, bind: &mut dyn FnMut(u32, u32) -> (usize, usize, usize)) {
         let Some(layout) = self.grouping.clone() else { return };
         for p in layout.pair_spans() {
-            let (base, stride, panel) = bind((p.start + p.first) as u32, p.start as u32);
+            let (base, stride, segment) = bind((p.start + p.first) as u32, p.start as u32);
             assert!(stride <= STRIDE_MASK as usize, "tile stride exceeds the Hessian index range");
-            self.push_tile(base, stride | ZERO_TILE as usize, panel, 0, 0, 0, p.second, p.first);
+            self.push_tile(base, stride | ZERO_TILE as usize, segment, 0, 0, 0, p.second, p.first);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn push_tile(
-        &mut self, base: usize, stride: usize, panel: usize,
+        &mut self, base: usize, stride: usize, segment: usize,
         store: usize, array: usize, index: usize, rows: usize, cols: usize,
     ) {
         assert!(store <= u8::MAX as usize && array <= u8::MAX as usize,
@@ -709,7 +709,7 @@ impl PositionStream {
             base: value_index(base), stride: value_index(stride), index: index as u32,
             store: store as u8, array: array as u8, rows: rows as u8, cols: cols as u8,
         });
-        self.panels.push(value_index(panel));
+        self.segments.push(value_index(segment));
     }
 
     /// An empty stream with this one's grouping, to bind a part of the
@@ -726,18 +726,18 @@ impl PositionStream {
     fn append(&mut self, parts: std::vec::Vec<PositionStream>) {
         self.positions.reserve(parts.iter().map(|p| p.positions.len()).sum());
         self.tiles.reserve(parts.iter().map(|p| p.tiles.len()).sum());
-        self.panels.reserve(parts.iter().map(|p| p.panels.len()).sum());
+        self.segments.reserve(parts.iter().map(|p| p.segments.len()).sum());
         for mut part in parts {
             self.positions.append(&mut part.positions);
             self.tiles.append(&mut part.tiles);
-            self.panels.append(&mut part.panels);
+            self.segments.append(&mut part.segments);
             self.tiled |= part.tiled;
         }
     }
 
     /// Close a binding from `stores` stores: sort the tiles by where
     /// they lie, count the cells they cover and cut them into `stores`
-    /// chunks of about equal length. A chunk starts where a panel does,
+    /// chunks of about equal length. A chunk starts where a segment does,
     /// so no tile straddles two, and two chunks never write one cell.
     pub fn finish(&mut self, stores: usize) {
         self.finish_on(stores, 1);
@@ -768,19 +768,19 @@ impl PositionStream {
             });
         }
         arael_faer::sort_keys_threaded(&mut keys, 32..64, parts);
-        // The tiles and their panels in the keys' order.
+        // The tiles and their segments in the keys' order.
         let mut tiles: std::vec::Vec<TileEntry> = std::vec::Vec::with_capacity(n);
-        let mut panels: std::vec::Vec<ValueIndex> = std::vec::Vec::with_capacity(n);
+        let mut segments: std::vec::Vec<ValueIndex> = std::vec::Vec::with_capacity(n);
         {
-            let (old_tiles, old_panels, keys) = (&self.tiles, &self.panels, &keys);
+            let (old_tiles, old_segments, keys) = (&self.tiles, &self.segments, &keys);
             let new_tiles = arael_faer::cut_slices(&mut tiles.spare_capacity_mut()[..n], &bounds);
-            let new_panels = arael_faer::cut_slices(&mut panels.spare_capacity_mut()[..n], &bounds);
-            let mut parts: std::vec::Vec<_> = new_tiles.into_iter().zip(new_panels).collect();
-            run_parts(&mut parts, |p, (tiles, panels)| {
-                for (i, (t, q)) in tiles.iter_mut().zip(panels.iter_mut()).enumerate() {
+            let new_segments = arael_faer::cut_slices(&mut segments.spare_capacity_mut()[..n], &bounds);
+            let mut parts: std::vec::Vec<_> = new_tiles.into_iter().zip(new_segments).collect();
+            run_parts(&mut parts, |p, (tiles, segments)| {
+                for (i, (t, q)) in tiles.iter_mut().zip(segments.iter_mut()).enumerate() {
                     let at = (keys[bounds[p] + i] & 0xffff_ffff) as usize;
                     t.write(old_tiles[at]);
-                    q.write(old_panels[at]);
+                    q.write(old_segments[at]);
                 }
             });
         }
@@ -788,11 +788,11 @@ impl PositionStream {
         // its range of both.
         unsafe {
             tiles.set_len(n);
-            panels.set_len(n);
+            segments.set_len(n);
         }
         drop(keys);
         self.tiles = tiles;
-        self.panels = std::vec::Vec::new();
+        self.segments = std::vec::Vec::new();
         // Every block on a tile writes the whole of it, so all agree on
         // its shape, and the tile counts once.
         let mut covered = vec![0usize; parts];
@@ -817,10 +817,10 @@ impl PositionStream {
         let mut prev = 0usize;
         for c in 0..k {
             let mut at = cut(n, k, c).max(prev);
-            while at > 0 && at < n && panels[at] == panels[at - 1] {
+            while at > 0 && at < n && segments[at] == segments[at - 1] {
                 at += 1;
             }
-            self.chunks.push((at as u32, if at < n { panels[at] } else { ValueIndex::MAX }));
+            self.chunks.push((at as u32, if at < n { segments[at] } else { ValueIndex::MAX }));
             prev = at;
         }
         self.chunks.push((n as u32, ValueIndex::MAX));
@@ -904,8 +904,8 @@ pub fn scatter_tiles<S: TileSource, F: crate::utils::Float + Send>(
 
 /// The scatter of one chunk, straight into its range of the buffer: the
 /// first entry of a tile assigns the tile, the entries after it on the
-/// same tile add. A chunk opens on a panel, so a tile's entries are all
-/// in one chunk and its first is the first the chunk sees.
+/// same tile add. A chunk opens on a segment, so a tile's entries are
+/// all in one chunk and its first is the first the chunk sees.
 fn scatter_chunk<S: TileSource, F: crate::utils::Float>(stores: &[S], chunk: &mut TileChunk<F>) {
     let vals = &mut *chunk.vals;
     let mut tile = usize::MAX;
@@ -964,8 +964,12 @@ pub enum HessianBinder<'a> {
     /// Tile-expanded pattern: every stored cell holds a full dense tile.
     /// Given a tile's first scalar row and column: the tile's first value
     /// index, the distance between its columns, and the first value index
-    /// of its panel, the block column it lies in, whose storage is one
-    /// range of the buffer that no other panel's interleaves with.
+    /// of its segment. A segment is one range of the buffer that holds
+    /// whole tiles and that no tile outside it writes in: the stored
+    /// block in a block-sparse pattern
+    /// ([`PositionResolver::resolve_tile`](arael_faer::bsc::PositionResolver::resolve_tile)),
+    /// the block column in a scalar one, where a column's tiles
+    /// interleave ([`ScalarCscResolver::resolve_tile`]).
     Tiled(&'a mut dyn FnMut(u32, u32) -> (usize, usize, usize)),
     /// Pattern built from a COO pass: a cell's entries are not contiguous in
     /// the value buffer, so every scalar needs its own position and the
@@ -1094,8 +1098,8 @@ fn bind_tile(
     // The tile holds the upper block triangle, so the lower-numbered span
     // walks the rows.
     let (r, rows, c, cols) = if r <= c { (r, rows, c, cols) } else { (c, cols, r, rows) };
-    let (base, stride, panel) = out.resolve(bind, r, c);
-    out.push_tile(base, stride, panel, store, array, index, rows, cols);
+    let (base, stride, segment) = out.resolve(bind, r, c);
+    out.push_tile(base, stride, segment, store, array, index, rows, cols);
 }
 
 
@@ -2683,8 +2687,8 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
                     } else {
                         (m.sb, m.wb, m.sa, m.wa)
                     };
-                    let (base, stride, panel) = out.resolve(*bind, r, c);
-                    out.push_tile(base, stride, panel, store, array, k, rows as usize, cols as usize);
+                    let (base, stride, segment) = out.resolve(*bind, r, c);
+                    out.push_tile(base, stride, segment, store, array, k, rows as usize, cols as usize);
                 }
                 return;
             }
@@ -3316,8 +3320,8 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
                     if m.w == 0 {
                         continue;
                     }
-                    let (base, stride, panel) = out.resolve(*bind, m.s, m.s);
-                    out.push_tile(base, stride, panel, store, array, k, m.w as usize, m.w as usize);
+                    let (base, stride, segment) = out.resolve(*bind, m.s, m.s);
+                    out.push_tile(base, stride, segment, store, array, k, m.w as usize, m.w as usize);
                 }
                 return;
             }
@@ -3504,16 +3508,17 @@ impl ScalarCscResolver {
     }
 
     /// Position of scalar (row, col), the column stride of its tile and
-    /// the first position of its panel, the block column's storage. Every
-    /// scalar column of a block column stores the same rows, so the stride
-    /// is the block column's height, the tile is affine in both coordinates
-    /// and the block column's columns are one range of the buffer.
+    /// the first position of its segment, the block column's storage.
+    /// Every scalar column of a block column stores the same rows, so the
+    /// stride is the block column's height, the tile is affine in both
+    /// coordinates, the block column's columns are one range of the buffer
+    /// and its tiles interleave in it.
     #[inline]
     pub fn resolve_tile(&mut self, i: u32, j: u32) -> (usize, usize, usize) {
         let pos = self.resolve(i, j);
         let j = j as usize;
-        let panel = self.col_ptr[self.row_part[self.blk_of[j] as usize]];
-        (pos, self.col_ptr[j + 1] - self.col_ptr[j], panel)
+        let segment = self.col_ptr[self.row_part[self.blk_of[j] as usize]];
+        (pos, self.col_ptr[j + 1] - self.col_ptr[j], segment)
     }
 }
 
@@ -3713,7 +3718,7 @@ mod tests {
             for w in bounds.windows(2) {
                 seen.extend(c.range_iter(w[0], w[1]).map(|x| (*x).into()));
             }
-            assert_eq!(seen, whole, "ranges {:?} must rebuild the walk", bounds);
+            assert_eq!(seen, whole, "segments {:?} must rebuild the walk", bounds);
         }
     }
 
@@ -4110,7 +4115,7 @@ mod tests {
 
     /// Three 2-wide entities over a dense 6 by 6 column-major buffer:
     /// tile `(bi, bj)` at `12 bj + 2 bi`, its columns 6 apart, in the
-    /// panel of block column `bj` at `12 bj`.
+    /// segment of block column `bj` at `12 bj`.
     const N6: usize = 6;
     fn dense_tiles(i: u32, j: u32) -> (usize, usize, usize) {
         ((j as usize) * N6 + i as usize, N6, (j as usize / 2) * 2 * N6)
@@ -4149,7 +4154,7 @@ mod tests {
 
     /// The stores bound each on a thread of its own, into parts appended
     /// in store order, are the stores bound one after the other with one
-    /// binder: the same tiles, panels and positions, and closed, the same
+    /// binder: the same tiles, segments and positions, and closed, the same
     /// stream. With one thread or one store the binding is that one.
     #[test]
     fn stores_bound_on_threads_are_the_stores_bound_in_order() {
@@ -4172,7 +4177,7 @@ mod tests {
                 }
                 let mut got = PositionStream::new();
                 bind_stores(stores, &binders, &mut got, threads, &bind);
-                assert_eq!((&got.tiles, &got.panels, &got.positions, got.tiled), (&want.tiles, &want.panels, &want.positions, want.tiled), "{threads} threads, {} stores", stores.len());
+                assert_eq!((&got.tiles, &got.segments, &got.positions, got.tiled), (&want.tiles, &want.segments, &want.positions, want.tiled), "{threads} threads, {} stores", stores.len());
                 want.finish(stores.len());
                 got.finish_on(stores.len(), threads);
                 assert_eq!((&got.tiles, &got.chunks, got.covered, got.stores), (&want.tiles, &want.chunks, want.covered, want.stores), "{threads} threads, {} stores: closed", stores.len());
@@ -4186,11 +4191,11 @@ mod tests {
     /// and the same cells covered.
     #[test]
     fn finish_on_threads_is_finish() {
-        // 5000 tiles of up to 4 by 3 cells, 100 to a panel, 16 cells apart
+        // 5000 tiles of up to 4 by 3 cells, 100 to a segment, 16 cells apart
         let tile = |t: usize| {
             let (rows, cols) = (1 + t % 4, 1 + (t / 4) % 3);
-            let panel = (t / 100) * 100_000;
-            (panel + (t % 100) * 16, rows, panel, rows, cols)
+            let segment = (t / 100) * 100_000;
+            (segment + (t % 100) * 16, rows, segment, rows, cols)
         };
         let mut x = 0x2545f4914f6cdd1du64;
         let mut next = move || {
@@ -4206,8 +4211,8 @@ mod tests {
         for k in 0..n {
             let t = next() % 5000;
             seen.insert(t);
-            let (base, stride, panel, rows, cols) = tile(t);
-            stream.push_tile(base, stride, panel, k % 5, k % 2, k, rows, cols);
+            let (base, stride, segment, rows, cols) = tile(t);
+            stream.push_tile(base, stride, segment, k % 5, k % 2, k, rows, cols);
         }
         let covered: usize = seen.iter().map(|&t| tile(t).3 * tile(t).4).sum();
         for stores in [1, 4, 8] {
@@ -4219,7 +4224,7 @@ mod tests {
                 let mut got = stream.clone();
                 got.finish_on(stores, threads);
                 assert_eq!((&got.tiles, &got.chunks, got.covered, got.stores), (&want.tiles, &want.chunks, want.covered, want.stores), "{stores} stores, {threads} threads");
-                assert!(got.panels.is_empty());
+                assert!(got.segments.is_empty());
             }
         }
     }
@@ -4307,19 +4312,19 @@ mod tests {
     }
 
     #[test]
-    fn the_chunks_cut_at_panels_and_may_be_empty() {
+    fn the_chunks_cut_at_segments_and_may_be_empty() {
         let mut stores = two_stores();
         // A third store with nothing in it. Eight entries over five tiles
-        // in three panels: the first cut, wanted after entry 3, moves to
-        // the panel boundary after entry 6, and the second, wanted after
+        // in three segments: the first cut, wanted after entry 3, moves to
+        // the segment boundary after entry 6, and the second, wanted after
         // entry 6, is already there, so the middle chunk is empty.
         stores.push(TwoArrays::default());
         let stream = bind_two_stores(&stores, 3);
         assert_eq!(stream.chunks(), 3);
-        let panel2 = 2 * N6 as ValueIndex * 2;
+        let segment2 = 2 * N6 as ValueIndex * 2;
         assert_eq!(stream.chunks[0], (0, 0));
-        assert_eq!(stream.chunks[1], (6, panel2), "the cut after the tiles of block column 1");
-        assert_eq!(stream.chunks[2], (6, panel2), "empty");
+        assert_eq!(stream.chunks[1], (6, segment2), "the cut after the tiles of block column 1");
+        assert_eq!(stream.chunks[2], (6, segment2), "empty");
         assert_eq!(stream.chunks[3], (8, ValueIndex::MAX));
         let mut vals = vec![-1.0; N6 * N6];
         scatter_tiles(&stores, &stream, &mut vals);
@@ -4354,7 +4359,9 @@ mod tests {
     /// Entities 1 and 2 paired, 0 eliminated: the pair's diagonal tile
     /// holds both self blocks and their cross block above the diagonal,
     /// and nothing binds below it. The zero tile completes the coverage,
-    /// so the scatter writes every cell of a buffer that held NaN.
+    /// so the scatter writes every cell of a buffer that held NaN. Cut
+    /// over several stores, the stored blocks' tiles stay in one chunk:
+    /// the four on the pair's diagonal block interleave.
     #[test]
     fn a_pairs_lower_rectangle_is_written_as_zeros() {
         let mut s = TwoArrays::default();
@@ -4382,7 +4389,7 @@ mod tests {
         assert_eq!(len, 4 + 8 + 16);
         let mut resolver = arael_faer::bsc::PositionResolver::new(&pattern);
         let mut bind = |i: u32, j: u32| resolver.resolve_tile(i as usize, j as usize);
-        let mut bound = |lower: bool| {
+        let mut bound = |lower: bool, count: usize| {
             let mut stream = PositionStream::new();
             stream.grouping = Some(layout.clone());
             if lower {
@@ -4390,11 +4397,11 @@ mod tests {
             }
             stores[0].selfs.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 0);
             stores[0].cross.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 1);
-            stream.finish(1);
+            stream.finish(count);
             stream
         };
-        assert!(!bound(false).covers(len), "the blocks leave the 2 by 2 lower rectangle");
-        let stream = bound(true);
+        assert!(!bound(false, 1).covers(len), "the blocks leave the 2 by 2 lower rectangle");
+        let stream = bound(true, 1);
         assert_eq!(stream.tiles(), 7);
         assert!(stream.covers(len));
         let mut vals = vec![f64::NAN; len];
@@ -4413,6 +4420,88 @@ mod tests {
                 }
             }
         }
+        assert_tiles(&vals, &expected);
+        let starts: std::collections::BTreeSet<ValueIndex> =
+            (0..pattern.nblocks()).map(|b| pattern.val_range(b).start as ValueIndex).collect();
+        for count in [2, 3, 4, 7] {
+            let stream = bound(true, count);
+            for &(at, _) in &stream.chunks[1..count] {
+                let at = at as usize;
+                assert!(at == stream.tiles.len() || starts.contains(&stream.tiles[at].base),
+                    "{count} stores: a cut inside a stored block, at entry {at}");
+            }
+            let mut all = stores.clone();
+            all.resize(count, TwoArrays::default());
+            let mut vals = vec![f64::NAN; len];
+            scatter_tiles(&all, &stream, &mut vals);
+            assert_tiles(&vals, &expected);
+        }
+    }
+
+    /// Six 2-wide entities that all share a seventh, last in the order,
+    /// as points share a camera: a block-sparse pattern stores the
+    /// seventh's block column as seven blocks one after the other, and the
+    /// cut over four stores lands between two of them. Entity 0's cross
+    /// block twice, so one tile has two entries.
+    #[test]
+    fn a_shared_entitys_block_column_is_cut_between_its_blocks() {
+        const N: usize = 14;
+        let mut s = TwoArrays::default();
+        for e in 0..7u32 {
+            s.selfs.push(e, &[2 * e, 2 * e + 1]);
+        }
+        s.selfs.finish();
+        for k in 0..7 {
+            s.selfs.add_residual(false, k, 0.5 + 0.1 * k as f64, &[1.0 - 0.2 * k as f64, 0.3 * k as f64 - 0.5]);
+        }
+        for e in [0u32, 0, 1, 2, 3, 4, 5] {
+            s.cross.push(&[2 * e, 2 * e + 1], &[12, 13]);
+        }
+        s.cross.finish();
+        for k in 0..7 {
+            let f = k as f64;
+            s.cross.block_mut(false, k).add_residual_cross(&[0.4 - 0.1 * f, 0.2 * f], &[1.0 + 0.05 * f, -0.3]);
+        }
+        let mut cells: std::vec::Vec<(usize, usize)> = (0..7).map(|b| (b, b)).collect();
+        cells.extend((0..6).map(|b| (b, 6)));
+        let part: std::vec::Vec<arael_faer::SparseIndex> = (0..=7).map(|b| 2 * b).collect();
+        let pattern = arael_faer::bsc::SymbolicSparseBlockColMat::covering(
+            part.clone(), part, cells.len(), |k| (2 * cells[k].0, 2 * cells[k].1));
+        let len = pattern.val_count();
+        assert_eq!(len, 13 * 4);
+        let column = pattern.val_range(pattern.col_range(6).start).start as ValueIndex;
+        let mut resolver = arael_faer::bsc::PositionResolver::new(&pattern);
+        let mut bind = |i: u32, j: u32| resolver.resolve_tile(i as usize, j as usize);
+        let mut stream = PositionStream::new();
+        s.selfs.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 0);
+        s.cross.bind_hessian_positions(&mut HessianBinder::Tiled(&mut bind), &mut stream, 0, 1);
+        stream.finish(4);
+        assert_eq!(stream.tiles(), 14);
+        assert!(stream.covers(len));
+        // 14 entries in four chunks of about 3.5: entries 6 and 7 are the
+        // one tile of entity 0's cross block, so the cut wanted at 7 moves
+        // to 8, and the one wanted at 11 lands between two blocks of the
+        // shared column.
+        let cuts: std::vec::Vec<u32> = stream.chunks.iter().map(|c| c.0).collect();
+        assert_eq!(cuts, [0, 4, 8, 11, 14]);
+        assert!(stream.tiles[8].base > column && stream.tiles[11].base > column,
+            "two chunks open inside the shared block column");
+        let mut dense = vec![0.0; N * N];
+        s.selfs.accumulate_hessian(&mut dense);
+        s.cross.accumulate_hessian(&mut dense);
+        let mut expected = vec![f64::NAN; len];
+        let mut resolver = arael_faer::bsc::PositionResolver::new(&pattern);
+        for &(bi, bj) in &cells {
+            for i in 2 * bi..2 * bi + 2 {
+                for j in 2 * bj..2 * bj + 2 {
+                    expected[resolver.resolve(i, j)] = if i <= j { dense[i * N + j] } else { 0.0 };
+                }
+            }
+        }
+        let mut stores = vec![s];
+        stores.resize(4, TwoArrays::default());
+        let mut vals = vec![f64::NAN; len];
+        scatter_tiles(&stores, &stream, &mut vals);
         assert_tiles(&vals, &expected);
     }
 

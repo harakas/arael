@@ -1035,8 +1035,6 @@ pub struct PositionResolver<'a, I: Index> {
     row_w: usize,
     row_start: usize,
     col_start: usize,
-    /// The first position of the block column's storage.
-    panel: usize,
     /// The stored block of the last lookup.
     block: usize,
 }
@@ -1066,7 +1064,6 @@ impl<'a, I: Index> PositionResolver<'a, I> {
             row_w: 0,
             row_start: 0,
             col_start: 0,
-            panel: 0,
             block: 0,
         }
     }
@@ -1096,20 +1093,19 @@ impl<'a, I: Index> PositionResolver<'a, I> {
             self.row_w = self.sym.row_span(br).len();
             self.row_start = self.sym.row_span(br).start;
             self.col_start = self.sym.col_span(bc).start;
-            self.panel = self.sym.val_range(range.start).start;
         }
         self.base + (j - self.col_start) * self.row_w + (i - self.row_start)
     }
 
     /// Position of scalar (i, j), the column stride of its tile and the
-    /// first position of its panel, the block column's storage: a caller
-    /// holding the tile origin derives every other position in the tile
-    /// as `origin + (c - col_start) * stride + (r - row_start)`, and the
-    /// blocks of one block column are stored one after the other.
+    /// first position of the stored block holding it: a caller holding
+    /// the tile origin derives every other position in the tile as
+    /// `origin + (c - col_start) * stride + (r - row_start)`, and every
+    /// stored block is one range of the buffer.
     #[inline]
     pub fn resolve_tile(&mut self, i: usize, j: usize) -> (usize, usize, usize) {
         let pos = self.resolve(i, j);
-        (pos, self.row_w, self.panel)
+        (pos, self.row_w, self.base)
     }
 
     /// Position of scalar (i, j), the column stride of its tile and the
