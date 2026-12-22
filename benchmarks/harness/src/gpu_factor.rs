@@ -15,8 +15,9 @@
 //! GPU_SOLVE_CHAIN_WORK, GPU_GATHER_WORK, GPU_GEMV_WORK, GPU_BLOCKS_PER_SM,
 //! GPU_SYRK_BLOCK, GPU_SYRK_TILE, GPU_TRSM_ROWS, GPU_POTF2_UNROLL (0 or 1),
 //! GPU_DIAG_WARPS (1 or 4), GPU_TRSV_WIDE, GPU_TRSV_BLOCK, GPU_PAIR_TILES
-//! (0 or 1), GPU_PAIR_TILES_ABOVE, GPU_LOOKAHEAD (0 or 1), GPU_WIDE_SYRK_BYTES, GPU_WIDE_SYRK_BLOCK
-//! and GPU_WIDE_SYRK_TILE override the device's `GpuSupernodalParams`;
+//! (0 or 1), GPU_PAIR_TILES_ABOVE, GPU_LOOKAHEAD (0 or 1), GPU_WIDE_SYRK_BYTES, GPU_WIDE_SYRK_BLOCK,
+//! GPU_WIDE_SYRK_TILE, GPU_ROW_TILES (0 or 1), GPU_PAIR_SLAB, GPU_DIAG_APART
+//! and GPU_SYRK_SQUARE override the device's `GpuSupernodalParams`;
 //! GPU_CHECK_FACTOR=1 compares the f64 factor with the CPU's, supernode by
 //! supernode, and checks 50 more factorizations;
 //! GPU_ORDER picks the elimination order, `amd` (the default) or `nd`
@@ -141,6 +142,18 @@ fn params() -> GpuSupernodalParams {
     }
     if let Some(v) = var("GPU_WIDE_SYRK_TILE") {
         p.wide_syrk_tile = Some(v as u32);
+    }
+    if let Some(v) = var("GPU_ROW_TILES") {
+        p.row_tiles = Some(v != 0.0);
+    }
+    if let Some(v) = var("GPU_PAIR_SLAB") {
+        p.pair_slab = Some(v as u32);
+    }
+    if let Some(v) = var("GPU_DIAG_APART") {
+        p.diag_apart = Some(v as u32);
+    }
+    if let Some(v) = var("GPU_SYRK_SQUARE") {
+        p.syrk_square = Some(v as u32);
     }
     p
 }
