@@ -481,6 +481,44 @@ struct Elimination<'a> {
 /// Observers a thread of a reduction's plan takes at least.
 const PLAN_MIN_OBSERVERS: usize = 1 << 11;
 
+/// Kernels index words with u32. A host allocation must also fit in isize bytes.
+fn check_words(table: &str, pairs: usize, words: u128) -> Result<(), GpuError> {
+    let limit = (u32::MAX as usize).min(isize::MAX as usize / 4);
+    if words > limit as u128 {
+        return Err(GpuError::Limit(format!(
+            "Schur reduction with {pairs} pairs needs at least {words} words ({} bytes) for {table}, limit {limit} words",
+            4 * words
+        )));
+    }
+    Ok(())
+}
+
+/// Byte offsets in the expanded records, after the pairs and their size words.
+struct Records {
+    kobs_at: usize,
+    kt_at: usize,
+    cur_at: usize,
+    bytes: usize,
+}
+
+impl Records {
+    /// Count in words before narrowing any offset. A pair count that
+    /// fits in usize can still overflow when converted to words or bytes.
+    fn new(np: usize, side: usize, no: usize, nkt: usize, nt: usize) -> Result<Self, GpuError> {
+        let kobs = PX_REC as u128 * np as u128 + side as u128;
+        let kt = kobs + KO_REC as u128 * no as u128;
+        let cur = kt + KT_REC as u128 * nkt as u128;
+        let words = cur + nt as u128;
+        check_words("expanded records", np, words)?;
+        Ok(Self {
+            kobs_at: 4 * kobs as usize,
+            kt_at: 4 * kt as usize,
+            cur_at: 4 * cur as usize,
+            bytes: 4 * (words as usize).max(1),
+        })
+    }
+}
+
 /// A range of eliminated blocks of a reduction's plan: its sums, and the
 /// offsets it starts at (the earlier ranges' sums). W's offsets are not
 /// among them: W is laid out by kept block ([`SO_W_OFF`]).
@@ -649,7 +687,7 @@ impl SchurPlan {
     /// Built on up to `threads` threads of the worker pool
     /// ([`arael_faer::pool`]), each taking at least `min_obs` observers;
     /// the plan does not depend on either.
-    pub fn reduction(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Self {
+    pub fn reduction(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Result<Self, GpuError> {
         let (src, dst) = sym.copy_tiles();
         let elim = Elimination {
             elim_diag: sym.elim_diag(),
@@ -667,13 +705,16 @@ impl SchurPlan {
             pairs: sym.pair_count(),
             tile_pairs: std::borrow::Cow::Borrowed(sym.tile_pairs()),
         };
-        Self::build(&elim, hsym, threads, min_obs)
+        let words = Self::plan_words(elim.elim_diag.len(), elim.obs_w.len(), elim.kept.len(), elim.s.nblocks(), elim.pairs)?;
+        Ok(Self::build(words, &elim, hsym, threads, min_obs))
     }
 
     /// The plan with nothing eliminated: S is H.
-    pub fn whole(hsym: &SymbolicSparseBlockColMat<SparseIndex>) -> Self {
+    pub fn whole(hsym: &SymbolicSparseBlockColMat<SparseIndex>) -> Result<Self, GpuError> {
+        let words = Self::plan_words(0, 0, hsym.nblk_cols(), hsym.nblocks(), 0)?;
         let tiles: Vec<SparseIndex> = (0..hsym.nblocks() as SparseIndex).collect();
-        Self::build(
+        Ok(Self::build(
+            words,
             &Elimination {
                 elim_diag: &[],
                 elim_w: &[],
@@ -693,28 +734,25 @@ impl SchurPlan {
             hsym,
             1,
             PLAN_MIN_OBSERVERS,
-        )
+        ))
     }
 
-    fn build(sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Self {
-        let ne = sym.elim_diag.len();
-        let no = sym.obs_w.len();
-        let nk = sym.kept.len();
-        let n = hsym.ncols();
-        let nks = sym.s.nrows();
-        let hpart = hsym.col_part();
-        let ssym = sym.s;
-        let spart = ssym.col_part();
-        let nt = ssym.nblocks();
-        let e_obs_ptr = sym.elim_obs_ptr;
+    /// Check the counts before allocating tables or computing u32 prefixes.
+    fn plan_words(ne: usize, no: usize, nk: usize, nt: usize, np: usize) -> Result<Vec<u32>, GpuError> {
+        // At least one kept entry per tile, even before mixed sizes and
+        // off-diagonal entries are known. With two words per pair, this
+        // bounds both m * (m + 1) in PlanRange and every pair prefix by u32.
+        Records::new(np, 0, no, nt, nt)?;
         // The plan's words: the header, then the eliminated blocks' and the
         // observers' records, then a word per tile in six arrays and the
         // tiles' pair pointers, the observers' kept blocks and the kept
         // blocks' observers, the kept blocks' tables, the eliminated
         // blocks' pair pointers and the kept blocks' pair sizes. Laid out
         // once here, every region written in place.
-        let (at_se, at_so) = (SHEADER, SHEADER + SE_REC * (ne + 1));
-        let packed: [(usize, usize); 16] = [
+        let (ne, no, nk, nt) = (ne as u128, no as u128, nk as u128, nt as u128);
+        let packed = [
+            (SE, SE_REC as u128 * (ne + 1)),
+            (SO, SO_REC as u128 * no),
             (ST_VAL_OFF, nt),
             (ST_WR, nt),
             (ST_WC, nt),
@@ -732,15 +770,31 @@ impl SchurPlan {
             (SE_PAIR_PTR, ne + 1),
             (SK_PAIR_DIMS, nk),
         ];
-        let words = at_so + SO_REC * no + packed.iter().map(|p| p.1).sum::<usize>();
-        let mut buf: Vec<u32> = vec![0; words];
-        (buf[SE], buf[SO]) = (at_se as u32, at_so as u32);
-        let mut at = at_so + SO_REC * no;
-        for &(slot, len) in &packed {
-            buf[slot] = at as u32;
-            at += len;
+        let words = SHEADER as u128 + packed.iter().map(|p| p.1).sum::<u128>();
+        // SB_ITEMS starts on the next 256-byte boundary.
+        check_words("plan", np, words.next_multiple_of(64))?;
+        let mut buf = vec![0; words as usize];
+        let mut at = SHEADER as u32;
+        for (slot, len) in packed {
+            buf[slot] = at;
+            at += len as u32;
         }
-        let rest = &mut buf[at_se..];
+        Ok(buf)
+    }
+
+    fn build(mut buf: Vec<u32>, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Self {
+        let ne = sym.elim_diag.len();
+        let no = sym.obs_w.len();
+        let nk = sym.kept.len();
+        let n = hsym.ncols();
+        let nks = sym.s.nrows();
+        let hpart = hsym.col_part();
+        let ssym = sym.s;
+        let spart = ssym.col_part();
+        let nt = ssym.nblocks();
+        let np = sym.pairs;
+        let e_obs_ptr = sym.elim_obs_ptr;
+        let rest = &mut buf[SHEADER..];
         let (se, rest) = rest.split_at_mut(SE_REC * (ne + 1));
         let (so, rest) = rest.split_at_mut(SO_REC * no);
         let (t_val, rest) = rest.split_at_mut(nt);
@@ -910,7 +964,6 @@ impl SchurPlan {
         // each tile's first pair, from the symbolic's count of each tile's
         // pairs (every (oa, ob) of one eliminated block with kept(oa) <=
         // kept(ob)); the device writes the pairs (`k_schur_pairs`)
-        let np = sym.pairs;
         assert_eq!(sym.tile_pairs.len(), nt, "a pair count per tile of S");
         for t in 0..nt {
             t_pair_ptr[t + 1] = t_pair_ptr[t] + sym.tile_pairs[t];
@@ -919,8 +972,7 @@ impl SchurPlan {
         // a word of sizes per pair after the pairs' records, from the first
         // pair of the first column whose observers differ in sizes to the
         // last one's end: a column's pairs are one stretch of the pairs
-        // (ST_PAIR_PTR); an offset past u32 is never read, as GpuSchur::new
-        // refuses records past u32
+        // (ST_PAIR_PTR). The size offset fits by the initial record check.
         let col_pairs = |k: usize| t_pair_ptr[k_t_ptr[k] as usize] as usize..t_pair_ptr[k_t_ptr[k + 1] as usize] as usize;
         let mut mixed = (0..nk).filter(|&k| k_dims[k] & PAIR_MIXED != 0);
         let span = match (mixed.next(), mixed.last()) {
@@ -928,7 +980,7 @@ impl SchurPlan {
             (None, _) => 0..0,
         };
         let side = span.len();
-        buf[PAIR_SIDE_AT] = u32::try_from(PX_REC * np - span.start).unwrap_or(NONE);
+        buf[PAIR_SIDE_AT] = (PX_REC * np - span.start) as u32;
         let ew_cap = round_cap(ew_max);
         let kw_cap = round_cap(kw_max);
         SchurPlan {
@@ -1256,7 +1308,7 @@ impl<D: Device> GpuSchur<D> {
     /// As [`new`](Self::new), and for `params` out of range: `tile_warps`
     /// 0, `tile_groups` not 1, 2, 4 or 8, `kept_warps` not 1 to 32.
     pub fn with_params(dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
-        let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS);
+        let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS)?;
         Self::build(dev, plan, hsym.val_count(), values.into(), params, false)
     }
 
@@ -1265,7 +1317,7 @@ impl<D: Device> GpuSchur<D> {
     /// on retries. The ordinary constructors own their W storage.
     #[doc(hidden)]
     pub fn with_external_w(dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
-        let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS);
+        let plan = SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS)?;
         Self::build(dev, plan, hsym.val_count(), values.into(), params, true)
     }
 
@@ -1285,7 +1337,7 @@ impl<D: Device> GpuSchur<D> {
     /// let g = GpuSchur::whole_with_params(&dev, h.symbolic(), Values::f32(Wide::Df32), &params)?;
     /// ```
     pub fn whole_with_params(dev: &Arc<D>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
-        Self::build(dev, SchurPlan::whole(hsym), hsym.val_count(), values.into(), params, false)
+        Self::build(dev, SchurPlan::whole(hsym)?, hsym.val_count(), values.into(), params, false)
     }
 
     fn build(dev: &Arc<D>, p: SchurPlan, nh: usize, values: Values, params: &GpuSchurParams, external_w: bool) -> Result<Self, GpuError> {
@@ -1314,6 +1366,8 @@ impl<D: Device> GpuSchur<D> {
             tile_shared = r.shared_bytes;
         }
         let (kt_ptr_words, kt_words) = tiles_by_kept_block(&p);
+        let (no, nkt, nt) = (p.no as usize, kt_words.len(), p.nt as usize);
+        let Records { kobs_at, kt_at, cur_at, bytes: record_bytes } = Records::new(p.np, p.side, no, nkt, nt)?;
         // the warps a kept block takes in the kernels whose lanes are its
         // rows: the reduced right-hand side over its observers, the
         // residual over its tile entries
@@ -1337,6 +1391,7 @@ impl<D: Device> GpuSchur<D> {
         let cut = tile_parts(&words, p.nt as usize, part_size)?;
         let tile_order = params.tile_order_on(dev.arch());
         let blocks = tile_blocks(&words, p.nt as usize, p.nk as usize, tile_warps as usize, params.split_pairs, part_size, tile_order, at_once);
+        check_words("tile blocks", p.np, blocks.len() as u128)?;
         let tile_blocks = (blocks.len() / (tile_warps as usize + 1)) as u32;
         // the tile blocks, a word holding 1, the kept blocks' tile lists
         // and the cut tiles' tables follow the plan's words, each from a
@@ -1399,17 +1454,7 @@ impl<D: Device> GpuSchur<D> {
         // observers and the kept blocks' tile entries, written on the
         // device from the plan, and the tiles' pair counters the pairs'
         // writing takes
-        let (no, nkt, nt) = (p.no as usize, kt_words.len(), p.nt as usize);
-        let pair_words = PX_REC * p.np + p.side;
-        // the kernels address these records' words in u32
-        let record_words = pair_words + KO_REC * no + KT_REC * nkt + nt;
-        if record_words > u32::MAX as usize {
-            return Err(GpuError::Limit(format!("the reduction's {} pairs take {record_words} words of records, more than u32 addresses", p.np)));
-        }
-        let kobs_at = 4 * pair_words;
-        let kt_at = kobs_at + 4 * KO_REC * no;
-        let cur_at = kt_at + 4 * KT_REC * nkt;
-        let expanded = dev.alloc(record_words.max(1) * 4)?;
+        let expanded = dev.alloc(record_bytes)?;
         dev.describe(&expanded, "schur.expanded", &|| {
             vec![
                 Section::u32s("pairs", 0, PX_REC * p.np).record(PX_REC).doc(
@@ -2264,7 +2309,7 @@ struct CutTiles {
 /// The plan's tiles (`words`, `nt` of them) of more than `part_pairs`
 /// pairs, each cut into the fewest parts of at most `part_pairs` pairs,
 /// the parts of about equal size and in the order of the tile's pairs.
-/// [`GpuError::Limit`] when the parts' sums do not fit 32-bit offsets.
+/// [`GpuError::Limit`] when the part records or sums exceed 32-bit offsets.
 ///
 /// ```ignore
 /// // a tile of 10 pairs from pair 100 on, at 4 pairs a part: 3 parts
@@ -2280,9 +2325,11 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
             continue;
         }
         let n = pairs.div_ceil(part_pairs);
+        // The kernel indexes the parts by PT_REC * block_x().
+        check_words("tile parts", ptr[nt] as usize, cut.parts.len() as u128 + PT_REC as u128 * n as u128)?;
         let values = (wr[t] * wc[t]) as usize;
-        let end = cut.values + n as usize * values;
-        if end > u32::MAX as usize {
+        let end = cut.values as u64 + n as u64 * values as u64;
+        if end > u32::MAX as u64 {
             return Err(GpuError::Limit(format!("the sums of the reduction's cut tiles take {end} values and more, more than u32 addresses")));
         }
         cut.tiles.extend_from_slice(&[t as u32, cut.values as u32, n]);
@@ -2291,7 +2338,7 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
             let q = |k: u32| p0 + (k as u64 * pairs as u64 / n as u64) as u32;
             cut.parts.extend_from_slice(&[t as u32, q(k), q(k + 1), (cut.values + k as usize * values) as u32]);
         }
-        cut.values = end;
+        cut.values = end as usize;
     }
     Ok(cut)
 }
@@ -3108,7 +3155,7 @@ mod tests {
     fn a_tile_of_many_pairs_is_cut_into_parts() {
         let (h, _, _, elim) = ba_like_shared(40, 300, 2, 5);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let nt = p.nt as usize;
         let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
         let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
@@ -3198,7 +3245,7 @@ mod tests {
     fn tiles_by_columns_keep_a_long_block_from_the_end() {
         let (h, _, _, elim) = ba_like_shared(40, 300, 2, 5);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let (nt, nk) = (p.nt as usize, p.nk as usize);
         let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
         let (ptr, ta, tb) = (at(ST_PAIR_PTR, nt + 1), at(ST_A, nt), at(ST_B, nt));
@@ -3271,7 +3318,7 @@ mod tests {
         let mut s_cpu = sym.alloc_s::<f64>();
         let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
-        assert_eq!(SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).side == 0, uniform);
+        assert_eq!(SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap().side == 0, uniform);
         for wide in wides(&**dev) {
             for order in [TileOrder::Pairs, TileOrder::Columns] {
                 for (warps, split_pairs, part_pairs) in [(Some(4), 128, 4096), (Some(4), 5, 0), (Some(2), 5, 40), (None, 128, 50)] {
@@ -3367,7 +3414,7 @@ mod tests {
             let mut s_cpu = sym.alloc_s::<f64>();
             let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
             schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
-            let plan = || SchurPlan::reduction(&sym, hs, 1, PLAN_MIN_OBSERVERS);
+            let plan = || SchurPlan::reduction(&sym, hs, 1, PLAN_MIN_OBSERVERS).unwrap();
             assert!(plan().side == 0 && sym.elim_w().iter().all(|&w| w == 3), "a shared block of {shared}: pairs of one width");
             for (wide, f32_reduction) in wides(&*dev).into_iter().flat_map(|w| [(w, false), (w, true)]) {
                 for lanes in [32, 64].into_iter().filter(|&l| l >= dev.arch().warp) {
@@ -3764,7 +3811,7 @@ mod tests {
         for (root_w, (poses, landmarks, uniform, seed)) in [false, true].into_iter().flat_map(|r| systems.map(|s| (r, s))) {
             let (h, _, _, elim) = if uniform { ba_like_uniform(poses, landmarks, 0, seed) } else { ba_like(poses, landmarks, seed) };
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-            let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+            let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
             let w = &p.words;
             let (ssym, kept, eptr, so) = (&sym.s, sym.obs_kept(), sym.elim_obs_ptr(), w[SO] as usize);
             let col_off = if root_w { SO_W_OFF } else { SO_CA_OFF };
@@ -3830,7 +3877,7 @@ mod tests {
     fn the_device_expands_each_kept_observer_into_its_words() {
         let (h, _, _, elim) = ba_like(10, 30, 2);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let w = &p.words;
         let so = w[SO] as usize;
         let se = w[SE] as usize;
@@ -3857,7 +3904,7 @@ mod tests {
     fn the_device_expands_a_kept_blocks_tile_entries_into_records() {
         let (h, _, _, elim) = ba_like(10, 30, 2);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let (nt, nk) = (p.nt as usize, p.nk as usize);
         let at = |slot: usize, i: usize| p.words[p.words[slot] as usize + i];
         let (ptr, _) = tiles_by_kept_block(&p);
@@ -3908,14 +3955,75 @@ mod tests {
         for uniform in [false, true] {
             let (h, _, _, elim) = if uniform { ba_like_uniform(40, 3000, 0, 5) } else { ba_like(40, 3000, 5) };
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-            let one = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+            let one = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
             assert_eq!(one.side == 0, uniform);
             let key = |p: &SchurPlan| (p.words.clone(), p.elim_blk.clone(), p.dfac_len, p.z_len, p.w_len, p.ew_max, p.kw_max, p.np, p.side);
             for (threads, min_obs) in [(2, 1), (3, 100), (8, 1), (64, 1)] {
-                let many = SchurPlan::reduction(&sym, h.symbolic(), threads, min_obs);
+                let many = SchurPlan::reduction(&sym, h.symbolic(), threads, min_obs).unwrap();
                 assert!(key(&many) == key(&one), "uniform {uniform}: {threads} threads, {min_obs} observers at least");
             }
         }
+    }
+
+    #[test]
+    fn schur_record_limits_include_every_section() {
+        let limit = (u32::MAX as usize).min(isize::MAX as usize / 4);
+        assert_eq!(Records::new(0, 0, 0, 0, 0).unwrap().bytes, 4);
+        assert!(Records::new(limit / PX_REC, 0, 0, 0, 0).is_ok());
+        assert!(matches!(Records::new(limit / PX_REC + 1, 0, 0, 0, 0), Err(GpuError::Limit(_))));
+        assert!(matches!(Records::new(usize::MAX, 0, 0, 0, 0), Err(GpuError::Limit(_))));
+
+        // Two mixed-width words, two observers, three kept tile entries
+        // and two tile counters fill the last 19 words.
+        let np = (limit - 19) / PX_REC;
+        let r = Records::new(np, 2, 2, 3, 2).unwrap();
+        assert_eq!((r.kobs_at, r.kt_at, r.cur_at, r.bytes), (4 * (limit - 17), 4 * (limit - 11), 4 * (limit - 2), 4 * limit));
+        assert!(matches!(Records::new(np, 3, 2, 3, 2), Err(GpuError::Limit(_))));
+        assert!(matches!(Records::new(np, 2, 2, 4, 2), Err(GpuError::Limit(_))));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn schur_record_limits_report_counts_larger_than_u32() {
+        let pairs = 8_600 * (1_000 * 1_001 / 2);
+        let tiles = 1_000 * 1_001 / 2;
+        let Err(GpuError::Limit(why)) = SchurPlan::plan_words(8_600, 8_600_000, 1_000, tiles, pairs) else {
+            panic!("the pair prefix exceeds u32");
+        };
+        assert!(why.contains("4304300000 pairs") && why.contains("34545608000 bytes"), "{why}");
+    }
+
+    #[test]
+    fn a_whole_system_can_exceed_the_plan_limit_without_pairs() {
+        let n = (u32::MAX as usize).min(isize::MAX as usize / 4) / 8;
+        assert!(Records::new(0, 0, 0, n, n).is_ok());
+        assert!(matches!(SchurPlan::plan_words(0, 0, n, n, 0), Err(GpuError::Limit(why)) if why.contains("plan")));
+    }
+
+    #[test]
+    fn cut_tile_records_and_sums_have_separate_limits() {
+        // Each case also exceeds the sums limit, so neither allocates the parts.
+        let cut = |pairs| tile_parts(&tiles_plan(&[(64, 64, true, pairs)]), 1, 1);
+        assert!(matches!(cut(1 << 30), Err(GpuError::Limit(why)) if why.contains("tile parts")));
+        assert!(matches!(cut(1 << 20), Err(GpuError::Limit(why)) if why.contains("sums")));
+    }
+
+    /// Only the count is large. The mixed-width words push a small plan's
+    /// records past the limit before any device buffers should be made.
+    #[test]
+    fn oversized_schur_records_allocate_no_device_memory() {
+        let dev = device();
+        let (h, _, _, elim) = ba_like(10, 30, 2);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let mut p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
+        let (_, tiles) = tiles_by_kept_block(&p);
+        let rest = KO_REC * p.no as usize + KT_REC * tiles.len() + p.nt as usize;
+        p.np = (u32::MAX as usize - rest) / PX_REC;
+        p.side = PX_REC;
+        let before = dev.allocations();
+        let result = GpuSchur::build(&dev, p, h.symbolic().val_count(), wide(&*dev).into(), &Default::default(), false);
+        assert!(matches!(result, Err(GpuError::Limit(_))));
+        assert_eq!(dev.allocations(), before);
     }
 
     /// The plan's tables: a record per eliminated block and one more for
@@ -3928,12 +4036,12 @@ mod tests {
         assert_eq!(so_dims(6, 3, false), 0x306);
         let (h, _, _, elim) = ba_like(10, 30, 2);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let (ne, no, nt, np) = (p.ne as usize, p.no as usize, p.nt as usize, sym.pair_count());
         let w = &p.words;
         // the words were reserved for, not grown into
         assert_eq!(w.capacity(), w.len());
-        let whole = SchurPlan::whole(h.symbolic());
+        let whole = SchurPlan::whole(h.symbolic()).unwrap();
         assert_eq!(whole.words.capacity(), whole.words.len());
         let se = &w[w[SE] as usize..][..SE_REC * (ne + 1)];
         let so = &w[w[SO] as usize..][..SO_REC * no];
@@ -3991,7 +4099,7 @@ mod tests {
     fn the_tile_blocks_hold_every_tile_once() {
         let (h, _, _, elim) = ba_like(40, 300, 5);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let ptr = &p.words[p.words[ST_PAIR_PTR] as usize..][..p.nt as usize + 1];
         let pairs = |t: u32| ptr[t as usize + 1] - ptr[t as usize];
         let split_pairs = 20;
@@ -4161,7 +4269,7 @@ mod tests {
         for (wide, form) in wides_and_forms(&dev) {
             for groups in [1, 4] {
                 let reduce = |lanes| {
-                    let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
+                    let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
                     let params = GpuSchurParams { tile_groups: Some(groups), ..form };
                     let mut g = GpuSchur::build_lanes(&dev, p, h.symbolic().val_count(), wide.into(), lanes, &params, false).unwrap();
                     g.reduce(h.vals(), &rhs).unwrap();
