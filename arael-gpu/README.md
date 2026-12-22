@@ -131,8 +131,8 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `tile_order` | the order the blocks take the tiles in: `TileOrder::Pairs`, by pair count, or `TileOrder::Columns`, by the columns of S in a numbering of the kept blocks where neighbours share the most eliminated blocks | `Columns` discrete, `Pairs` integrated |
 | `tile_groups` | lane groups per unit: 1, 2, 4 or 8 | 1 or 2, by the tiles |
 | `f32_reduction` | whether the reduction computes in f32 | off |
-| `root_w` | whether S is formed from W alone, `W = C L^-T` for `D = L L^T`, rather than from `W = C D^-1` and H's coupling tiles C | on AMD integrated, off elsewhere |
-| `row_lanes` | whether a unit's lanes are rows when it sums a tile's pairs, many pairs a step, rather than entries of the tile; needs `root_w` and at least 4 pairs a step | on AMD integrated, off elsewhere |
+| `root_w` | whether S is formed from W alone, `W = C L^-T` for `D = L L^T`, rather than from `W = C D^-1` and H's coupling tiles C | on where tiles are summed by rows (`row_lanes`) and on AMD integrated |
+| `row_lanes` | whether a unit's lanes are rows when it sums a tile's pairs, many pairs a step, rather than entries of the tile; needs `root_w` and at least 3 pairs a step in f32, 4 in the wide scalar | on |
 | `kept_warps` | warps per kept block in the reduced right-hand side and the residual | by the structure |
 
 With `tile_groups` unset, `GpuSchur` estimates the number of products.

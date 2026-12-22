@@ -327,19 +327,22 @@ pub struct GpuSchurParams {
     /// tiles `C_ob` read from H. The two are equal up to rounding and take
     /// the same memory; with `true` a pair's two sides are read from one
     /// array, laid out by kept block, instead of two. `None` (the default)
-    /// takes the device's ([`Self::root_w_on`]).
+    /// takes it where the tiles are summed by rows
+    /// ([`row_lanes`](Self::row_lanes)), which need it, and always on an
+    /// integrated AMD GPU ([`Self::root_w_on`]).
     pub root_w: Option<bool>,
     /// Whether a unit's lanes are rows when it sums a tile's pairs. `true`:
     /// each lane takes a row of its pair's two sides, and a step sums as
     /// many pairs as the unit has lanes for (10 of 6-column kept blocks on
     /// 64 lanes). `false`: each lane takes entries of the tile, and a step
     /// sums one pair per lane group ([`tile_groups`](Self::tile_groups)).
-    /// Rows need [`root_w`](Self::root_w), an eliminated block, at least 4
-    /// pairs a step and shared memory for them; without these the reduction
-    /// takes entries ([`GpuSchur::row_lanes`] says which it took), as do
-    /// tiles whose pairs are narrower than the widest eliminated block.
-    /// `None` (the default) takes the device's ([`Self::row_lanes_on`]).
-    pub row_lanes: Option<bool>,
+    /// Rows need an eliminated block, shared memory for them and enough
+    /// pairs a step: 3 where the reduction computes in f32, 4 in the wide
+    /// scalar. Without these, or with [`root_w`](Self::root_w)
+    /// `Some(false)`, the reduction takes entries ([`GpuSchur::row_lanes`]
+    /// says which it took), as do tiles whose pairs are narrower than the
+    /// widest eliminated block. Default `true`.
+    pub row_lanes: bool,
     /// Warps (32 threads) a kept block takes in the kernels with a lane per
     /// row of the block: the reduced right-hand side (over the block's
     /// observers) and the refinement's residual (over its tiles of S). 1 to
@@ -404,23 +407,16 @@ impl GpuSchurParams {
     }
 
     /// The [`root_w`](Self::root_w) used on the device `arch`: the value
-    /// set, else `true` on an integrated AMD GPU and `false` on the others,
-    /// where it is not measured.
-    pub fn root_w_on(&self, arch: &crate::Arch) -> bool {
-        self.root_w.unwrap_or(arch.vendor == crate::Vendor::Amd && arch.integrated)
-    }
-
-    /// The [`row_lanes`](Self::row_lanes) used on the device `arch`: the
-    /// value set, else `true` on an integrated AMD GPU and `false` on the
-    /// others, where it is not measured.
-    pub fn row_lanes_on(&self, arch: &crate::Arch) -> bool {
-        self.row_lanes.unwrap_or(arch.vendor == crate::Vendor::Amd && arch.integrated)
+    /// set, else `true` where the tiles are summed `by_rows`
+    /// ([`GpuSchur::row_lanes`]) and on an integrated AMD GPU.
+    pub fn root_w_on(&self, arch: &crate::Arch, by_rows: bool) -> bool {
+        self.root_w.unwrap_or(by_rows || (arch.vendor == crate::Vendor::Amd && arch.integrated))
     }
 }
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, root_w: None, row_lanes: None, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, root_w: None, row_lanes: true, kept_warps: None, threads: 1 }
     }
 }
 
@@ -1310,9 +1306,10 @@ impl<D: Device> GpuSchur<D> {
         let widths = TileWidths { kw_cap: p.kw_cap, ew_cap: p.ew_cap, kw_max: p.kw_max, ew_max: p.ew_max, lanes, elem };
         let set = (params.tile_warps.is_some() && lanes == dev.arch().warp, params.tile_groups.is_some());
         let (tile_warps, tile_groups, mut tile_shared) = fit_tiles(&widths, (warps, groups), set, dev.arch().shared_bytes)?;
-        let root_w = params.root_w_on(dev.arch());
         // without pairs the tiles are only copied: no shared memory for sums
-        let rows = if root_w && p.np > 0 && params.row_lanes_on(dev.arch()) { RowTiles::new(&widths, tile_warps, tile_groups, dev.arch().shared_bytes) } else { None };
+        let by_rows = params.row_lanes && params.root_w != Some(false) && p.np > 0;
+        let rows = if by_rows { RowTiles::new(&widths, tile_warps, tile_groups, dev.arch().shared_bytes) } else { None };
+        let root_w = params.root_w_on(dev.arch(), rows.is_some());
         if let Some(r) = &rows {
             tile_shared = r.shared_bytes;
         }
@@ -2580,9 +2577,13 @@ fn tiles_shared_bytes(w: &TileWidths, warps: u32, groups: u32) -> usize {
     w.elem * warps as usize * unit
 }
 
-/// The fewest pairs a step of a unit whose lanes are rows takes: with fewer
-/// the tiles are summed by entries.
-const MIN_ROW_PAIRS: usize = 4;
+/// The fewest pairs a step of a unit whose lanes are rows takes, for values
+/// of `elem` bytes: with fewer the tiles are summed by entries. Measured on
+/// an NVIDIA GPU with 9 x 9 tiles, 3 pairs a step on 32 lanes: `k_schur_tiles`
+/// takes half the time of the entries' form in f32, 10% more in f64.
+fn min_row_pairs(elem: usize) -> usize {
+    if elem == 4 { 3 } else { 4 }
+}
 
 /// The tile kernels' shapes with a lane a row ([`GpuSchurParams::row_lanes`],
 /// the kernels' `sum_rows`).
@@ -2603,7 +2604,7 @@ struct RowTiles {
 impl RowTiles {
     /// The shapes for blocks of the widths `w` on `warps` units a block of
     /// `groups` lane groups; `None` where a step would take fewer than
-    /// [`MIN_ROW_PAIRS`] pairs or the shared memory is over `limit` bytes.
+    /// [`min_row_pairs`] pairs or the shared memory is over `limit` bytes.
     ///
     /// ```ignore
     /// // cameras of 6 columns, points of 3, f32, 64 lanes: 10 pairs a step
@@ -2617,7 +2618,7 @@ impl RowTiles {
         let unit_values = (2 * groups as usize * w.kw_cap * w.ew_cap).max(pairs * stride).max(pairs * w.kw_max * w.kw_max);
         let sums = tile_acc(w.kw_max, w.lanes, groups) * (w.lanes / groups) as usize;
         let bytes = w.elem * warps as usize * (unit_values + sums);
-        (pairs >= MIN_ROW_PAIRS && bytes <= limit as usize).then_some(RowTiles { pairs, stride, unit_values, shared_bytes: bytes as u32 })
+        (pairs >= min_row_pairs(w.elem) && bytes <= limit as usize).then_some(RowTiles { pairs, stride, unit_values, shared_bytes: bytes as u32 })
     }
 }
 
@@ -2838,19 +2839,16 @@ mod tests {
         assert_eq!(devices.each_ref().map(|a| unset.tile_order_on(a)), [Columns, Pairs, Pairs, Pairs]);
         let set = GpuSchurParams { tile_order: Some(Columns), ..unset };
         assert_eq!(devices.each_ref().map(|a| set.tile_order_on(a)), [Columns; 4]);
-        // S from W alone: on an integrated AMD GPU, unless set
-        assert_eq!(devices.each_ref().map(|a| unset.root_w_on(a)), [false, false, true, false]);
-        assert!(!unset.root_w_on(&arch(Amd, false)));
+        // S from W alone: where tiles are summed by rows and on an
+        // integrated AMD GPU, unless set
+        assert_eq!(devices.each_ref().map(|a| unset.root_w_on(a, false)), [false, false, true, false]);
+        assert_eq!(devices.each_ref().map(|a| unset.root_w_on(a, true)), [true; 4]);
+        assert!(!unset.root_w_on(&arch(Amd, false), false));
         for on in [false, true] {
             let set = GpuSchurParams { root_w: Some(on), ..unset };
-            assert_eq!(devices.each_ref().map(|a| set.root_w_on(a)), [on; 4]);
-        }
-        // a lane a row: likewise
-        assert_eq!(devices.each_ref().map(|a| unset.row_lanes_on(a)), [false, false, true, false]);
-        assert!(!unset.row_lanes_on(&arch(Amd, false)));
-        for on in [false, true] {
-            let set = GpuSchurParams { row_lanes: Some(on), ..unset };
-            assert_eq!(devices.each_ref().map(|a| set.row_lanes_on(a)), [on; 4]);
+            for by_rows in [false, true] {
+                assert_eq!(devices.each_ref().map(|a| set.root_w_on(a, by_rows)), [on; 4]);
+            }
         }
     }
 
@@ -2858,7 +2856,7 @@ mod tests {
     /// ([`GpuSchurParams::root_w`]), and from W alone with a lane a row
     /// ([`GpuSchurParams::row_lanes`]).
     fn forms() -> [GpuSchurParams; 3] {
-        [(false, false), (true, false), (true, true)].map(|(r, l)| GpuSchurParams { root_w: Some(r), row_lanes: Some(l), ..Default::default() })
+        [(false, false), (true, false), (true, true)].map(|(r, l)| GpuSchurParams { root_w: Some(r), row_lanes: l, ..Default::default() })
     }
 
     /// The wide scalars `dev` computes in, each with every form of S.
@@ -2950,10 +2948,15 @@ mod tests {
         assert_eq!(shape(&ba, 1, 8).unwrap().2, 512);
         // a pair's rows are the largest: kept blocks narrower than eliminated
         assert_eq!(shape(&TileWidths { kw_cap: 4, ew_cap: 16, kw_max: 2, ew_max: 13, ..ba }, 1, 1), Some((32, 28, 896, 4 * (896 + 64))));
-        // 9 columns: 7 pairs on 64 lanes, 3 on 32
+        // 9 columns: 7 pairs on 64 lanes, 3 on 32, enough in f32 alone
         let bal = TileWidths { kw_cap: 16, kw_max: 9, ..ba };
         assert_eq!(shape(&bal, 1, 2).unwrap().0, 7);
-        assert_eq!(shape(&TileWidths { lanes: 32, ..bal }, 1, 1), None);
+        assert_eq!(shape(&TileWidths { lanes: 32, ..bal }, 1, 1).unwrap().0, 3);
+        assert_eq!(shape(&TileWidths { lanes: 32, elem: 8, ..bal }, 1, 1), None);
+        // 12 columns: 2 pairs on 32 lanes
+        assert_eq!(shape(&TileWidths { lanes: 32, kw_max: 12, ..bal }, 1, 1), None);
+        // Apple's 8 units a block in its 32 KB, df32: 6 columns
+        assert!(RowTiles::new(&TileWidths { lanes: 32, elem: 8, ..ba }, 8, 2, 32 * 1024).is_some());
         assert!(RowTiles::new(&ba, 1, 1, 4 * 424).is_some() && RowTiles::new(&ba, 1, 1, 4 * 424 - 1).is_none());
     }
 
@@ -3308,7 +3311,7 @@ mod tests {
                 (Some(1), Some(1), Some(true)), (Some(2), Some(2), Some(true)),
             ] {
                 let with = |part_pairs: u32| {
-                    let params = GpuSchurParams { part_pairs, min_part_pairs: part_pairs, tile_warps: warps, tile_groups: groups, root_w, ..Default::default() };
+                    let params = GpuSchurParams { part_pairs, min_part_pairs: part_pairs, tile_warps: warps, tile_groups: groups, root_w, row_lanes: root_w.is_none(), ..Default::default() };
                     GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap()
                 };
                 let mut whole = with(0);
@@ -3373,7 +3376,7 @@ mod tests {
                         let tile_warps = (lanes == dev.arch().warp.max(PLANE)).then_some(warps);
                         let params = GpuSchurParams {
                             tile_warps, split_pairs, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), f32_reduction,
-                            root_w: Some(true), row_lanes: Some(true), ..Default::default()
+                            root_w: Some(true), row_lanes: true, ..Default::default()
                         };
                         let at = (shared, wide, f32_reduction, lanes, tile_warps, groups, split_pairs, part_pairs);
                         let mut g = GpuSchur::build_lanes(&dev, plan(), hs.val_count(), wide.into(), lanes, &params, false).unwrap();
@@ -3391,11 +3394,11 @@ mod tests {
         }
         // nothing eliminated: no pairs to sum
         let (h, _, _, _) = ba_like_uniform(6, 20, 2, 5);
-        let rows = GpuSchurParams { root_w: Some(true), row_lanes: Some(true), ..Default::default() };
+        let rows = GpuSchurParams { root_w: Some(true), row_lanes: true, ..Default::default() };
         assert!(!GpuSchur::whole_with_params(&dev, h.symbolic(), wide(&*dev), &rows).unwrap().row_lanes());
         // asked for without W's root form: summed by entries
         let (h, _, sym) = checkerboard(3, 3, 6);
-        let params = GpuSchurParams { root_w: Some(false), row_lanes: Some(true), ..Default::default() };
+        let params = GpuSchurParams { root_w: Some(false), row_lanes: true, ..Default::default() };
         assert!(!GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &params).unwrap().row_lanes());
     }
 
@@ -3415,7 +3418,7 @@ mod tests {
         schur_reduce(&sym, &h64, &r64, &mut SchurContext::new(), &mut s_exact, &mut rhs_exact).unwrap();
         for values in wides(&*dev).into_iter().flat_map(|w| [Values::from(w), Values::f32(w)]) {
             for (part_pairs, groups, root_w) in [(1, 1, Some(false)), (3, 2, Some(false)), (50, 1, Some(false)), (50, 2, Some(false)), (3, 2, Some(true)), (50, 1, Some(true))] {
-                let params = GpuSchurParams { f32_reduction: true, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), root_w, ..Default::default() };
+                let params = GpuSchurParams { f32_reduction: true, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), root_w, row_lanes: false, ..Default::default() };
                 let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), values, &params).unwrap();
                 assert!(g.parts > 0, "a cut tile in the fixture");
                 g.reduce(&h32, &r32).unwrap();
