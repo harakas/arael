@@ -6,12 +6,17 @@
 //! float and each root instantiates them at its precision, so the
 //! export spells them concretely per root. `Tie` is not generic and
 //! names the generic `Cell` at its root's precision: in a `Ref`, in a
-//! cross block and beside a math value spelled with the float.
+//! cross block and beside a math value spelled with the float. `Part`
+//! holds the built-in components, at the root's precision and at an
+//! explicit f64.
 
-use arael::model::{CrossBlock, Param, SelfBlock};
+use arael::angle::AngleParam;
+use arael::model::{Component, CrossBlock, Param, SelfBlock};
 use arael::refs::{self, Ref};
+use arael::transform::{ScaledTransformParam, TransformParam};
+use arael::unitvec::UnitVecParam;
 use arael::utils::Float;
-use arael::vect::vect2;
+use arael::vect::{vect2, vect3};
 
 /// Root A (f64): fit y = k * x through the observations.
 #[arael::model]
@@ -66,10 +71,52 @@ pub struct Tie {
     pub hb: CrossBlock<Cell<f32>, Cell<f32>, f32>,
 }
 
+/// A built-in component inside a component.
+#[arael::model]
+#[arael(component)]
+#[derive(Default)]
+pub struct Mount<T: Float> {
+    pub at: TransformParam<T>,
+    pub gain: Param<T>,
+}
+
+impl<T: Float> Component for Mount<T> {}
+
+/// The built-in components at root B's precision, each pulled to the data
+/// beside it. The rotations of `pose`, `scaled` and `mount.at` are held.
+#[arael::model]
+#[arael(constraint(hb, {
+    let p = part.pose.rotation_matrix * part.arm + part.pose.translation - part.at;
+    let s = part.scaled.rotation_matrix * part.arm + part.scaled.translation - part.at;
+    let m = part.mount.at.rotation_matrix * part.arm + part.mount.at.translation - part.at;
+    let d = part.dir.unit - part.axis;
+    [p.x, p.y, p.z, s.x, s.y, s.z, m.x, m.y, m.z, d.x, d.y, d.z,
+     part.scaled.scale_factor - part.gain,
+     part.mount.gain - part.gain,
+     part.heading.angle - part.turn]
+}))]
+#[derive(Default)]
+pub struct Part<T: Float> {
+    pub pose: TransformParam<T>,
+    pub scaled: ScaledTransformParam<T>,
+    pub dir: UnitVecParam<T>,
+    pub heading: AngleParam<T>,
+    pub mount: Mount<T>,
+    /// Held and in no constraint.
+    pub fine: TransformParam<f64>,
+    pub arm: vect3<T>,
+    pub at: vect3<T>,
+    pub axis: vect3<T>,
+    pub gain: T,
+    pub turn: T,
+    pub hb: SelfBlock<Part<T>, T>,
+}
+
 #[arael::model]
 #[arael(root, f32)]
 #[derive(Default)]
 pub struct Decay {
     pub cells: refs::Vec<Cell<f32>>,
     pub ties: std::vec::Vec<Tie>,
+    pub parts: refs::Vec<Part<f32>>,
 }

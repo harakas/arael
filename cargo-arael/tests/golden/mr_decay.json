@@ -5,6 +5,12 @@
   "jacobian": false,
   "serde": false,
   "types": {
+    "AngleParam": {
+      "role": "component",
+      "param_count": 1,
+      "builtin": true,
+      "fields": []
+    },
     "Cell": {
       "role": "entity",
       "param_count": 1,
@@ -22,8 +28,44 @@
       "param_count": 0,
       "fields": [
         {"name": "cells", "kind": "collection", "container": "vec", "of": "Cell", "spelled": "refs::Vec<Cell<f32>>"},
-        {"name": "ties", "kind": "collection", "container": "vec", "of": "Tie", "spelled": "std::vec::Vec<Tie>"}
+        {"name": "ties", "kind": "collection", "container": "vec", "of": "Tie", "spelled": "std::vec::Vec<Tie>"},
+        {"name": "parts", "kind": "collection", "container": "vec", "of": "Part", "spelled": "refs::Vec<Part<f32>>"}
       ]
+    },
+    "Mount": {
+      "role": "component",
+      "param_count": 7,
+      "generic": true,
+      "fields": [
+        {"name": "at", "kind": "component", "of": "TransformParam", "scalar": "f32"},
+        {"name": "gain", "kind": "param", "of": "f32", "params": 1}
+      ]
+    },
+    "Part": {
+      "role": "entity",
+      "param_count": 29,
+      "generic": true,
+      "self_block": "hb",
+      "fields": [
+        {"name": "pose", "kind": "component", "of": "TransformParam", "scalar": "f32"},
+        {"name": "scaled", "kind": "component", "of": "ScaledTransformParam", "scalar": "f32"},
+        {"name": "dir", "kind": "component", "of": "UnitVecParam", "scalar": "f32"},
+        {"name": "heading", "kind": "component", "of": "AngleParam", "scalar": "f32"},
+        {"name": "mount", "kind": "component", "of": "Mount"},
+        {"name": "fine", "kind": "component", "of": "TransformParam", "scalar": "f64"},
+        {"name": "arm", "kind": "data", "of": "vect3f"},
+        {"name": "at", "kind": "data", "of": "vect3f"},
+        {"name": "axis", "kind": "data", "of": "vect3f"},
+        {"name": "gain", "kind": "data", "of": "f32"},
+        {"name": "turn", "kind": "data", "of": "f32"},
+        {"name": "hb", "kind": "self_block", "scalar": "f32"}
+      ]
+    },
+    "ScaledTransformParam": {
+      "role": "component",
+      "param_count": 7,
+      "builtin": true,
+      "fields": []
     },
     "Tie": {
       "role": "entity",
@@ -35,10 +77,23 @@
         {"name": "at", "kind": "data", "of": "vect2f"},
         {"name": "hb", "kind": "cross_block", "a": "Cell", "b": "Cell", "scalar": "f32"}
       ]
+    },
+    "TransformParam": {
+      "role": "component",
+      "param_count": 6,
+      "builtin": true,
+      "fields": []
+    },
+    "UnitVecParam": {
+      "role": "component",
+      "param_count": 2,
+      "builtin": true,
+      "fields": []
     }
   },
   "constraints": [
-    {"on": "Cell", "label": "Cell", "file": "mr/src/lib.rs", "line": 39},
-    {"on": "Tie", "label": "Tie", "file": "mr/src/lib.rs", "line": 54}
+    {"on": "Cell", "label": "Cell", "file": "mr/src/lib.rs", "line": 44},
+    {"on": "Tie", "label": "Tie", "file": "mr/src/lib.rs", "line": 59},
+    {"on": "Part", "label": "Part", "file": "mr/src/lib.rs", "line": 88}
   ]
 }

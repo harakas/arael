@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "mr", "python"))
 
 from cxx_mr import decay, line  # noqa: E402
-from cxx_mr.arael.math import vect2f  # noqa: E402
+from cxx_mr.arael.math import quaternf, vect2f, vect3f  # noqa: E402
 
 
 def p(n, v):
@@ -43,6 +43,27 @@ p("tie_a_is_cell0", 1.0 if tie.a == dc_model.cells.ref_at(0) else 0.0)
 p("tie_b_is_cell2", 1.0 if tie.b == dc_model.cells.ref_at(2) else 0.0)
 p("tie_at_x", tie.at.x)
 p("tie_at_y", tie.at.y)
+# The built-in components at the root's f32, and `fine` at its own f64: set
+# by keyword, by property, by view and by column.
+q = quaternf(0.6, vect3f(0.0, 0.8, 0.0))
+for i in range(2):
+    part = dc_model.parts.push(
+        arm=(0.5, -0.25, 1.0), axis=(0.6, 0.8, 0.0), gain=1.7 + i,
+        turn=0.3 + i, pose_rotation=q, pose_optimize_rotation=False,
+        dir_unit=(1.0, 0.0, 0.0), fine_optimize_translation=False,
+        fine_optimize_rotation=False)
+    part.at = vect3f(1.1 + i, 2.2, 3.3)
+    part.scaled.rotation = q
+    part.scaled.optimize_rotation = False
+    part.mount.at_rotation = q
+    part.mount.at_optimize_rotation = False
+parts = dc_model.parts
+parts.set_pose_translation([(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)])
+parts.set_fine_translation([(1.0 / 3.0, 0.1, 1e-12), (2.0 / 3.0, 0.2, 2e-12)])
+parts.set_scaled_scale([1.25, 1.5])
+p("part_columns_set", 1.0)
+p("part_from", parts[1].pose_translation.y)
+
 dc = decay.LmConfig()
 dc.max_iters = 30
 dr = dc_model.solve_dense(dc)
@@ -50,3 +71,27 @@ p("decay_status", float(int(dr.status)))
 p("decay_end", dr.end_cost)
 for i in range(3):
     p("cell%d" % i, dc_model.cells[i].v)
+
+
+def column(v):
+    """A column as one flat sequence, with and without numpy."""
+    return v.ravel() if hasattr(v, "ravel") else v
+
+
+poses = column(parts.get_pose_translation())
+fines = column(parts.get_fine_translation())
+for i in range(2):
+    part = parts[i]
+    for name, value in [
+            ("pose_x", poses[3 * i]),
+            ("pose_z", part.pose.translation.z),
+            ("pose_qy", part.pose_rotation.v.y),
+            ("scaled_y", part.scaled_translation.y),
+            ("scale", part.scaled_scale),
+            ("dir_y", part.dir_unit.y),
+            ("heading", part.heading_angle),
+            ("mount_x", part.mount.at_translation.x),
+            ("mount_gain", part.mount.gain),
+            ("fine_x", part.fine_translation.x),
+            ("fine_z", fines[3 * i + 2])]:
+        p("part%d_%s" % (i, name), value)

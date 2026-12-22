@@ -14,6 +14,8 @@ use arael::simple_lm::{
 };
 use cxx_mr::{Decay, Tie};
 type Cell = cxx_mr::Cell<f32>;
+type Mount = cxx_mr::Mount<f32>;
+type Part = cxx_mr::Part<f32>;
 
 /// The opaque handle the C ABI hands out: the model, the error /
 /// diagnostic text buffer `last_error` points into, and the
@@ -2203,6 +2205,113 @@ pub unsafe extern "C" fn decay_cell_std_dev(
     }
 }
 
+/// Row-major dim x dim marginal covariance (f64) of one `Part`; returns
+/// dim, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_marginal_cov(
+    c: *mut DecayCov,
+    p: *const Part,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.marginal_cov(&*p))) {
+        Ok(Ok(m)) => {
+            let dim = m.nrows();
+            if (dim * dim) as u32 > cap {
+                cov_text(cc, "marginal_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..dim {
+                for c in 0..dim {
+                    *out.add(r * dim + c) = m[(r, c)];
+                }
+            }
+            dim as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+/// Row-major dim x dim conditional covariance (f64) of one `Part`
+/// (all other parameters held fixed); returns dim, or -1 (error) /
+/// -2 (panic) / -3 (no assembly or buffer too small), text via
+/// decay_last_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_conditional_cov(
+    c: *mut DecayCov,
+    p: *const Part,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.conditional_cov(&*p))) {
+        Ok(Ok(m)) => {
+            let dim = m.nrows();
+            if (dim * dim) as u32 > cap {
+                cov_text(cc, "conditional_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..dim {
+                for c in 0..dim {
+                    *out.add(r * dim + c) = m[(r, c)];
+                }
+            }
+            dim as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+/// Per-parameter standard deviations (sqrt of the marginal diagonal)
+/// of one `Part`; returns the count, or -1 (error) / -2 (panic) / -3
+/// (no assembly or buffer too small), text via decay_cov_error.
+/// Works on every CovMode, including TriDiagonal.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_std_dev(
+    c: *mut DecayCov,
+    p: *const Part,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.std_dev(&*p))) {
+        Ok(Ok(sd)) => {
+            if sd.len() as u32 > cap {
+                cov_text(cc, "std_dev: buffer too small");
+                return -3;
+            }
+            for (i, v) in sd.iter().enumerate() {
+                *out.add(i) = *v;
+            }
+            sd.len() as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
 /// Row-major pa x pb cross-covariance (f64) between a `Cell` and a
 /// `Cell`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
 #[no_mangle]
@@ -2210,6 +2319,117 @@ pub unsafe extern "C" fn decay_cell_cell_cross_cov(
     c: *mut DecayCov,
     a: *const Cell,
     b: *const Cell,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Cell` and a
+/// `Part`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_cell_part_cross_cov(
+    c: *mut DecayCov,
+    a: *const Cell,
+    b: *const Part,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Part` and a
+/// `Cell`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_cell_cross_cov(
+    c: *mut DecayCov,
+    a: *const Part,
+    b: *const Cell,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Part` and a
+/// `Part`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_part_cross_cov(
+    c: *mut DecayCov,
+    a: *const Part,
+    b: *const Part,
     out: *mut f64,
     cap: u32,
 ) -> i32 {
@@ -2650,6 +2870,855 @@ pub unsafe extern "C" fn decay_ties_get_at_n(
     true
 }
 #[no_mangle]
+pub unsafe extern "C" fn decay_parts_len(p: *const DecayHandle) -> u32 {
+    (*p).model.parts.len() as u32
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_reserve(p: *mut DecayHandle, additional: u32) {
+    (*p).model.parts.reserve(additional as usize);
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_push(p: *mut DecayHandle) -> *mut Part {
+    let m = &mut (*p).model.parts;
+    let r = m.push(Default::default());
+    &mut m[r] as *mut Part
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_at(p: *mut DecayHandle, i: u32) -> *mut Part {
+    let m = &mut (*p).model.parts;
+    &mut m[i as usize] as *mut Part
+}
+/// Drops the last element; false when already empty.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_pop(p: *mut DecayHandle) -> bool {
+    (*p).model.parts.pop().is_some()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_clear(p: *mut DecayHandle) {
+    (*p).model.parts.clear();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_truncate(p: *mut DecayHandle, len: u32) {
+    (*p).model.parts.truncate(len as usize);
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_ref_at(p: *const DecayHandle, i: u32) -> u32 {
+    (*p).model.parts.ref_at(i as usize).to_raw()
+}
+/// Ref of the first/last element, or u32::MAX when empty.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_first_ref(p: *const DecayHandle) -> u32 {
+    match (*p).model.parts.first_ref() {
+        Some(r) => r.to_raw(),
+        None => u32::MAX,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_last_ref(p: *const DecayHandle) -> u32 {
+    match (*p).model.parts.last_ref() {
+        Some(r) => r.to_raw(),
+        None => u32::MAX,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get(p: *mut DecayHandle, r: u32) -> *mut Part {
+    let m = &mut (*p).model.parts;
+    &mut m[arael::refs::Ref::from_raw(r)] as *mut Part
+}
+/// True while `r` addresses a live element of this collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_contains(p: *const DecayHandle, r: u32) -> bool {
+    (*p).model.parts.contains_ref(arael::refs::Ref::from_raw(r))
+}
+/// Like get, but null for a stale or foreign ref instead of a panic.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_try_get(p: *mut DecayHandle, r: u32) -> *mut Part {
+    let m = &mut (*p).model.parts;
+    match m.get_mut(arael::refs::Ref::from_raw(r)) {
+        Some(e) => e as *mut Part,
+        None => std::ptr::null_mut(),
+    }
+}
+/// Appends `n` elements built from `n` slot records of 47 u64 each (mask
+/// word(s), then one slot per leaf), or `n` defaults when `slots` is null.
+/// Returns the first new element's key: its packed ref on a refs::Vec,
+/// its index on a std::vec::Vec.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_push_n(p: *mut DecayHandle, slots: *const u64, n: u32) -> u32 {
+    let m = &mut (*p).model.parts;
+    let first = m.len();
+    m.reserve(n as usize);
+    for i in 0..n as usize {
+        let mut e: Part = Default::default();
+        if !slots.is_null() {
+            assign_slots_part(&mut e, slots.add(i * 47));
+        }
+        m.push(e);
+    }
+    if n == 0 { u32::MAX } else { m.ref_at(first).to_raw() }
+}
+/// Sets `pose_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_pose_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].pose.translation = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `pose_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_pose_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].pose.translation.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `pose_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_pose_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].pose.rotation = std::mem::transmute::<[f32; 4], CQuatF32>(std::ptr::read_unaligned(src as *const [f32; 4])).into();
+    }
+    true
+}
+/// Reads `pose_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_pose_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CQuatF32 = m[start + i].pose.rotation.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 4], std::mem::transmute::<CQuatF32, [f32; 4]>(mv));
+    }
+    true
+}
+/// Sets `pose_optimize_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_pose_optimize_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].pose.optimize_translation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `pose_optimize_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_pose_optimize_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].pose.optimize_translation as u8);
+    }
+    true
+}
+/// Sets `pose_optimize_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_pose_optimize_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].pose.optimize_rotation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `pose_optimize_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_pose_optimize_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].pose.optimize_rotation as u8);
+    }
+    true
+}
+/// Sets `scaled_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].scaled.translation = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `scaled_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].scaled.translation.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `scaled_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].scaled.rotation = std::mem::transmute::<[f32; 4], CQuatF32>(std::ptr::read_unaligned(src as *const [f32; 4])).into();
+    }
+    true
+}
+/// Reads `scaled_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CQuatF32 = m[start + i].scaled.rotation.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 4], std::mem::transmute::<CQuatF32, [f32; 4]>(mv));
+    }
+    true
+}
+/// Sets `scaled_scale` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_scale_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].scaled.scale = std::ptr::read_unaligned(src);
+    }
+    true
+}
+/// Reads `scaled_scale` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_scale_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        std::ptr::write_unaligned(dst, m[start + i].scaled.scale);
+    }
+    true
+}
+/// Sets `scaled_optimize_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_optimize_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].scaled.optimize_translation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `scaled_optimize_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_optimize_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].scaled.optimize_translation as u8);
+    }
+    true
+}
+/// Sets `scaled_optimize_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_optimize_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].scaled.optimize_rotation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `scaled_optimize_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_optimize_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].scaled.optimize_rotation as u8);
+    }
+    true
+}
+/// Sets `scaled_optimize_scale` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_scaled_optimize_scale_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].scaled.optimize_scale = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `scaled_optimize_scale` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_scaled_optimize_scale_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].scaled.optimize_scale as u8);
+    }
+    true
+}
+/// Sets `dir_unit` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_dir_unit_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].dir.unit = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `dir_unit` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_dir_unit_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].dir.unit.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `dir_optimize` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_dir_optimize_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].dir.optimize = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `dir_optimize` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_dir_optimize_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].dir.optimize as u8);
+    }
+    true
+}
+/// Sets `heading_angle` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_heading_angle_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].heading.angle.value = std::ptr::read_unaligned(src);
+    }
+    true
+}
+/// Reads `heading_angle` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_heading_angle_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        std::ptr::write_unaligned(dst, m[start + i].heading.angle.value);
+    }
+    true
+}
+/// Sets `heading_angle_optimize` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_heading_angle_optimize_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].heading.angle.optimize = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `heading_angle_optimize` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_heading_angle_optimize_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].heading.angle.optimize as u8);
+    }
+    true
+}
+/// Sets `fine_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_fine_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].fine.translation = std::mem::transmute::<[f64; 3], CVec3F64>(std::ptr::read_unaligned(src as *const [f64; 3])).into();
+    }
+    true
+}
+/// Reads `fine_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_fine_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CVec3F64 = m[start + i].fine.translation.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 3], std::mem::transmute::<CVec3F64, [f64; 3]>(mv));
+    }
+    true
+}
+/// Sets `fine_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_fine_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].fine.rotation = std::mem::transmute::<[f64; 4], CQuatF64>(std::ptr::read_unaligned(src as *const [f64; 4])).into();
+    }
+    true
+}
+/// Reads `fine_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_fine_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CQuatF64 = m[start + i].fine.rotation.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 4], std::mem::transmute::<CQuatF64, [f64; 4]>(mv));
+    }
+    true
+}
+/// Sets `fine_optimize_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_fine_optimize_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].fine.optimize_translation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `fine_optimize_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_fine_optimize_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].fine.optimize_translation as u8);
+    }
+    true
+}
+/// Sets `fine_optimize_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_fine_optimize_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].fine.optimize_rotation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `fine_optimize_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_fine_optimize_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].fine.optimize_rotation as u8);
+    }
+    true
+}
+/// Sets `arm` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_arm_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].arm = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `arm` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_arm_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].arm.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `at` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_at_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].at = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `at` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_at_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].at.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `axis` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_axis_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].axis = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `axis` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_axis_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].axis.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Sets `gain` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_gain_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].gain = std::ptr::read_unaligned(src);
+    }
+    true
+}
+/// Reads `gain` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_gain_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        std::ptr::write_unaligned(dst, m[start + i].gain);
+    }
+    true
+}
+/// Sets `turn` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_set_turn_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].turn = std::ptr::read_unaligned(src);
+    }
+    true
+}
+/// Reads `turn` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_turn_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        std::ptr::write_unaligned(dst, m[start + i].turn);
+    }
+    true
+}
+/// Packed refs of elements `start..start + n`, in index order; false when
+/// the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_parts_get_refs_n(
+    p: *const DecayHandle, start: u32, out: *mut u32, n: u32) -> bool {
+    let m = &(*p).model.parts;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        *out.add(i) = m.ref_at(start + i).to_raw();
+    }
+    true
+}
+#[no_mangle]
 pub unsafe extern "C" fn decay_cell_v(p: *const Cell) -> f32 {
     (*p).v.value
 }
@@ -2680,6 +3749,255 @@ pub unsafe extern "C" fn decay_cell_w(p: *const Cell) -> f32 {
 #[no_mangle]
 pub unsafe extern "C" fn decay_cell_set_w(p: *mut Cell, v: f32) {
     (*p).w = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_translation(p: *const Mount) -> CVec3F32 {
+    (*p).at.translation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_set_translation(p: *mut Mount, v: CVec3F32) {
+    (*p).at.translation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_rotation(p: *const Mount) -> CQuatF32 {
+    (*p).at.rotation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_set_rotation(p: *mut Mount, v: CQuatF32) {
+    (*p).at.rotation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_optimize_translation(p: *const Mount) -> bool {
+    (*p).at.optimize_translation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_set_optimize_translation(p: *mut Mount, v: bool) {
+    (*p).at.optimize_translation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_optimize_rotation(p: *const Mount) -> bool {
+    (*p).at.optimize_rotation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_at_set_optimize_rotation(p: *mut Mount, v: bool) {
+    (*p).at.optimize_rotation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_gain(p: *const Mount) -> f32 {
+    (*p).gain.value
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_set_gain(p: *mut Mount, v: f32) {
+    (*p).gain.value = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_gain_optimize(p: *const Mount) -> bool {
+    (*p).gain.optimize
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_mount_gain_set_optimize(p: *mut Mount, v: bool) {
+    (*p).gain.optimize = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_translation(p: *const Part) -> CVec3F32 {
+    (*p).pose.translation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_set_translation(p: *mut Part, v: CVec3F32) {
+    (*p).pose.translation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_rotation(p: *const Part) -> CQuatF32 {
+    (*p).pose.rotation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_set_rotation(p: *mut Part, v: CQuatF32) {
+    (*p).pose.rotation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_optimize_translation(p: *const Part) -> bool {
+    (*p).pose.optimize_translation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_set_optimize_translation(p: *mut Part, v: bool) {
+    (*p).pose.optimize_translation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_optimize_rotation(p: *const Part) -> bool {
+    (*p).pose.optimize_rotation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_pose_set_optimize_rotation(p: *mut Part, v: bool) {
+    (*p).pose.optimize_rotation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_translation(p: *const Part) -> CVec3F32 {
+    (*p).scaled.translation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_translation(p: *mut Part, v: CVec3F32) {
+    (*p).scaled.translation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_rotation(p: *const Part) -> CQuatF32 {
+    (*p).scaled.rotation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_rotation(p: *mut Part, v: CQuatF32) {
+    (*p).scaled.rotation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_scale(p: *const Part) -> f32 {
+    (*p).scaled.scale
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_scale(p: *mut Part, v: f32) {
+    (*p).scaled.scale = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_optimize_translation(p: *const Part) -> bool {
+    (*p).scaled.optimize_translation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_optimize_translation(p: *mut Part, v: bool) {
+    (*p).scaled.optimize_translation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_optimize_rotation(p: *const Part) -> bool {
+    (*p).scaled.optimize_rotation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_optimize_rotation(p: *mut Part, v: bool) {
+    (*p).scaled.optimize_rotation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_optimize_scale(p: *const Part) -> bool {
+    (*p).scaled.optimize_scale
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_scaled_set_optimize_scale(p: *mut Part, v: bool) {
+    (*p).scaled.optimize_scale = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_unit(p: *const Part) -> CVec3F32 {
+    (*p).dir.unit.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_set_unit(p: *mut Part, v: CVec3F32) {
+    (*p).dir.unit = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_optimize(p: *const Part) -> bool {
+    (*p).dir.optimize
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_set_optimize(p: *mut Part, v: bool) {
+    (*p).dir.optimize = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_unit_d0(p: *const Part) -> CVec3F32 {
+    (*p).dir.unit_d[0].into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_dir_unit_d1(p: *const Part) -> CVec3F32 {
+    (*p).dir.unit_d[1].into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_heading_angle(p: *const Part) -> f32 {
+    (*p).heading.angle.value
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_heading_set_angle(p: *mut Part, v: f32) {
+    (*p).heading.angle.value = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_heading_angle_optimize(p: *const Part) -> bool {
+    (*p).heading.angle.optimize
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_heading_angle_set_optimize(p: *mut Part, v: bool) {
+    (*p).heading.angle.optimize = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_heading_rotation_matrix(p: *const Part) -> CMat2F32 {
+    (*p).heading.rotation_matrix().into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_mount_ptr(p: *mut Part) -> *mut Mount {
+    let a = &mut (*p).mount;
+    a as *mut Mount
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_translation(p: *const Part) -> CVec3F64 {
+    (*p).fine.translation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_set_translation(p: *mut Part, v: CVec3F64) {
+    (*p).fine.translation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_rotation(p: *const Part) -> CQuatF64 {
+    (*p).fine.rotation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_set_rotation(p: *mut Part, v: CQuatF64) {
+    (*p).fine.rotation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_optimize_translation(p: *const Part) -> bool {
+    (*p).fine.optimize_translation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_set_optimize_translation(p: *mut Part, v: bool) {
+    (*p).fine.optimize_translation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_optimize_rotation(p: *const Part) -> bool {
+    (*p).fine.optimize_rotation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_fine_set_optimize_rotation(p: *mut Part, v: bool) {
+    (*p).fine.optimize_rotation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_arm(p: *const Part) -> CVec3F32 {
+    (*p).arm.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_set_arm(p: *mut Part, v: CVec3F32) {
+    (*p).arm = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_at(p: *const Part) -> CVec3F32 {
+    (*p).at.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_set_at(p: *mut Part, v: CVec3F32) {
+    (*p).at = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_axis(p: *const Part) -> CVec3F32 {
+    (*p).axis.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_set_axis(p: *mut Part, v: CVec3F32) {
+    (*p).axis = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_gain(p: *const Part) -> f32 {
+    (*p).gain
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_set_gain(p: *mut Part, v: f32) {
+    (*p).gain = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_turn(p: *const Part) -> f32 {
+    (*p).turn
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_set_turn(p: *mut Part, v: f32) {
+    (*p).turn = v;
 }
 #[no_mangle]
 pub unsafe extern "C" fn decay_tie_a(p: *const Tie) -> u32 {
@@ -2729,6 +4047,105 @@ unsafe fn assign_slots_cell(e: &mut Cell, s: *const u64) {
     }
     if *s.add(0) & (1u64 << 3) != 0 {
         e.w = f64::from_bits(*s.add(4)) as f32;
+    }
+}
+
+/// Assigns a slot record's masked leaves onto a `Mount`: 1 mask
+/// word(s), then 11 slot(s), one per leaf in field order.
+#[allow(dead_code)]
+unsafe fn assign_slots_mount(e: &mut Mount, s: *const u64) {
+    if *s.add(0) & (1u64 << 0) != 0 {
+        e.at.translation = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(1)) as f32, f64::from_bits(*s.add(2)) as f32, f64::from_bits(*s.add(3)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 1) != 0 {
+        e.at.rotation = std::mem::transmute::<[f32; 4], CQuatF32>([f64::from_bits(*s.add(4)) as f32, f64::from_bits(*s.add(5)) as f32, f64::from_bits(*s.add(6)) as f32, f64::from_bits(*s.add(7)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 2) != 0 {
+        e.at.optimize_translation = *s.add(8) != 0;
+    }
+    if *s.add(0) & (1u64 << 3) != 0 {
+        e.at.optimize_rotation = *s.add(9) != 0;
+    }
+    if *s.add(0) & (1u64 << 4) != 0 {
+        e.gain.value = f64::from_bits(*s.add(10)) as f32;
+    }
+    if *s.add(0) & (1u64 << 5) != 0 {
+        e.gain.optimize = *s.add(11) != 0;
+    }
+}
+
+/// Assigns a slot record's masked leaves onto a `Part`: 1 mask
+/// word(s), then 46 slot(s), one per leaf in field order.
+#[allow(dead_code)]
+unsafe fn assign_slots_part(e: &mut Part, s: *const u64) {
+    if *s.add(0) & (1u64 << 0) != 0 {
+        e.pose.translation = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(1)) as f32, f64::from_bits(*s.add(2)) as f32, f64::from_bits(*s.add(3)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 1) != 0 {
+        e.pose.rotation = std::mem::transmute::<[f32; 4], CQuatF32>([f64::from_bits(*s.add(4)) as f32, f64::from_bits(*s.add(5)) as f32, f64::from_bits(*s.add(6)) as f32, f64::from_bits(*s.add(7)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 2) != 0 {
+        e.pose.optimize_translation = *s.add(8) != 0;
+    }
+    if *s.add(0) & (1u64 << 3) != 0 {
+        e.pose.optimize_rotation = *s.add(9) != 0;
+    }
+    if *s.add(0) & (1u64 << 4) != 0 {
+        e.scaled.translation = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(10)) as f32, f64::from_bits(*s.add(11)) as f32, f64::from_bits(*s.add(12)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 5) != 0 {
+        e.scaled.rotation = std::mem::transmute::<[f32; 4], CQuatF32>([f64::from_bits(*s.add(13)) as f32, f64::from_bits(*s.add(14)) as f32, f64::from_bits(*s.add(15)) as f32, f64::from_bits(*s.add(16)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 6) != 0 {
+        e.scaled.scale = f64::from_bits(*s.add(17)) as f32;
+    }
+    if *s.add(0) & (1u64 << 7) != 0 {
+        e.scaled.optimize_translation = *s.add(18) != 0;
+    }
+    if *s.add(0) & (1u64 << 8) != 0 {
+        e.scaled.optimize_rotation = *s.add(19) != 0;
+    }
+    if *s.add(0) & (1u64 << 9) != 0 {
+        e.scaled.optimize_scale = *s.add(20) != 0;
+    }
+    if *s.add(0) & (1u64 << 10) != 0 {
+        e.dir.unit = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(21)) as f32, f64::from_bits(*s.add(22)) as f32, f64::from_bits(*s.add(23)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 11) != 0 {
+        e.dir.optimize = *s.add(24) != 0;
+    }
+    if *s.add(0) & (1u64 << 12) != 0 {
+        e.heading.angle.value = f64::from_bits(*s.add(25)) as f32;
+    }
+    if *s.add(0) & (1u64 << 13) != 0 {
+        e.heading.angle.optimize = *s.add(26) != 0;
+    }
+    if *s.add(0) & (1u64 << 14) != 0 {
+        e.fine.translation = std::mem::transmute::<[f64; 3], CVec3F64>([f64::from_bits(*s.add(27)), f64::from_bits(*s.add(28)), f64::from_bits(*s.add(29))]).into();
+    }
+    if *s.add(0) & (1u64 << 15) != 0 {
+        e.fine.rotation = std::mem::transmute::<[f64; 4], CQuatF64>([f64::from_bits(*s.add(30)), f64::from_bits(*s.add(31)), f64::from_bits(*s.add(32)), f64::from_bits(*s.add(33))]).into();
+    }
+    if *s.add(0) & (1u64 << 16) != 0 {
+        e.fine.optimize_translation = *s.add(34) != 0;
+    }
+    if *s.add(0) & (1u64 << 17) != 0 {
+        e.fine.optimize_rotation = *s.add(35) != 0;
+    }
+    if *s.add(0) & (1u64 << 18) != 0 {
+        e.arm = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(36)) as f32, f64::from_bits(*s.add(37)) as f32, f64::from_bits(*s.add(38)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 19) != 0 {
+        e.at = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(39)) as f32, f64::from_bits(*s.add(40)) as f32, f64::from_bits(*s.add(41)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 20) != 0 {
+        e.axis = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(42)) as f32, f64::from_bits(*s.add(43)) as f32, f64::from_bits(*s.add(44)) as f32]).into();
+    }
+    if *s.add(0) & (1u64 << 21) != 0 {
+        e.gain = f64::from_bits(*s.add(45)) as f32;
+    }
+    if *s.add(0) & (1u64 << 22) != 0 {
+        e.turn = f64::from_bits(*s.add(46)) as f32;
     }
 }
 

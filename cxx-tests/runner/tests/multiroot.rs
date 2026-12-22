@@ -4,8 +4,11 @@
 
 use arael::model::{CrossBlock, Param, SelfBlock};
 use arael::simple_lm::{LmConfig, LmProblem, LmStatus};
-use arael::vect::vect2;
-use cxx_mr::{Cell, Decay, Line, Ob, Tie};
+use arael::quatern::quatern;
+use arael::transform::{ScaledTransformParam, TransformParam};
+use arael::unitvec::UnitVecParam;
+use arael::vect::{vect2, vect3};
+use cxx_mr::{Cell, Decay, Line, Ob, Part, Tie};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,6 +117,34 @@ fn verify_mr(got: &HashMap<String, f64>) {
     assert_eq!(g("tie_a_is_cell0"), 1.0);
     assert_eq!(g("tie_b_is_cell2"), 1.0);
     assert_eq!((g("tie_at_x"), g("tie_at_y")), (1.5, -2.5));
+    // The built-in components, `fine` at f64.
+    let q = quatern::new(0.6f32, vect3::new(0.0, 0.8, 0.0));
+    let from = [vect3::new(0.1f32, 0.2, 0.3), vect3::new(0.4, 0.5, 0.6)];
+    let fine = [vect3::new(1.0f64 / 3.0, 0.1, 1e-12), vect3::new(2.0 / 3.0, 0.2, 2e-12)];
+    for i in 0..2 {
+        let mut part = Part::<f32> {
+            arm: vect3::new(0.5, -0.25, 1.0),
+            at: vect3::new(1.1 + i as f32, 2.2, 3.3),
+            axis: vect3::new(0.6, 0.8, 0.0),
+            gain: 1.7 + i as f32,
+            turn: 0.3 + i as f32,
+            pose: TransformParam::new(from[i], q),
+            scaled: ScaledTransformParam::new(vect3::default(), q, [1.25, 1.5][i]),
+            dir: UnitVecParam::new(vect3::new(1.0, 0.0, 0.0)),
+            fine: TransformParam::new(fine[i], quatern::identity()),
+            ..Default::default()
+        };
+        part.pose.optimize_rotation = false;
+        part.scaled.optimize_rotation = false;
+        part.mount.at.rotation = q;
+        part.mount.at.optimize_rotation = false;
+        part.fine.optimize_translation = false;
+        part.fine.optimize_rotation = false;
+        decay.parts.push(part);
+    }
+    assert_eq!(g("part_columns_set"), 1.0);
+    assert_eq!(g("part_from"), 0.5f32 as f64);
+
     let dc = LmConfig::<f32> { max_iters: 30, ..Default::default() };
     let dr = decay.solve_dense(&dc).unwrap();
     assert!(dr.status.is_success(), "{:?}", dr.status);
@@ -122,6 +153,28 @@ fn verify_mr(got: &HashMap<String, f64>) {
     for i in 0..3 {
         let r = decay.cells.ref_at(i);
         assert_eq!(g(&format!("cell{i}")), decay.cells[r].v.value as f64);
+    }
+    for i in 0..2 {
+        let part = &decay.parts[decay.parts.ref_at(i as u32)];
+        for (name, want) in [
+            ("pose_x", part.pose.translation.x as f64),
+            ("pose_z", part.pose.translation.z as f64),
+            ("pose_qy", part.pose.rotation.v.y as f64),
+            ("scaled_y", part.scaled.translation.y as f64),
+            ("scale", part.scaled.scale as f64),
+            ("dir_y", part.dir.unit.y as f64),
+            ("heading", part.heading.angle.value as f64),
+            ("mount_x", part.mount.at.translation.x as f64),
+            ("mount_gain", part.mount.gain.value as f64),
+            ("fine_x", fine[i].x),
+            ("fine_z", fine[i].z),
+        ] {
+            assert_eq!(g(&format!("part{i}_{name}")), want, "part{i}_{name}");
+        }
+        // The solve moved them: a mirror that never solved would agree too.
+        assert!((part.scaled.scale - part.gain).abs() < 1e-3, "scale {}", part.scaled.scale);
+        assert!((part.dir.unit.y - 0.8).abs() < 1e-3, "dir {:?}", part.dir.unit);
+        assert!((part.heading.angle.value - part.turn).abs() < 1e-3, "heading {}", part.heading.angle.value);
     }
 }
 

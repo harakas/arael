@@ -383,6 +383,54 @@ class CellRef:
         return "CellRef(%s)" % (self.raw if self.valid else "null")
 
 
+class MountRef:
+    """Typed handle into the collection that issued it -- the Python
+    spelling of Rust's `Ref<Mount>`. Default-constructed it is the null
+    sentinel."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw=0xFFFFFFFF):
+        self.raw = raw
+
+    @property
+    def valid(self):
+        return self.raw != 0xFFFFFFFF
+
+    def __eq__(self, o):
+        return isinstance(o, MountRef) and o.raw == self.raw
+
+    def __hash__(self):
+        return hash((MountRef, self.raw))
+
+    def __repr__(self):
+        return "MountRef(%s)" % (self.raw if self.valid else "null")
+
+
+class PartRef:
+    """Typed handle into the collection that issued it -- the Python
+    spelling of Rust's `Ref<Part>`. Default-constructed it is the null
+    sentinel."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw=0xFFFFFFFF):
+        self.raw = raw
+
+    @property
+    def valid(self):
+        return self.raw != 0xFFFFFFFF
+
+    def __eq__(self, o):
+        return isinstance(o, PartRef) and o.raw == self.raw
+
+    def __hash__(self):
+        return hash((PartRef, self.raw))
+
+    def __repr__(self):
+        return "PartRef(%s)" % (self.raw if self.valid else "null")
+
+
 class TieRef:
     """Typed handle into the collection that issued it -- the Python
     spelling of Rust's `Ref<Tie>`. Default-constructed it is the null
@@ -408,6 +456,8 @@ class TieRef:
 
 
 _Z2 = (0.0,) * 2
+_Z3 = (0.0,) * 3
+_Z4 = (0.0,) * 4
 
 
 _cell_rec = struct.Struct("=QdQdd")
@@ -482,6 +532,369 @@ class Cell:
     @w.setter
     def w(self, v):
         _f.decay_cell_set_w(self._p, v)
+
+
+_mount_rec = struct.Struct("=QdddddddQQdQ")
+_mount_slots = (ctypes.c_uint64 * 12)()
+
+
+class Mount:
+    """A `Mount` in its owner's storage, addressed by key rather than by
+    pointer: the pointer is re-resolved on every access, so growing the
+    collection cannot leave this wrapper dangling."""
+
+    __slots__ = ("_at", "_key")
+    param_count = 7
+
+    def __init__(self, at, key=None):
+        # Zero-argument callable returning a currently-valid pointer, and
+        # the key it resolves by (a MountRef or an index; None for a
+        # nested element).
+        self._at = at
+        self._key = key
+
+    @property
+    def _p(self):
+        return self._at()
+
+    @property
+    def ref(self):
+        """The MountRef this wrapper was looked up by (TypeError when it
+        was an index)."""
+        k = self._key
+        if isinstance(k, MountRef):
+            return k
+        raise TypeError("Mount addressed by index, not by ref")
+
+    @property
+    def index(self):
+        """The index this wrapper was looked up by (TypeError when it
+        was a MountRef)."""
+        k = self._key
+        if isinstance(k, int):
+            return k
+        raise TypeError("Mount addressed by ref, not by index")
+
+    @property
+    def at_translation(self):
+        return _f.decay_mount_at_translation(self._p)
+
+    @at_translation.setter
+    def at_translation(self, v):
+        _f.decay_mount_at_set_translation(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def at_rotation(self):
+        return _f.decay_mount_at_rotation(self._p)
+
+    @at_rotation.setter
+    def at_rotation(self, v):
+        _f.decay_mount_at_set_rotation(self._p, v if isinstance(v, _m.quaternf) else _m.quaternf(v))
+
+    @property
+    def at_optimize_translation(self):
+        return _f.decay_mount_at_optimize_translation(self._p)
+
+    @at_optimize_translation.setter
+    def at_optimize_translation(self, v):
+        _f.decay_mount_at_set_optimize_translation(self._p, v)
+
+    @property
+    def at_optimize_rotation(self):
+        return _f.decay_mount_at_optimize_rotation(self._p)
+
+    @at_optimize_rotation.setter
+    def at_optimize_rotation(self, v):
+        _f.decay_mount_at_set_optimize_rotation(self._p, v)
+
+    @property
+    def at(self):
+        """`at` as a live transform: `.translation`, `.rotation` and
+        the optimize flags read and write through, and it acts like a
+        transform (`at * x`, `at.inv() * y`, `a.at.inv() * b.at`)."""
+        return _tf.TransformParamView(self, "at", _tf.transform3f)
+
+    @property
+    def gain(self):
+        return _f.decay_mount_gain(self._p)
+
+    @gain.setter
+    def gain(self, v):
+        _f.decay_mount_set_gain(self._p, v)
+
+    @property
+    def gain_optimize(self):
+        return _f.decay_mount_gain_optimize(self._p)
+
+    @gain_optimize.setter
+    def gain_optimize(self, v):
+        _f.decay_mount_gain_set_optimize(self._p, bool(v))
+
+
+_part_rec = struct.Struct("=QdddddddQQddddddddQQQdddQdQdddddddQQddddddddddd")
+_part_slots = (ctypes.c_uint64 * 47)()
+
+
+class Part:
+    """A `Part` in its owner's storage, addressed by key rather than by
+    pointer: the pointer is re-resolved on every access, so growing the
+    collection cannot leave this wrapper dangling."""
+
+    __slots__ = ("_at", "_key")
+    param_count = 29
+
+    def __init__(self, at, key=None):
+        # Zero-argument callable returning a currently-valid pointer, and
+        # the key it resolves by (a PartRef or an index; None for a
+        # nested element).
+        self._at = at
+        self._key = key
+
+    @property
+    def _p(self):
+        return self._at()
+
+    @property
+    def ref(self):
+        """The PartRef this wrapper was looked up by (TypeError when it
+        was an index)."""
+        k = self._key
+        if isinstance(k, PartRef):
+            return k
+        raise TypeError("Part addressed by index, not by ref")
+
+    @property
+    def index(self):
+        """The index this wrapper was looked up by (TypeError when it
+        was a PartRef)."""
+        k = self._key
+        if isinstance(k, int):
+            return k
+        raise TypeError("Part addressed by ref, not by index")
+
+    @property
+    def pose_translation(self):
+        return _f.decay_part_pose_translation(self._p)
+
+    @pose_translation.setter
+    def pose_translation(self, v):
+        _f.decay_part_pose_set_translation(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def pose_rotation(self):
+        return _f.decay_part_pose_rotation(self._p)
+
+    @pose_rotation.setter
+    def pose_rotation(self, v):
+        _f.decay_part_pose_set_rotation(self._p, v if isinstance(v, _m.quaternf) else _m.quaternf(v))
+
+    @property
+    def pose_optimize_translation(self):
+        return _f.decay_part_pose_optimize_translation(self._p)
+
+    @pose_optimize_translation.setter
+    def pose_optimize_translation(self, v):
+        _f.decay_part_pose_set_optimize_translation(self._p, v)
+
+    @property
+    def pose_optimize_rotation(self):
+        return _f.decay_part_pose_optimize_rotation(self._p)
+
+    @pose_optimize_rotation.setter
+    def pose_optimize_rotation(self, v):
+        _f.decay_part_pose_set_optimize_rotation(self._p, v)
+
+    @property
+    def pose(self):
+        """`pose` as a live transform: `.translation`, `.rotation` and
+        the optimize flags read and write through, and it acts like a
+        transform (`pose * x`, `pose.inv() * y`, `a.pose.inv() * b.pose`)."""
+        return _tf.TransformParamView(self, "pose", _tf.transform3f)
+
+    @property
+    def scaled_translation(self):
+        return _f.decay_part_scaled_translation(self._p)
+
+    @scaled_translation.setter
+    def scaled_translation(self, v):
+        _f.decay_part_scaled_set_translation(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def scaled_rotation(self):
+        return _f.decay_part_scaled_rotation(self._p)
+
+    @scaled_rotation.setter
+    def scaled_rotation(self, v):
+        _f.decay_part_scaled_set_rotation(self._p, v if isinstance(v, _m.quaternf) else _m.quaternf(v))
+
+    @property
+    def scaled_scale(self):
+        return _f.decay_part_scaled_scale(self._p)
+
+    @scaled_scale.setter
+    def scaled_scale(self, v):
+        _f.decay_part_scaled_set_scale(self._p, v)
+
+    @property
+    def scaled_optimize_translation(self):
+        return _f.decay_part_scaled_optimize_translation(self._p)
+
+    @scaled_optimize_translation.setter
+    def scaled_optimize_translation(self, v):
+        _f.decay_part_scaled_set_optimize_translation(self._p, v)
+
+    @property
+    def scaled_optimize_rotation(self):
+        return _f.decay_part_scaled_optimize_rotation(self._p)
+
+    @scaled_optimize_rotation.setter
+    def scaled_optimize_rotation(self, v):
+        _f.decay_part_scaled_set_optimize_rotation(self._p, v)
+
+    @property
+    def scaled_optimize_scale(self):
+        return _f.decay_part_scaled_optimize_scale(self._p)
+
+    @scaled_optimize_scale.setter
+    def scaled_optimize_scale(self, v):
+        _f.decay_part_scaled_set_optimize_scale(self._p, v)
+
+    @property
+    def scaled(self):
+        """`scaled` as a live transform: `.translation`, `.rotation` and
+        the optimize flags read and write through, and it acts like a
+        transform (`scaled * x`, `scaled.inv() * y`, `a.scaled.inv() * b.scaled`)."""
+        return _tf.ScaledTransformParamView(self, "scaled", _tf.scaled_transform3f)
+
+    @property
+    def dir_unit(self):
+        return _f.decay_part_dir_unit(self._p)
+
+    @dir_unit.setter
+    def dir_unit(self, v):
+        _f.decay_part_dir_set_unit(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def dir_optimize(self):
+        return _f.decay_part_dir_optimize(self._p)
+
+    @dir_optimize.setter
+    def dir_optimize(self, v):
+        _f.decay_part_dir_set_optimize(self._p, v)
+
+    @property
+    def dir_unit_d0(self):
+        """Chart tangent basis (read-only)."""
+        return _f.decay_part_dir_unit_d0(self._p)
+
+    @property
+    def dir_unit_d1(self):
+        """Chart tangent basis (read-only)."""
+        return _f.decay_part_dir_unit_d1(self._p)
+
+    @property
+    def heading_angle(self):
+        return _f.decay_part_heading_angle(self._p)
+
+    @heading_angle.setter
+    def heading_angle(self, v):
+        _f.decay_part_heading_set_angle(self._p, v)
+
+    @property
+    def heading_angle_optimize(self):
+        return _f.decay_part_heading_angle_optimize(self._p)
+
+    @heading_angle_optimize.setter
+    def heading_angle_optimize(self, v):
+        _f.decay_part_heading_angle_set_optimize(self._p, bool(v))
+
+    @property
+    def heading_rotation_matrix(self):
+        """Rotation matrix at the current angle (read-only)."""
+        return _f.decay_part_heading_rotation_matrix(self._p)
+
+    @property
+    def mount(self):
+        return Mount(lambda: _f.decay_part_mount_ptr(self._p))
+
+    @property
+    def fine_translation(self):
+        return _f.decay_part_fine_translation(self._p)
+
+    @fine_translation.setter
+    def fine_translation(self, v):
+        _f.decay_part_fine_set_translation(self._p, v if isinstance(v, _m.vect3d) else _m.vect3d(v))
+
+    @property
+    def fine_rotation(self):
+        return _f.decay_part_fine_rotation(self._p)
+
+    @fine_rotation.setter
+    def fine_rotation(self, v):
+        _f.decay_part_fine_set_rotation(self._p, v if isinstance(v, _m.quaternd) else _m.quaternd(v))
+
+    @property
+    def fine_optimize_translation(self):
+        return _f.decay_part_fine_optimize_translation(self._p)
+
+    @fine_optimize_translation.setter
+    def fine_optimize_translation(self, v):
+        _f.decay_part_fine_set_optimize_translation(self._p, v)
+
+    @property
+    def fine_optimize_rotation(self):
+        return _f.decay_part_fine_optimize_rotation(self._p)
+
+    @fine_optimize_rotation.setter
+    def fine_optimize_rotation(self, v):
+        _f.decay_part_fine_set_optimize_rotation(self._p, v)
+
+    @property
+    def fine(self):
+        """`fine` as a live transform: `.translation`, `.rotation` and
+        the optimize flags read and write through, and it acts like a
+        transform (`fine * x`, `fine.inv() * y`, `a.fine.inv() * b.fine`)."""
+        return _tf.TransformParamView(self, "fine", _tf.transform3d)
+
+    @property
+    def arm(self):
+        return _f.decay_part_arm(self._p)
+
+    @arm.setter
+    def arm(self, v):
+        _f.decay_part_set_arm(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def at(self):
+        return _f.decay_part_at(self._p)
+
+    @at.setter
+    def at(self, v):
+        _f.decay_part_set_at(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def axis(self):
+        return _f.decay_part_axis(self._p)
+
+    @axis.setter
+    def axis(self, v):
+        _f.decay_part_set_axis(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
+
+    @property
+    def gain(self):
+        return _f.decay_part_gain(self._p)
+
+    @gain.setter
+    def gain(self, v):
+        _f.decay_part_set_gain(self._p, v)
+
+    @property
+    def turn(self):
+        return _f.decay_part_turn(self._p)
+
+    @turn.setter
+    def turn(self, v):
+        _f.decay_part_set_turn(self._p, v)
 
 
 _tie_rec = struct.Struct("=QQQddd")
@@ -617,12 +1030,16 @@ class Covariance:
         """The entity's marginal covariance block."""
         if isinstance(e, Cell):
             return (_shape_1)(_cov_query(self._h, _f.decay_cell_marginal_cov, e._p, 1))
+        if isinstance(e, Part):
+            return (lambda b: _shape_n(b, 29))(_cov_query(self._h, _f.decay_part_marginal_cov, e._p, 841))
         raise TypeError("no marginal for %r" % (e,))
 
     def conditional(self, e):
         """Conditional covariance (all other parameters fixed)."""
         if isinstance(e, Cell):
             return (_shape_1)(_cov_query(self._h, _f.decay_cell_conditional_cov, e._p, 1))
+        if isinstance(e, Part):
+            return (lambda b: _shape_n(b, 29))(_cov_query(self._h, _f.decay_part_conditional_cov, e._p, 841))
         raise TypeError("no conditional for %r" % (e,))
 
     def std_dev(self, e):
@@ -630,6 +1047,8 @@ class Covariance:
         TriDiagonal)."""
         if isinstance(e, Cell):
             return list(_cov_query(self._h, _f.decay_cell_std_dev, e._p, 1))
+        if isinstance(e, Part):
+            return list(_cov_query(self._h, _f.decay_part_std_dev, e._p, 29))
         raise TypeError("no std_dev for %r" % (e,))
     def _cross_cell_cell(self, a, b):
         buf = (ctypes.c_double * 1)()
@@ -639,11 +1058,41 @@ class Covariance:
                 rows, (_f.decay_cov_error(self._h) or b"").decode())
         return tuple(tuple(buf[r * 1 + c] for c in range(1))
                      for r in range(rows))
+    def _cross_cell_part(self, a, b):
+        buf = (ctypes.c_double * 29)()
+        rows = _f.decay_cell_part_cross_cov(self._h, a._p, b._p, buf, 29)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 29 + c] for c in range(29))
+                     for r in range(rows))
+    def _cross_part_cell(self, a, b):
+        buf = (ctypes.c_double * 29)()
+        rows = _f.decay_part_cell_cross_cov(self._h, a._p, b._p, buf, 29)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 1 + c] for c in range(1))
+                     for r in range(rows))
+    def _cross_part_part(self, a, b):
+        buf = (ctypes.c_double * 841)()
+        rows = _f.decay_part_part_cross_cov(self._h, a._p, b._p, buf, 841)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 29 + c] for c in range(29))
+                     for r in range(rows))
 
     def cross(self, a, b):
         """Row-major cross-covariance block between two entities."""
         if isinstance(a, Cell) and isinstance(b, Cell):
             return self._cross_cell_cell(a, b)
+        if isinstance(a, Cell) and isinstance(b, Part):
+            return self._cross_cell_part(a, b)
+        if isinstance(a, Part) and isinstance(b, Cell):
+            return self._cross_part_cell(a, b)
+        if isinstance(a, Part) and isinstance(b, Part):
+            return self._cross_part_part(a, b)
         raise TypeError("no cross-covariance for %r x %r" % (a, b))
 
 
@@ -997,6 +1446,698 @@ class DecayTiesVec:
         return _cols.column_finish(buf, "f", 2, n)
 
 
+class DecayPartsVec:
+    """View of `parts` (vec of Part); element wrappers re-resolve
+    their pointer by key on every access, so growing the collection
+    cannot leave them dangling. Mutating while iterating is undefined.
+
+    Construction and bulk edits cross the FFI once per call: push(**fields)
+    fills the new element's fields in the same call as the push;
+    push_many(**arrays) appends many; set_<field>(values) / get_<field>()
+    move one column of the whole collection."""
+
+    __slots__ = ("_p",)
+
+    def __init__(self, p):
+        self._p = p
+
+    def __len__(self):
+        return _f.decay_parts_len(self._p)
+
+    def reserve(self, additional):
+        _f.decay_parts_reserve(self._p, additional)
+
+    def __getitem__(self, i):
+        if isinstance(i, PartRef):
+            return Part(lambda r=i.raw: _f.decay_parts_get(self._p, r), i)
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(i)
+        return Part(lambda i=i: _f.decay_parts_at(self._p, i), i)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield Part(lambda i=i: _f.decay_parts_at(self._p, i), i)
+
+    def clear(self):
+        _f.decay_parts_clear(self._p)
+
+    def truncate(self, n):
+        _f.decay_parts_truncate(self._p, n)
+
+    def push(self, *, pose_translation=None, pose_rotation=None,
+                 pose_optimize_translation=None, pose_optimize_rotation=None,
+                 scaled_translation=None, scaled_rotation=None,
+                 scaled_scale=None, scaled_optimize_translation=None,
+                 scaled_optimize_rotation=None, scaled_optimize_scale=None,
+                 dir_unit=None, dir_optimize=None, heading_angle=None,
+                 heading_angle_optimize=None, fine_translation=None,
+                 fine_rotation=None, fine_optimize_translation=None,
+                 fine_optimize_rotation=None, arm=None, at=None, axis=None,
+                 gain=None, turn=None):
+        """Appends one element and returns it; each keyword sets that
+        field in the same call, an omitted one keeps the Rust default."""
+        m = 0
+        if pose_translation is None: pose_translation = _Z3
+        else:
+            m |= 1 << 0; pose_translation = tuple(pose_translation)
+            if len(pose_translation) != 3: pose_translation = _cols.flat(pose_translation, 3)
+        if pose_rotation is None: pose_rotation = _Z4
+        else:
+            m |= 1 << 1; pose_rotation = tuple(pose_rotation)
+            if len(pose_rotation) != 4: pose_rotation = _cols.flat(pose_rotation, 4)
+        if pose_optimize_translation is None: pose_optimize_translation = 0
+        else: m |= 1 << 2; pose_optimize_translation = 1 if pose_optimize_translation else 0
+        if pose_optimize_rotation is None: pose_optimize_rotation = 0
+        else: m |= 1 << 3; pose_optimize_rotation = 1 if pose_optimize_rotation else 0
+        if scaled_translation is None: scaled_translation = _Z3
+        else:
+            m |= 1 << 4; scaled_translation = tuple(scaled_translation)
+            if len(scaled_translation) != 3: scaled_translation = _cols.flat(scaled_translation, 3)
+        if scaled_rotation is None: scaled_rotation = _Z4
+        else:
+            m |= 1 << 5; scaled_rotation = tuple(scaled_rotation)
+            if len(scaled_rotation) != 4: scaled_rotation = _cols.flat(scaled_rotation, 4)
+        if scaled_scale is None: scaled_scale = 0.0
+        else: m |= 1 << 6
+        if scaled_optimize_translation is None: scaled_optimize_translation = 0
+        else: m |= 1 << 7; scaled_optimize_translation = 1 if scaled_optimize_translation else 0
+        if scaled_optimize_rotation is None: scaled_optimize_rotation = 0
+        else: m |= 1 << 8; scaled_optimize_rotation = 1 if scaled_optimize_rotation else 0
+        if scaled_optimize_scale is None: scaled_optimize_scale = 0
+        else: m |= 1 << 9; scaled_optimize_scale = 1 if scaled_optimize_scale else 0
+        if dir_unit is None: dir_unit = _Z3
+        else:
+            m |= 1 << 10; dir_unit = tuple(dir_unit)
+            if len(dir_unit) != 3: dir_unit = _cols.flat(dir_unit, 3)
+        if dir_optimize is None: dir_optimize = 0
+        else: m |= 1 << 11; dir_optimize = 1 if dir_optimize else 0
+        if heading_angle is None: heading_angle = 0.0
+        else: m |= 1 << 12
+        if heading_angle_optimize is None: heading_angle_optimize = 0
+        else: m |= 1 << 13; heading_angle_optimize = 1 if heading_angle_optimize else 0
+        if fine_translation is None: fine_translation = _Z3
+        else:
+            m |= 1 << 14; fine_translation = tuple(fine_translation)
+            if len(fine_translation) != 3: fine_translation = _cols.flat(fine_translation, 3)
+        if fine_rotation is None: fine_rotation = _Z4
+        else:
+            m |= 1 << 15; fine_rotation = tuple(fine_rotation)
+            if len(fine_rotation) != 4: fine_rotation = _cols.flat(fine_rotation, 4)
+        if fine_optimize_translation is None: fine_optimize_translation = 0
+        else: m |= 1 << 16; fine_optimize_translation = 1 if fine_optimize_translation else 0
+        if fine_optimize_rotation is None: fine_optimize_rotation = 0
+        else: m |= 1 << 17; fine_optimize_rotation = 1 if fine_optimize_rotation else 0
+        if arm is None: arm = _Z3
+        else:
+            m |= 1 << 18; arm = tuple(arm)
+            if len(arm) != 3: arm = _cols.flat(arm, 3)
+        if at is None: at = _Z3
+        else:
+            m |= 1 << 19; at = tuple(at)
+            if len(at) != 3: at = _cols.flat(at, 3)
+        if axis is None: axis = _Z3
+        else:
+            m |= 1 << 20; axis = tuple(axis)
+            if len(axis) != 3: axis = _cols.flat(axis, 3)
+        if gain is None: gain = 0.0
+        else: m |= 1 << 21
+        if turn is None: turn = 0.0
+        else: m |= 1 << 22
+        _part_rec.pack_into(_part_slots, 0,
+            m, *pose_translation, *pose_rotation, pose_optimize_translation,
+            pose_optimize_rotation, *scaled_translation, *scaled_rotation,
+            scaled_scale, scaled_optimize_translation,
+            scaled_optimize_rotation, scaled_optimize_scale, *dir_unit,
+            dir_optimize, heading_angle, heading_angle_optimize,
+            *fine_translation, *fine_rotation, fine_optimize_translation,
+            fine_optimize_rotation, *arm, *at, *axis, gain, turn)
+        r = PartRef(_f.decay_parts_push_n(self._p, _part_slots, 1))
+        return Part(lambda k=r.raw: _f.decay_parts_get(self._p, k), r)
+
+    def pop(self):
+        """Drops the last element; False when already empty."""
+        return _f.decay_parts_pop(self._p)
+
+    def push_many(self, n=None, *, pose_translation=None, pose_rotation=None,
+                  pose_optimize_translation=None,
+                  pose_optimize_rotation=None, scaled_translation=None,
+                  scaled_rotation=None, scaled_scale=None,
+                  scaled_optimize_translation=None,
+                  scaled_optimize_rotation=None, scaled_optimize_scale=None,
+                  dir_unit=None, dir_optimize=None, heading_angle=None,
+                  heading_angle_optimize=None, fine_translation=None,
+                  fine_rotation=None, fine_optimize_translation=None,
+                  fine_optimize_rotation=None, arm=None, at=None, axis=None,
+                  gain=None, turn=None):
+        """Appends `n` elements in one call. Each keyword is one value
+        for all of them or a sequence with one per element (a numpy
+        array of the matching dtype is read in place); `n` may be
+        omitted when some keyword is a sequence. Returns the index of
+        the first new element."""
+        n = _cols.count(n, (("pose_translation", pose_translation),
+                        ("pose_rotation", pose_rotation),
+                        ("pose_optimize_translation", pose_optimize_translation),
+                        ("pose_optimize_rotation", pose_optimize_rotation),
+                        ("scaled_translation", scaled_translation),
+                        ("scaled_rotation", scaled_rotation),
+                        ("scaled_scale", scaled_scale),
+                        ("scaled_optimize_translation", scaled_optimize_translation),
+                        ("scaled_optimize_rotation", scaled_optimize_rotation),
+                        ("scaled_optimize_scale", scaled_optimize_scale),
+                        ("dir_unit", dir_unit),
+                        ("dir_optimize", dir_optimize),
+                        ("heading_angle", heading_angle),
+                        ("heading_angle_optimize", heading_angle_optimize),
+                        ("fine_translation", fine_translation),
+                        ("fine_rotation", fine_rotation),
+                        ("fine_optimize_translation", fine_optimize_translation),
+                        ("fine_optimize_rotation", fine_optimize_rotation),
+                        ("arm", arm), ("at", at), ("axis", axis),
+                        ("gain", gain), ("turn", turn)))
+        i0 = len(self)
+        _f.decay_parts_push_n(self._p, None, n)
+        if pose_translation is not None:
+            self._set_pose_translation(i0, n, pose_translation)
+        if pose_rotation is not None:
+            self._set_pose_rotation(i0, n, pose_rotation)
+        if pose_optimize_translation is not None:
+            self._set_pose_optimize_translation(i0, n, pose_optimize_translation)
+        if pose_optimize_rotation is not None:
+            self._set_pose_optimize_rotation(i0, n, pose_optimize_rotation)
+        if scaled_translation is not None:
+            self._set_scaled_translation(i0, n, scaled_translation)
+        if scaled_rotation is not None:
+            self._set_scaled_rotation(i0, n, scaled_rotation)
+        if scaled_scale is not None:
+            self._set_scaled_scale(i0, n, scaled_scale)
+        if scaled_optimize_translation is not None:
+            self._set_scaled_optimize_translation(i0, n, scaled_optimize_translation)
+        if scaled_optimize_rotation is not None:
+            self._set_scaled_optimize_rotation(i0, n, scaled_optimize_rotation)
+        if scaled_optimize_scale is not None:
+            self._set_scaled_optimize_scale(i0, n, scaled_optimize_scale)
+        if dir_unit is not None:
+            self._set_dir_unit(i0, n, dir_unit)
+        if dir_optimize is not None:
+            self._set_dir_optimize(i0, n, dir_optimize)
+        if heading_angle is not None:
+            self._set_heading_angle(i0, n, heading_angle)
+        if heading_angle_optimize is not None:
+            self._set_heading_angle_optimize(i0, n, heading_angle_optimize)
+        if fine_translation is not None:
+            self._set_fine_translation(i0, n, fine_translation)
+        if fine_rotation is not None:
+            self._set_fine_rotation(i0, n, fine_rotation)
+        if fine_optimize_translation is not None:
+            self._set_fine_optimize_translation(i0, n, fine_optimize_translation)
+        if fine_optimize_rotation is not None:
+            self._set_fine_optimize_rotation(i0, n, fine_optimize_rotation)
+        if arm is not None:
+            self._set_arm(i0, n, arm)
+        if at is not None:
+            self._set_at(i0, n, at)
+        if axis is not None:
+            self._set_axis(i0, n, axis)
+        if gain is not None:
+            self._set_gain(i0, n, gain)
+        if turn is not None:
+            self._set_turn(i0, n, turn)
+        return i0
+
+    def _set_pose_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "pose_translation")
+        if not _f.decay_parts_set_pose_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("pose_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_pose_translation(self, v):
+        """Sets `pose_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pose_translation(0, len(self), v)
+
+    def get_pose_translation(self):
+        """`pose_translation` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_pose_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_pose_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 4, n, "pose_rotation")
+        if not _f.decay_parts_set_pose_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("pose_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_pose_rotation(self, v):
+        """Sets `pose_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pose_rotation(0, len(self), v)
+
+    def get_pose_rotation(self):
+        """`pose_rotation` of every element in one call, as an (n, 4) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 4, n)
+        _f.decay_parts_get_pose_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 4, n)
+
+    def _set_pose_optimize_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "pose_optimize_translation")
+        if not _f.decay_parts_set_pose_optimize_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("pose_optimize_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_pose_optimize_translation(self, v):
+        """Sets `pose_optimize_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pose_optimize_translation(0, len(self), v)
+
+    def get_pose_optimize_translation(self):
+        """`pose_optimize_translation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_pose_optimize_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_pose_optimize_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "pose_optimize_rotation")
+        if not _f.decay_parts_set_pose_optimize_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("pose_optimize_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_pose_optimize_rotation(self, v):
+        """Sets `pose_optimize_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pose_optimize_rotation(0, len(self), v)
+
+    def get_pose_optimize_rotation(self):
+        """`pose_optimize_rotation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_pose_optimize_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_scaled_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "scaled_translation")
+        if not _f.decay_parts_set_scaled_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_translation(self, v):
+        """Sets `scaled_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_translation(0, len(self), v)
+
+    def get_scaled_translation(self):
+        """`scaled_translation` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_scaled_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_scaled_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 4, n, "scaled_rotation")
+        if not _f.decay_parts_set_scaled_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_rotation(self, v):
+        """Sets `scaled_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_rotation(0, len(self), v)
+
+    def get_scaled_rotation(self):
+        """`scaled_rotation` of every element in one call, as an (n, 4) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 4, n)
+        _f.decay_parts_get_scaled_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 4, n)
+
+    def _set_scaled_scale(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 1, n, "scaled_scale")
+        if not _f.decay_parts_set_scaled_scale_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_scale: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_scale(self, v):
+        """Sets `scaled_scale` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_scale(0, len(self), v)
+
+    def get_scaled_scale(self):
+        """`scaled_scale` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 1, n)
+        _f.decay_parts_get_scaled_scale_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 1, n)
+
+    def _set_scaled_optimize_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "scaled_optimize_translation")
+        if not _f.decay_parts_set_scaled_optimize_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_optimize_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_optimize_translation(self, v):
+        """Sets `scaled_optimize_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_optimize_translation(0, len(self), v)
+
+    def get_scaled_optimize_translation(self):
+        """`scaled_optimize_translation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_scaled_optimize_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_scaled_optimize_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "scaled_optimize_rotation")
+        if not _f.decay_parts_set_scaled_optimize_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_optimize_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_optimize_rotation(self, v):
+        """Sets `scaled_optimize_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_optimize_rotation(0, len(self), v)
+
+    def get_scaled_optimize_rotation(self):
+        """`scaled_optimize_rotation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_scaled_optimize_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_scaled_optimize_scale(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "scaled_optimize_scale")
+        if not _f.decay_parts_set_scaled_optimize_scale_n(self._p, start, ptr, n, stride):
+            raise IndexError("scaled_optimize_scale: %d + %d exceeds the collection" % (start, n))
+
+    def set_scaled_optimize_scale(self, v):
+        """Sets `scaled_optimize_scale` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_scaled_optimize_scale(0, len(self), v)
+
+    def get_scaled_optimize_scale(self):
+        """`scaled_optimize_scale` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_scaled_optimize_scale_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_dir_unit(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "dir_unit")
+        if not _f.decay_parts_set_dir_unit_n(self._p, start, ptr, n, stride):
+            raise IndexError("dir_unit: %d + %d exceeds the collection" % (start, n))
+
+    def set_dir_unit(self, v):
+        """Sets `dir_unit` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_dir_unit(0, len(self), v)
+
+    def get_dir_unit(self):
+        """`dir_unit` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_dir_unit_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_dir_optimize(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "dir_optimize")
+        if not _f.decay_parts_set_dir_optimize_n(self._p, start, ptr, n, stride):
+            raise IndexError("dir_optimize: %d + %d exceeds the collection" % (start, n))
+
+    def set_dir_optimize(self, v):
+        """Sets `dir_optimize` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_dir_optimize(0, len(self), v)
+
+    def get_dir_optimize(self):
+        """`dir_optimize` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_dir_optimize_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_heading_angle(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 1, n, "heading_angle")
+        if not _f.decay_parts_set_heading_angle_n(self._p, start, ptr, n, stride):
+            raise IndexError("heading_angle: %d + %d exceeds the collection" % (start, n))
+
+    def set_heading_angle(self, v):
+        """Sets `heading_angle` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_heading_angle(0, len(self), v)
+
+    def get_heading_angle(self):
+        """`heading_angle` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 1, n)
+        _f.decay_parts_get_heading_angle_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 1, n)
+
+    def _set_heading_angle_optimize(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "heading_angle_optimize")
+        if not _f.decay_parts_set_heading_angle_optimize_n(self._p, start, ptr, n, stride):
+            raise IndexError("heading_angle_optimize: %d + %d exceeds the collection" % (start, n))
+
+    def set_heading_angle_optimize(self, v):
+        """Sets `heading_angle_optimize` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_heading_angle_optimize(0, len(self), v)
+
+    def get_heading_angle_optimize(self):
+        """`heading_angle_optimize` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_heading_angle_optimize_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_fine_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 3, n, "fine_translation")
+        if not _f.decay_parts_set_fine_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("fine_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_fine_translation(self, v):
+        """Sets `fine_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_fine_translation(0, len(self), v)
+
+    def get_fine_translation(self):
+        """`fine_translation` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 3, n)
+        _f.decay_parts_get_fine_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 3, n)
+
+    def _set_fine_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 4, n, "fine_rotation")
+        if not _f.decay_parts_set_fine_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("fine_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_fine_rotation(self, v):
+        """Sets `fine_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_fine_rotation(0, len(self), v)
+
+    def get_fine_rotation(self):
+        """`fine_rotation` of every element in one call, as an (n, 4) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 4, n)
+        _f.decay_parts_get_fine_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 4, n)
+
+    def _set_fine_optimize_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "fine_optimize_translation")
+        if not _f.decay_parts_set_fine_optimize_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("fine_optimize_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_fine_optimize_translation(self, v):
+        """Sets `fine_optimize_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_fine_optimize_translation(0, len(self), v)
+
+    def get_fine_optimize_translation(self):
+        """`fine_optimize_translation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_fine_optimize_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_fine_optimize_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "fine_optimize_rotation")
+        if not _f.decay_parts_set_fine_optimize_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("fine_optimize_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_fine_optimize_rotation(self, v):
+        """Sets `fine_optimize_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_fine_optimize_rotation(0, len(self), v)
+
+    def get_fine_optimize_rotation(self):
+        """`fine_optimize_rotation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_parts_get_fine_optimize_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_arm(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "arm")
+        if not _f.decay_parts_set_arm_n(self._p, start, ptr, n, stride):
+            raise IndexError("arm: %d + %d exceeds the collection" % (start, n))
+
+    def set_arm(self, v):
+        """Sets `arm` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_arm(0, len(self), v)
+
+    def get_arm(self):
+        """`arm` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_arm_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_at(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "at")
+        if not _f.decay_parts_set_at_n(self._p, start, ptr, n, stride):
+            raise IndexError("at: %d + %d exceeds the collection" % (start, n))
+
+    def set_at(self, v):
+        """Sets `at` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_at(0, len(self), v)
+
+    def get_at(self):
+        """`at` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_at_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_axis(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "axis")
+        if not _f.decay_parts_set_axis_n(self._p, start, ptr, n, stride):
+            raise IndexError("axis: %d + %d exceeds the collection" % (start, n))
+
+    def set_axis(self, v):
+        """Sets `axis` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_axis(0, len(self), v)
+
+    def get_axis(self):
+        """`axis` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_parts_get_axis_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def _set_gain(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 1, n, "gain")
+        if not _f.decay_parts_set_gain_n(self._p, start, ptr, n, stride):
+            raise IndexError("gain: %d + %d exceeds the collection" % (start, n))
+
+    def set_gain(self, v):
+        """Sets `gain` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_gain(0, len(self), v)
+
+    def get_gain(self):
+        """`gain` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 1, n)
+        _f.decay_parts_get_gain_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 1, n)
+
+    def _set_turn(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 1, n, "turn")
+        if not _f.decay_parts_set_turn_n(self._p, start, ptr, n, stride):
+            raise IndexError("turn: %d + %d exceeds the collection" % (start, n))
+
+    def set_turn(self, v):
+        """Sets `turn` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_turn(0, len(self), v)
+
+    def get_turn(self):
+        """`turn` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 1, n)
+        _f.decay_parts_get_turn_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 1, n)
+
+    def get(self, r):
+        r = r if isinstance(r, PartRef) else PartRef(int(r))
+        return Part(lambda k=r.raw: _f.decay_parts_get(self._p, k), r)
+
+    def __contains__(self, r):
+        return _f.decay_parts_contains(self._p, _raw(r))
+
+    def try_get(self, r):
+        """The element, or None for a stale or foreign ref."""
+        r = r if isinstance(r, PartRef) else PartRef(int(r))
+        p = _f.decay_parts_try_get(self._p, r.raw)
+        return Part(lambda k=r.raw: _f.decay_parts_get(self._p, k), r) if p else None
+
+    def ref_at(self, i):
+        return PartRef(_f.decay_parts_ref_at(self._p, i))
+
+    def first_ref(self):
+        """Ref of the first element; null when empty."""
+        return PartRef(_f.decay_parts_first_ref(self._p))
+
+    def last_ref(self):
+        """Ref of the last element; null when empty."""
+        return PartRef(_f.decay_parts_last_ref(self._p))
+
+    def get_refs(self):
+        """The ref of every element in one call, as a uint32 array of
+        raw handles in index order (numpy when importable, else a ctypes
+        array) -- what the ref keywords of push_many take."""
+        n = len(self)
+        buf, ptr, _stride = _cols.column_out("I", 1, n)
+        _f.decay_parts_get_refs_n(self._p, 0, ptr, n)
+        return _cols.column_finish(buf, "I", 1, n)
+
+
 class Decay:
     """The model. Owns the underlying Rust instance; free() (or GC)
     releases it. One model, one thread."""
@@ -1089,4 +2230,8 @@ class Decay:
     @property
     def ties(self):
         return DecayTiesVec(self._p)
+
+    @property
+    def parts(self):
+        return DecayPartsVec(self._p)
 

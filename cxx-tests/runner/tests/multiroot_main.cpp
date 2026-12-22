@@ -42,6 +42,35 @@ int main() {
     p("tie_b_is_cell2", tb.raw == decay.cells().ref_at(2).raw ? 1.0 : 0.0);
     p("tie_at_x", double(tie.at().x));
     p("tie_at_y", double(tie.at().y));
+    // The built-in components at the root's f32, and `fine` at its own f64:
+    // set by element, by view and by column.
+    using namespace arael;
+    const quaternf q{0.6f, {0.0f, 0.8f, 0.0f}};
+    for (int i = 0; i < 2; i++) {
+        auto part = decay.parts().push();
+        part.set_arm({0.5f, -0.25f, 1.0f});
+        part.set_at({1.1f + float(i), 2.2f, 3.3f});
+        part.set_axis({0.6f, 0.8f, 0.0f});
+        part.set_gain(1.7f + float(i));
+        part.set_turn(0.3f + float(i));
+        part.set_pose_rotation(q);
+        part.set_pose_optimize_rotation(false);
+        part.scaled().set_rotation(q);
+        part.scaled().set_optimize_rotation(false);
+        part.set_dir_unit({1.0f, 0.0f, 0.0f});
+        part.mount().set_at_rotation(q);
+        part.mount().set_at_optimize_rotation(false);
+        part.fine().set_optimize_translation(false);
+        part.fine().set_optimize_rotation(false);
+    }
+    const vect3f from[2] = {{0.1f, 0.2f, 0.3f}, {0.4f, 0.5f, 0.6f}};
+    const vect3d fine[2] = {{1.0 / 3.0, 0.1, 1e-12}, {2.0 / 3.0, 0.2, 2e-12}};
+    const float scale[2] = {1.25f, 1.5f};
+    p("part_columns_set", decay.parts().set_pose_translation(0, from, 2)
+        && decay.parts().set_fine_translation(0, fine, 2)
+        && decay.parts().set_scaled_scale(0, scale, 2) ? 1.0 : 0.0);
+    p("part_from", double(decay.parts()[1].pose_translation().y));
+
     cxx_mr::decay::LmConfig dc;
     dc.max_iters = 30;
     auto dr = decay.solve_dense(dc).value();
@@ -51,6 +80,29 @@ int main() {
         char name[16];
         std::snprintf(name, sizeof name, "cell%d", i);
         p(name, double(decay.cells()[uint32_t(i)].v()));
+    }
+    vect3f poses[2];
+    vect3d fines[2];
+    decay.parts().get_pose_translation(0, poses, 2);
+    decay.parts().get_fine_translation(0, fines, 2);
+    for (int i = 0; i < 2; i++) {
+        auto part = decay.parts()[uint32_t(i)];
+        auto pv = [i](const char* n, double v) {
+            char name[32];
+            std::snprintf(name, sizeof name, "part%d_%s", i, n);
+            p(name, v);
+        };
+        pv("pose_x", double(poses[i].x));
+        pv("pose_z", double(part.pose().translation().z));
+        pv("pose_qy", double(part.pose_rotation().v.y));
+        pv("scaled_y", double(part.scaled_translation().y));
+        pv("scale", double(part.scaled_scale()));
+        pv("dir_y", double(part.dir_unit().y));
+        pv("heading", double(part.heading_angle()));
+        pv("mount_x", double(part.mount().at_translation().x));
+        pv("mount_gain", double(part.mount().gain()));
+        pv("fine_x", part.fine_translation().x);
+        pv("fine_z", fines[i].z);
     }
     return 0;
 }

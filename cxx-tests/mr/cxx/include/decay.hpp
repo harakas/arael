@@ -116,6 +116,20 @@ struct CellRef {
     bool valid() const { return raw != UINT32_MAX; }
 };
 /// Typed handle into the collection that issued it -- the C++
+/// spelling of Rust's `Ref<Mount>`. Default-constructed it is the
+/// null sentinel (same as Rust `Ref::default()`).
+struct MountRef {
+    uint32_t raw = UINT32_MAX;
+    bool valid() const { return raw != UINT32_MAX; }
+};
+/// Typed handle into the collection that issued it -- the C++
+/// spelling of Rust's `Ref<Part>`. Default-constructed it is the
+/// null sentinel (same as Rust `Ref::default()`).
+struct PartRef {
+    uint32_t raw = UINT32_MAX;
+    bool valid() const { return raw != UINT32_MAX; }
+};
+/// Typed handle into the collection that issued it -- the C++
 /// spelling of Rust's `Ref<Tie>`. Default-constructed it is the
 /// null sentinel (same as Rust `Ref::default()`).
 struct TieRef {
@@ -126,6 +140,8 @@ struct TieRef {
 namespace ffi {
 struct Decay;
 struct Cell;
+struct Mount;
+struct Part;
 struct Tie;
 
 extern "C" {
@@ -137,6 +153,68 @@ float decay_cell_t(const Cell*);
 void decay_cell_set_t(Cell*, float);
 float decay_cell_w(const Cell*);
 void decay_cell_set_w(Cell*, float);
+vect3f decay_mount_at_translation(const Mount*);
+void decay_mount_at_set_translation(Mount*, vect3f);
+quaternf decay_mount_at_rotation(const Mount*);
+void decay_mount_at_set_rotation(Mount*, quaternf);
+bool decay_mount_at_optimize_translation(const Mount*);
+void decay_mount_at_set_optimize_translation(Mount*, bool);
+bool decay_mount_at_optimize_rotation(const Mount*);
+void decay_mount_at_set_optimize_rotation(Mount*, bool);
+float decay_mount_gain(const Mount*);
+void decay_mount_set_gain(Mount*, float);
+bool decay_mount_gain_optimize(const Mount*);
+void decay_mount_gain_set_optimize(Mount*, bool);
+vect3f decay_part_pose_translation(const Part*);
+void decay_part_pose_set_translation(Part*, vect3f);
+quaternf decay_part_pose_rotation(const Part*);
+void decay_part_pose_set_rotation(Part*, quaternf);
+bool decay_part_pose_optimize_translation(const Part*);
+void decay_part_pose_set_optimize_translation(Part*, bool);
+bool decay_part_pose_optimize_rotation(const Part*);
+void decay_part_pose_set_optimize_rotation(Part*, bool);
+vect3f decay_part_scaled_translation(const Part*);
+void decay_part_scaled_set_translation(Part*, vect3f);
+quaternf decay_part_scaled_rotation(const Part*);
+void decay_part_scaled_set_rotation(Part*, quaternf);
+float decay_part_scaled_scale(const Part*);
+void decay_part_scaled_set_scale(Part*, float);
+bool decay_part_scaled_optimize_translation(const Part*);
+void decay_part_scaled_set_optimize_translation(Part*, bool);
+bool decay_part_scaled_optimize_rotation(const Part*);
+void decay_part_scaled_set_optimize_rotation(Part*, bool);
+bool decay_part_scaled_optimize_scale(const Part*);
+void decay_part_scaled_set_optimize_scale(Part*, bool);
+vect3f decay_part_dir_unit(const Part*);
+void decay_part_dir_set_unit(Part*, vect3f);
+bool decay_part_dir_optimize(const Part*);
+void decay_part_dir_set_optimize(Part*, bool);
+vect3f decay_part_dir_unit_d0(const Part*);
+vect3f decay_part_dir_unit_d1(const Part*);
+float decay_part_heading_angle(const Part*);
+void decay_part_heading_set_angle(Part*, float);
+bool decay_part_heading_angle_optimize(const Part*);
+void decay_part_heading_angle_set_optimize(Part*, bool);
+matrix2f decay_part_heading_rotation_matrix(const Part*);
+Mount* decay_part_mount_ptr(Part*);
+vect3d decay_part_fine_translation(const Part*);
+void decay_part_fine_set_translation(Part*, vect3d);
+quaternd decay_part_fine_rotation(const Part*);
+void decay_part_fine_set_rotation(Part*, quaternd);
+bool decay_part_fine_optimize_translation(const Part*);
+void decay_part_fine_set_optimize_translation(Part*, bool);
+bool decay_part_fine_optimize_rotation(const Part*);
+void decay_part_fine_set_optimize_rotation(Part*, bool);
+vect3f decay_part_arm(const Part*);
+void decay_part_set_arm(Part*, vect3f);
+vect3f decay_part_at(const Part*);
+void decay_part_set_at(Part*, vect3f);
+vect3f decay_part_axis(const Part*);
+void decay_part_set_axis(Part*, vect3f);
+float decay_part_gain(const Part*);
+void decay_part_set_gain(Part*, float);
+float decay_part_turn(const Part*);
+void decay_part_set_turn(Part*, float);
 uint32_t decay_tie_a(const Tie*);
 void decay_tie_set_a(Tie*, uint32_t);
 uint32_t decay_tie_b(const Tie*);
@@ -154,7 +232,13 @@ void decay_cov_free(DecayCov*);
 int32_t decay_cell_marginal_cov(DecayCov*, const Cell*, double*, uint32_t);
 int32_t decay_cell_conditional_cov(DecayCov*, const Cell*, double*, uint32_t);
 int32_t decay_cell_std_dev(DecayCov*, const Cell*, double*, uint32_t);
+int32_t decay_part_marginal_cov(DecayCov*, const Part*, double*, uint32_t);
+int32_t decay_part_conditional_cov(DecayCov*, const Part*, double*, uint32_t);
+int32_t decay_part_std_dev(DecayCov*, const Part*, double*, uint32_t);
 int32_t decay_cell_cell_cross_cov(DecayCov*, const Cell*, const Cell*, double*, uint32_t);
+int32_t decay_cell_part_cross_cov(DecayCov*, const Cell*, const Part*, double*, uint32_t);
+int32_t decay_part_cell_cross_cov(DecayCov*, const Part*, const Cell*, double*, uint32_t);
+int32_t decay_part_part_cross_cov(DecayCov*, const Part*, const Part*, double*, uint32_t);
 uint32_t decay_cells_len(const Decay*);
 void decay_cells_reserve(Decay*, uint32_t);
 Cell* decay_cells_push(Decay*);
@@ -194,6 +278,67 @@ bool decay_ties_set_d_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
 bool decay_ties_get_d_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
 bool decay_ties_set_at_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
 bool decay_ties_get_at_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+uint32_t decay_parts_len(const Decay*);
+void decay_parts_reserve(Decay*, uint32_t);
+Part* decay_parts_push(Decay*);
+Part* decay_parts_at(Decay*, uint32_t);
+bool decay_parts_pop(Decay*);
+void decay_parts_clear(Decay*);
+void decay_parts_truncate(Decay*, uint32_t);
+uint32_t decay_parts_ref_at(const Decay*, uint32_t);
+uint32_t decay_parts_first_ref(const Decay*);
+uint32_t decay_parts_last_ref(const Decay*);
+Part* decay_parts_get(Decay*, uint32_t);
+bool decay_parts_contains(const Decay*, uint32_t);
+Part* decay_parts_try_get(Decay*, uint32_t);
+uint32_t decay_parts_push_n(Decay*, const uint64_t*, uint32_t);
+bool decay_parts_set_pose_translation_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_pose_translation_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_pose_rotation_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_pose_rotation_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_pose_optimize_translation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_pose_optimize_translation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_pose_optimize_rotation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_pose_optimize_rotation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_scaled_translation_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_scaled_translation_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_scaled_rotation_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_scaled_rotation_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_scaled_scale_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_scaled_scale_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_scaled_optimize_translation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_scaled_optimize_translation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_scaled_optimize_rotation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_scaled_optimize_rotation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_scaled_optimize_scale_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_scaled_optimize_scale_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_dir_unit_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_dir_unit_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_dir_optimize_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_dir_optimize_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_heading_angle_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_heading_angle_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_heading_angle_optimize_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_heading_angle_optimize_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_fine_translation_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_parts_get_fine_translation_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_parts_set_fine_rotation_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_parts_get_fine_rotation_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_parts_set_fine_optimize_translation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_fine_optimize_translation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_fine_optimize_rotation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_parts_get_fine_optimize_rotation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_parts_set_arm_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_arm_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_at_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_at_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_axis_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_axis_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_gain_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_gain_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_set_turn_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_parts_get_turn_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_parts_get_refs_n(const Decay*, uint32_t, uint32_t*, uint32_t);
 double decay_cost(Decay*);
 int32_t decay_solve_band(Decay*, uint32_t, const LmConfig*, LmResultT<float>*);
 void decay_lm_config(uint32_t, LmConfig*);
@@ -459,6 +604,118 @@ private:
     ffi::Cell* h_;
 };
 
+/// A `Mount` in its owner's storage; a thin pointer wrapper (validity
+/// follows the storage -- see the owning container).
+class Mount {
+public:
+    /// Optimized parameters this entity contributes to the solve.
+    static constexpr uint32_t param_count = 7;
+    Mount() : h_(nullptr) {}
+    explicit Mount(ffi::Mount* p) : h_(p) {}
+    /// False when default-constructed (e.g. inside an empty option).
+    bool valid() const { return h_ != nullptr; }
+    /// The underlying C pointer -- the relaxed escape hatch.
+    ffi::Mount* raw() const { return h_; }
+    vect3f at_translation() const { return ffi::decay_mount_at_translation(h_); }
+    void set_at_translation(vect3f v) { ffi::decay_mount_at_set_translation(h_, v); }
+    quaternf at_rotation() const { return ffi::decay_mount_at_rotation(h_); }
+    void set_at_rotation(quaternf v) { ffi::decay_mount_at_set_rotation(h_, v); }
+    bool at_optimize_translation() const { return ffi::decay_mount_at_optimize_translation(h_); }
+    void set_at_optimize_translation(bool v) { ffi::decay_mount_at_set_optimize_translation(h_, v); }
+    bool at_optimize_rotation() const { return ffi::decay_mount_at_optimize_rotation(h_); }
+    void set_at_optimize_rotation(bool v) { ffi::decay_mount_at_set_optimize_rotation(h_, v); }
+    /// `at` as a live transform: `at().translation()`, `at().set_rotation(q)`, `at() * x`, `at().inv()`.
+    arael::TransformParamView<ffi::Mount, float> at() const {
+        return {h_, ffi::decay_mount_at_translation, ffi::decay_mount_at_set_translation, ffi::decay_mount_at_rotation, ffi::decay_mount_at_set_rotation, ffi::decay_mount_at_optimize_translation, ffi::decay_mount_at_set_optimize_translation, ffi::decay_mount_at_optimize_rotation, ffi::decay_mount_at_set_optimize_rotation};
+    }
+    float gain() const { return ffi::decay_mount_gain(h_); }
+    void set_gain(float v) { ffi::decay_mount_set_gain(h_, v); }
+    bool gain_optimize() const { return ffi::decay_mount_gain_optimize(h_); }
+    void set_gain_optimize(bool v) { ffi::decay_mount_gain_set_optimize(h_, v); }
+private:
+    ffi::Mount* h_;
+};
+
+/// A `Part` in its owner's storage; a thin pointer wrapper (validity
+/// follows the storage -- see the owning container).
+class Part {
+public:
+    /// Optimized parameters this entity contributes to the solve.
+    static constexpr uint32_t param_count = 29;
+    Part() : h_(nullptr) {}
+    explicit Part(ffi::Part* p) : h_(p) {}
+    /// False when default-constructed (e.g. inside an empty option).
+    bool valid() const { return h_ != nullptr; }
+    /// The underlying C pointer -- the relaxed escape hatch.
+    ffi::Part* raw() const { return h_; }
+    vect3f pose_translation() const { return ffi::decay_part_pose_translation(h_); }
+    void set_pose_translation(vect3f v) { ffi::decay_part_pose_set_translation(h_, v); }
+    quaternf pose_rotation() const { return ffi::decay_part_pose_rotation(h_); }
+    void set_pose_rotation(quaternf v) { ffi::decay_part_pose_set_rotation(h_, v); }
+    bool pose_optimize_translation() const { return ffi::decay_part_pose_optimize_translation(h_); }
+    void set_pose_optimize_translation(bool v) { ffi::decay_part_pose_set_optimize_translation(h_, v); }
+    bool pose_optimize_rotation() const { return ffi::decay_part_pose_optimize_rotation(h_); }
+    void set_pose_optimize_rotation(bool v) { ffi::decay_part_pose_set_optimize_rotation(h_, v); }
+    /// `pose` as a live transform: `pose().translation()`, `pose().set_rotation(q)`, `pose() * x`, `pose().inv()`.
+    arael::TransformParamView<ffi::Part, float> pose() const {
+        return {h_, ffi::decay_part_pose_translation, ffi::decay_part_pose_set_translation, ffi::decay_part_pose_rotation, ffi::decay_part_pose_set_rotation, ffi::decay_part_pose_optimize_translation, ffi::decay_part_pose_set_optimize_translation, ffi::decay_part_pose_optimize_rotation, ffi::decay_part_pose_set_optimize_rotation};
+    }
+    vect3f scaled_translation() const { return ffi::decay_part_scaled_translation(h_); }
+    void set_scaled_translation(vect3f v) { ffi::decay_part_scaled_set_translation(h_, v); }
+    quaternf scaled_rotation() const { return ffi::decay_part_scaled_rotation(h_); }
+    void set_scaled_rotation(quaternf v) { ffi::decay_part_scaled_set_rotation(h_, v); }
+    float scaled_scale() const { return ffi::decay_part_scaled_scale(h_); }
+    void set_scaled_scale(float v) { ffi::decay_part_scaled_set_scale(h_, v); }
+    bool scaled_optimize_translation() const { return ffi::decay_part_scaled_optimize_translation(h_); }
+    void set_scaled_optimize_translation(bool v) { ffi::decay_part_scaled_set_optimize_translation(h_, v); }
+    bool scaled_optimize_rotation() const { return ffi::decay_part_scaled_optimize_rotation(h_); }
+    void set_scaled_optimize_rotation(bool v) { ffi::decay_part_scaled_set_optimize_rotation(h_, v); }
+    bool scaled_optimize_scale() const { return ffi::decay_part_scaled_optimize_scale(h_); }
+    void set_scaled_optimize_scale(bool v) { ffi::decay_part_scaled_set_optimize_scale(h_, v); }
+    /// `scaled` as a live transform: `scaled().translation()`, `scaled().set_rotation(q)`, `scaled() * x`, `scaled().inv()`.
+    arael::ScaledTransformParamView<ffi::Part, float> scaled() const {
+        return {h_, ffi::decay_part_scaled_translation, ffi::decay_part_scaled_set_translation, ffi::decay_part_scaled_rotation, ffi::decay_part_scaled_set_rotation, ffi::decay_part_scaled_scale, ffi::decay_part_scaled_set_scale, ffi::decay_part_scaled_optimize_translation, ffi::decay_part_scaled_set_optimize_translation, ffi::decay_part_scaled_optimize_rotation, ffi::decay_part_scaled_set_optimize_rotation, ffi::decay_part_scaled_optimize_scale, ffi::decay_part_scaled_set_optimize_scale};
+    }
+    vect3f dir_unit() const { return ffi::decay_part_dir_unit(h_); }
+    void set_dir_unit(vect3f v) { ffi::decay_part_dir_set_unit(h_, v); }
+    bool dir_optimize() const { return ffi::decay_part_dir_optimize(h_); }
+    void set_dir_optimize(bool v) { ffi::decay_part_dir_set_optimize(h_, v); }
+    /// Chart tangent basis: d unit / d chart, per chart param.
+    vect3f dir_unit_d0() const { return ffi::decay_part_dir_unit_d0(h_); }
+    vect3f dir_unit_d1() const { return ffi::decay_part_dir_unit_d1(h_); }
+    float heading_angle() const { return ffi::decay_part_heading_angle(h_); }
+    void set_heading_angle(float v) { ffi::decay_part_heading_set_angle(h_, v); }
+    bool heading_angle_optimize() const { return ffi::decay_part_heading_angle_optimize(h_); }
+    void set_heading_angle_optimize(bool v) { ffi::decay_part_heading_angle_set_optimize(h_, v); }
+    /// Rotation matrix at the current angle (read-only).
+    matrix2f heading_rotation_matrix() const { return ffi::decay_part_heading_rotation_matrix(h_); }
+    Mount mount() { return Mount(ffi::decay_part_mount_ptr(h_)); }
+    vect3d fine_translation() const { return ffi::decay_part_fine_translation(h_); }
+    void set_fine_translation(vect3d v) { ffi::decay_part_fine_set_translation(h_, v); }
+    quaternd fine_rotation() const { return ffi::decay_part_fine_rotation(h_); }
+    void set_fine_rotation(quaternd v) { ffi::decay_part_fine_set_rotation(h_, v); }
+    bool fine_optimize_translation() const { return ffi::decay_part_fine_optimize_translation(h_); }
+    void set_fine_optimize_translation(bool v) { ffi::decay_part_fine_set_optimize_translation(h_, v); }
+    bool fine_optimize_rotation() const { return ffi::decay_part_fine_optimize_rotation(h_); }
+    void set_fine_optimize_rotation(bool v) { ffi::decay_part_fine_set_optimize_rotation(h_, v); }
+    /// `fine` as a live transform: `fine().translation()`, `fine().set_rotation(q)`, `fine() * x`, `fine().inv()`.
+    arael::TransformParamView<ffi::Part, double> fine() const {
+        return {h_, ffi::decay_part_fine_translation, ffi::decay_part_fine_set_translation, ffi::decay_part_fine_rotation, ffi::decay_part_fine_set_rotation, ffi::decay_part_fine_optimize_translation, ffi::decay_part_fine_set_optimize_translation, ffi::decay_part_fine_optimize_rotation, ffi::decay_part_fine_set_optimize_rotation};
+    }
+    vect3f arm() const { return ffi::decay_part_arm(h_); }
+    void set_arm(vect3f v) { ffi::decay_part_set_arm(h_, v); }
+    vect3f at() const { return ffi::decay_part_at(h_); }
+    void set_at(vect3f v) { ffi::decay_part_set_at(h_, v); }
+    vect3f axis() const { return ffi::decay_part_axis(h_); }
+    void set_axis(vect3f v) { ffi::decay_part_set_axis(h_, v); }
+    float gain() const { return ffi::decay_part_gain(h_); }
+    void set_gain(float v) { ffi::decay_part_set_gain(h_, v); }
+    float turn() const { return ffi::decay_part_turn(h_); }
+    void set_turn(float v) { ffi::decay_part_set_turn(h_, v); }
+private:
+    ffi::Part* h_;
+};
+
 /// A `Tie` in its owner's storage; a thin pointer wrapper (validity
 /// follows the storage -- see the owning container).
 class Tie {
@@ -515,10 +772,39 @@ public:
         if (ck_(ffi::decay_cell_marginal_cov(c_, e.raw(), b, 1)) < 0) return fail<double>();
         return result<double, CovError>::ok(b[0]);
     }
+    /// Per-parameter standard deviations into out; returns the count
+    /// or a negative code. Works on every CovMode incl. TriDiagonal.
+    int32_t std_dev(const Part& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_std_dev(c_, e.raw(), out, cap));
+    }
+    /// Row-major dim x dim conditional covariance (all other
+    /// parameters held fixed) into out; returns dim or a negative code.
+    int32_t conditional(const Part& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_conditional_cov(c_, e.raw(), out, cap));
+    }
+    /// Row-major dim x dim into out; returns dim or a negative code.
+    int32_t marginal(const Part& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_marginal_cov(c_, e.raw(), out, cap));
+    }
     /// Row-major Cell::param_count x Cell::param_count cross-covariance
     /// into out; returns the row count or a negative code.
     int32_t cross(const Cell& a, const Cell& b, double* out, uint32_t cap) {
         return ck_(ffi::decay_cell_cell_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Cell::param_count x Part::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Cell& a, const Part& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_cell_part_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Part::param_count x Cell::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Part& a, const Cell& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_cell_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Part::param_count x Part::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Part& a, const Part& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_part_cross_cov(c_, a.raw(), b.raw(), out, cap));
     }
 private:
     /// A caught Rust panic (-2) throws; other codes pass through.
@@ -829,6 +1115,366 @@ private:
     ffi::Decay* h_;
 };
 
+/// `Decay.parts`. Element pointers are STABLE across pushes (chunked storage).
+class DecayPartsVec {
+public:
+    explicit DecayPartsVec(ffi::Decay* h) : h_(h) {}
+    uint32_t size() const { return ffi::decay_parts_len(h_); }
+    bool empty() const { return size() == 0; }
+    void reserve(uint32_t additional) { ffi::decay_parts_reserve(h_, additional); }
+    /// Appends a default element and returns a wrapper for it.
+    ///
+    /// The wrapper holds a pointer INTO the collection, so it follows the
+    /// std::vector rule: any later push may reallocate, and every wrapper
+    /// taken before it -- including wrappers into collections nested inside
+    /// these elements -- is then dangling. Either reserve() the count up
+    /// front, or re-take the wrapper with operator[] after the growth.
+    /// To hold on to an element across pushes, keep its Ref, not a wrapper.
+    Part push() { return Part(ffi::decay_parts_push(h_)); }
+    /// Wrapper for element `i`; see push() on how long it stays valid.
+    Part operator[](uint32_t i) { return Part(ffi::decay_parts_at(h_, i)); }
+    /// Front/back of a non-empty vec (empty = UB, like STL).
+    Part front() { return (*this)[0]; }
+    Part back() { return (*this)[size() - 1]; }
+    /// Drops the last element; false when already empty.
+    bool pop() { return ffi::decay_parts_pop(h_); }
+    void clear() { ffi::decay_parts_clear(h_); }
+    void truncate(uint32_t n) { ffi::decay_parts_truncate(h_, n); }
+    PartRef ref_at(uint32_t i) const { return PartRef{ffi::decay_parts_ref_at(h_, i)}; }
+    /// Ref of the first/last element; null when empty.
+    PartRef first_ref() const { return PartRef{ffi::decay_parts_first_ref(h_)}; }
+    PartRef last_ref() const { return PartRef{ffi::decay_parts_last_ref(h_)}; }
+    Part get(PartRef r) { return Part(ffi::decay_parts_get(h_, r.raw)); }
+    /// True while r addresses a live element here.
+    bool contains(PartRef r) const { return ffi::decay_parts_contains(h_, r.raw); }
+    /// Like get, but empty for a stale or foreign ref.
+    option<Part> try_get(PartRef r) {
+        ffi::Part* p = ffi::decay_parts_try_get(h_, r.raw);
+        return p ? option<Part>(Part(p)) : option<Part>();
+    }
+    /// Bidirectional iterator. Standard C++ contract: modifying the
+    /// container while iterating is undefined behavior. Dereference
+    /// yields a value wrapper (Part), like vector<bool> --
+    /// reference is a value type.
+    class iterator {
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = Part;
+        using difference_type = std::ptrdiff_t;
+        using reference = Part;
+        struct arrow { Part v; Part* operator->() { return &v; } };
+        using pointer = arrow;
+
+        iterator() : h_(nullptr), i_(0) {}
+        iterator(ffi::Decay* h, uint32_t i) : h_(h), i_(i) {}
+        Part operator*() const { return Part(ffi::decay_parts_at(h_, i_)); }
+        arrow operator->() const { return arrow{**this}; }
+        iterator& operator++() { ++i_; return *this; }
+        iterator& operator--() { --i_; return *this; }
+        iterator operator++(int) { iterator t = *this; ++*this; return t; }
+        iterator operator--(int) { iterator t = *this; --*this; return t; }
+        bool operator==(const iterator& o) const { return i_ == o.i_; }
+        bool operator!=(const iterator& o) const { return i_ != o.i_; }
+    private:
+        ffi::Decay* h_;
+        uint32_t i_;
+    };
+    iterator begin() { return iterator(h_, 0); }
+    iterator end() { return iterator(h_, size()); }
+    class reverse_iterator {
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = Part;
+        using difference_type = std::ptrdiff_t;
+        using reference = Part;
+        using pointer = iterator::arrow;
+
+        reverse_iterator() {}
+        explicit reverse_iterator(iterator base) : base_(base) {}
+        iterator base() const { return base_; }
+        Part operator*() const { iterator t = base_; --t; return *t; }
+        pointer operator->() const { return pointer{**this}; }
+        reverse_iterator& operator++() { --base_; return *this; }
+        reverse_iterator& operator--() { ++base_; return *this; }
+        reverse_iterator operator++(int) { reverse_iterator t = *this; ++*this; return t; }
+        reverse_iterator operator--(int) { reverse_iterator t = *this; --*this; return t; }
+        bool operator==(const reverse_iterator& o) const { return base_ == o.base_; }
+        bool operator!=(const reverse_iterator& o) const { return base_ != o.base_; }
+    private:
+        iterator base_;
+    };
+    reverse_iterator rbegin() { return reverse_iterator(end()); }
+    reverse_iterator rend() { return reverse_iterator(begin()); }
+    /// Appends `n` default elements in one call and returns the index of
+    /// the first; the set_<field>() calls below fill them in.
+    uint32_t push_many(uint32_t n) {
+        uint32_t first = size();
+        ffi::decay_parts_push_n(h_, nullptr, n);
+        return first;
+    }
+    static_assert(sizeof(bool) == 1, "a bool column crosses as one byte per value");
+    /// Sets `pose_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pose_translation(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_pose_translation_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `pose_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pose_translation(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_pose_translation_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `pose_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pose_rotation(uint32_t start, const quaternf* values, uint32_t n, int64_t stride = sizeof(quaternf)) {
+        return ffi::decay_parts_set_pose_rotation_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `pose_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pose_rotation(uint32_t start, quaternf* out, uint32_t n, int64_t stride = sizeof(quaternf)) const {
+        return ffi::decay_parts_get_pose_rotation_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `pose_optimize_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pose_optimize_translation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_pose_optimize_translation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `pose_optimize_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pose_optimize_translation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_pose_optimize_translation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `pose_optimize_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pose_optimize_rotation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_pose_optimize_rotation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `pose_optimize_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pose_optimize_rotation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_pose_optimize_rotation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `scaled_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_translation(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_scaled_translation_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `scaled_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_translation(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_scaled_translation_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `scaled_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_rotation(uint32_t start, const quaternf* values, uint32_t n, int64_t stride = sizeof(quaternf)) {
+        return ffi::decay_parts_set_scaled_rotation_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `scaled_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_rotation(uint32_t start, quaternf* out, uint32_t n, int64_t stride = sizeof(quaternf)) const {
+        return ffi::decay_parts_get_scaled_rotation_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `scaled_scale` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_scale(uint32_t start, const float* values, uint32_t n, int64_t stride = sizeof(float)) {
+        return ffi::decay_parts_set_scaled_scale_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `scaled_scale` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_scale(uint32_t start, float* out, uint32_t n, int64_t stride = sizeof(float)) const {
+        return ffi::decay_parts_get_scaled_scale_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `scaled_optimize_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_optimize_translation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_scaled_optimize_translation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `scaled_optimize_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_optimize_translation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_scaled_optimize_translation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `scaled_optimize_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_optimize_rotation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_scaled_optimize_rotation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `scaled_optimize_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_optimize_rotation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_scaled_optimize_rotation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `scaled_optimize_scale` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_scaled_optimize_scale(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_scaled_optimize_scale_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `scaled_optimize_scale` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_scaled_optimize_scale(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_scaled_optimize_scale_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `dir_unit` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_dir_unit(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_dir_unit_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `dir_unit` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_dir_unit(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_dir_unit_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `dir_optimize` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_dir_optimize(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_dir_optimize_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `dir_optimize` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_dir_optimize(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_dir_optimize_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `heading_angle` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_heading_angle(uint32_t start, const float* values, uint32_t n, int64_t stride = sizeof(float)) {
+        return ffi::decay_parts_set_heading_angle_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `heading_angle` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_heading_angle(uint32_t start, float* out, uint32_t n, int64_t stride = sizeof(float)) const {
+        return ffi::decay_parts_get_heading_angle_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `heading_angle_optimize` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_heading_angle_optimize(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_heading_angle_optimize_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `heading_angle_optimize` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_heading_angle_optimize(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_heading_angle_optimize_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `fine_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_fine_translation(uint32_t start, const vect3d* values, uint32_t n, int64_t stride = sizeof(vect3d)) {
+        return ffi::decay_parts_set_fine_translation_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `fine_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_fine_translation(uint32_t start, vect3d* out, uint32_t n, int64_t stride = sizeof(vect3d)) const {
+        return ffi::decay_parts_get_fine_translation_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `fine_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_fine_rotation(uint32_t start, const quaternd* values, uint32_t n, int64_t stride = sizeof(quaternd)) {
+        return ffi::decay_parts_set_fine_rotation_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `fine_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_fine_rotation(uint32_t start, quaternd* out, uint32_t n, int64_t stride = sizeof(quaternd)) const {
+        return ffi::decay_parts_get_fine_rotation_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `fine_optimize_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_fine_optimize_translation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_fine_optimize_translation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `fine_optimize_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_fine_optimize_translation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_fine_optimize_translation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `fine_optimize_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_fine_optimize_rotation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_parts_set_fine_optimize_rotation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `fine_optimize_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_fine_optimize_rotation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_parts_get_fine_optimize_rotation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `arm` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_arm(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_arm_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `arm` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_arm(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_arm_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `at` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_at(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_at_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `at` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_at(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_at_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `axis` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_axis(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_parts_set_axis_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `axis` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_axis(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_parts_get_axis_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `gain` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_gain(uint32_t start, const float* values, uint32_t n, int64_t stride = sizeof(float)) {
+        return ffi::decay_parts_set_gain_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `gain` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_gain(uint32_t start, float* out, uint32_t n, int64_t stride = sizeof(float)) const {
+        return ffi::decay_parts_get_gain_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// Sets `turn` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_turn(uint32_t start, const float* values, uint32_t n, int64_t stride = sizeof(float)) {
+        return ffi::decay_parts_set_turn_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `turn` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_turn(uint32_t start, float* out, uint32_t n, int64_t stride = sizeof(float)) const {
+        return ffi::decay_parts_get_turn_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// The refs of elements `start..start + n` into `out`, in index order;
+    /// false when the range exceeds the collection.
+    bool get_refs(uint32_t start, PartRef* out, uint32_t n) const {
+        return ffi::decay_parts_get_refs_n(h_, start, reinterpret_cast<uint32_t*>(out), n);
+    }
+private:
+    ffi::Decay* h_;
+};
+
 /// The `Decay` model. Owns the Rust-side object; move-only.
 class Decay {
 public:
@@ -848,6 +1494,7 @@ public:
 
     DecayCellsVec cells() { return DecayCellsVec(h_); }
     DecayTiesVec ties() { return DecayTiesVec(h_); }
+    DecayPartsVec parts() { return DecayPartsVec(h_); }
 
     /// Ok(LmResult) for every healthy termination, Err(SolveError) for
     /// a solve failure (-1); a caught Rust panic throws PanicError.
