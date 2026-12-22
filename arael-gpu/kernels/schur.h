@@ -77,16 +77,9 @@ DEVICE V coupling(GLOBAL const V* h, u32 ca, u32 trans, u32 wo, u32 we, u32 i, u
     return trans != 0 ? h[ca + k + i * we] : h[ca + i + k * wo];
 }
 
-// v = D^-1 v in place (w <= EW entries) by two triangular solves with D's
-// factor at `f`, column-major w x w: D = U P U^T, U unit lower (D's
-// Cholesky factor L with each column divided by its diagonal entry) below
-// the diagonal, P = diag(L_jj^2) as its reciprocals on the diagonal. The
-// host's llt_solve_panel up to rounding, at one product a term: solves keep
-// S the reduction of a nearby positive definite system where multiplying
-// by D's rounded inverse does not (its error grows with D's condition
-// number, high for a point seen along nearly parallel rays). wide_fma's
-// rounding, relative to its terms, keeps the solves backward stable.
-DEVICE void ldlt_solve(GLOBAL const R* f, u32 w, THREAD R* v) {
+// v = U^-1 v in place (w <= EW entries), U the unit lower triangle of D's
+// factor at `f` (ldlt_solve).
+DEVICE void ldlt_lower(GLOBAL const R* f, u32 w, THREAD R* v) {
 #pragma unroll
     for (u32 k = 0; k < EW; k++) {
         if (k < w) {
@@ -96,9 +89,40 @@ DEVICE void ldlt_solve(GLOBAL const R* f, u32 w, THREAD R* v) {
             v[k] = s;
         }
     }
+}
+
+#if ROOT_W
+// v = L^-1 v in place (w <= EW entries), D = L L^T with D's factor at `f`
+// (ldlt_solve): L = U P^1/2.
+DEVICE void ldlt_root_solve(GLOBAL const R* f, u32 w, THREAD R* v) {
+    ldlt_lower(f, w, v);
 #pragma unroll
     for (u32 k = 0; k < EW; k++)
         if (k < w) v[k] = v[k] * f[k + k * w];
+}
+#endif
+
+// v = D^-1 v in place (w <= EW entries) by two triangular solves with D's
+// factor at `f`, column-major w x w: D = U P U^T, U unit lower (D's
+// Cholesky factor L with each column divided by its diagonal entry) below
+// the diagonal, P = diag(L_jj^2) as its reciprocals on the diagonal (with
+// ROOT_W, as the reciprocals of its roots L_jj). The host's llt_solve_panel
+// up to rounding, at one product a term: solves keep S the reduction of a
+// nearby positive definite system where multiplying by D's rounded inverse
+// does not (its error grows with D's condition number, high for a point
+// seen along nearly parallel rays). wide_fma's rounding, relative to its
+// terms, keeps the solves backward stable.
+DEVICE void ldlt_solve(GLOBAL const R* f, u32 w, THREAD R* v) {
+    ldlt_lower(f, w, v);
+#pragma unroll
+    for (u32 k = 0; k < EW; k++) {
+        if (k < w) {
+            v[k] = v[k] * f[k + k * w];
+#if ROOT_W
+            v[k] = v[k] * f[k + k * w];
+#endif
+        }
+    }
 #pragma unroll
     for (u32 kk = 0; kk < EW; kk++) {
         u32 k = EW - 1 - kk;

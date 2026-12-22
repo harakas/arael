@@ -12,7 +12,9 @@
 //!    and `z_e = D_e^-1 b_e`;
 //! 2. per observer, `W_o = C_o D_e^-1`;
 //! 3. each tile of S is H's tile less `W_oa C_ob^T` over the pairs of
-//!    observers `(oa, ob)` of one eliminated block that touch it;
+//!    observers `(oa, ob)` of one eliminated block that touch it (or steps
+//!    2 and 3 from `D_e`'s Cholesky factor `L_e`: `W_o = C_o L_e^-T` and
+//!    `W_oa W_ob^T`, with [`GpuSchurParams::root_w`]);
 //! 4. the reduced right-hand side is `b_k` less `C_o z_e` over the kept
 //!    block's observers;
 //! 5. S is factored and solved for the kept blocks' step `x_k` (a
@@ -104,7 +106,8 @@ pub(crate) const PAIR_MIXED: u32 = 1 << 31;
 // word for each pair from the first such column's to the last one's end.
 /// The value offset of W_oa in w.
 pub(crate) const PX_W_OFF: usize = 0;
-/// The value offset of ob's coupling tile in h.
+/// The value offset of ob's coupling tile in h, or of W_ob in w
+/// ([`GpuSchurParams::root_w`]).
 pub(crate) const PX_C_OFF: usize = 1;
 pub(crate) const PX_REC: usize = 2;
 
@@ -317,6 +320,26 @@ pub struct GpuSchurParams {
     /// panics), or by conjugate gradients in f32. Default `false`: the
     /// reduction computes in the wide scalar.
     pub f32_reduction: bool,
+    /// Whether S is formed from W alone. With `D_e = L_e L_e^T` the
+    /// Cholesky factor of an eliminated block's diagonal tile, `true` takes
+    /// `W_o = C_o L_e^-T` and subtracts `W_oa W_ob^T` per pair; `false`
+    /// takes `W_o = C_o D_e^-1` and subtracts `W_oa C_ob^T`, the coupling
+    /// tiles `C_ob` read from H. The two are equal up to rounding and take
+    /// the same memory; with `true` a pair's two sides are read from one
+    /// array, laid out by kept block, instead of two. `None` (the default)
+    /// takes the device's ([`Self::root_w_on`]).
+    pub root_w: Option<bool>,
+    /// Whether a unit's lanes are rows when it sums a tile's pairs. `true`:
+    /// each lane takes a row of its pair's two sides, and a step sums as
+    /// many pairs as the unit has lanes for (10 of 6-column kept blocks on
+    /// 64 lanes). `false`: each lane takes entries of the tile, and a step
+    /// sums one pair per lane group ([`tile_groups`](Self::tile_groups)).
+    /// Rows need [`root_w`](Self::root_w), an eliminated block, at least 4
+    /// pairs a step and shared memory for them; without these the reduction
+    /// takes entries ([`GpuSchur::row_lanes`] says which it took), as do
+    /// tiles whose pairs are narrower than the widest eliminated block.
+    /// `None` (the default) takes the device's ([`Self::row_lanes_on`]).
+    pub row_lanes: Option<bool>,
     /// Warps (32 threads) a kept block takes in the kernels with a lane per
     /// row of the block: the reduced right-hand side (over the block's
     /// observers) and the refinement's residual (over its tiles of S). 1 to
@@ -379,11 +402,25 @@ impl GpuSchurParams {
     pub fn tile_order_on(&self, arch: &crate::Arch) -> TileOrder {
         self.tile_order.unwrap_or(if arch.integrated { TileOrder::Pairs } else { TileOrder::Columns })
     }
+
+    /// The [`root_w`](Self::root_w) used on the device `arch`: the value
+    /// set, else `true` on an integrated AMD GPU and `false` on the others,
+    /// where it is not measured.
+    pub fn root_w_on(&self, arch: &crate::Arch) -> bool {
+        self.root_w.unwrap_or(arch.vendor == crate::Vendor::Amd && arch.integrated)
+    }
+
+    /// The [`row_lanes`](Self::row_lanes) used on the device `arch`: the
+    /// value set, else `true` on an integrated AMD GPU and `false` on the
+    /// others, where it is not measured.
+    pub fn row_lanes_on(&self, arch: &crate::Arch) -> bool {
+        self.row_lanes.unwrap_or(arch.vendor == crate::Vendor::Amd && arch.integrated)
+    }
 }
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, root_w: None, row_lanes: None, kept_warps: None, threads: 1 }
     }
 }
 
@@ -1128,6 +1165,10 @@ pub struct GpuSchur<D: Device> {
     wide: Wide,
     /// [`GpuSchurParams::f32_reduction`].
     f32_reduction: bool,
+    /// [`GpuSchurParams::root_w`], as set or the device's.
+    root_w: bool,
+    /// Whether tiles are summed by rows ([`GpuSchurParams::row_lanes`]).
+    row_lanes: bool,
     k: Kernels<D::Kernel>,
     /// The plan words (at 0, as the plan's header offsets require), then a
     /// word holding 1, at `on`: the gate of kernels that always run; then
@@ -1268,7 +1309,13 @@ impl<D: Device> GpuSchur<D> {
         let elem = if params.f32_reduction { 4 } else { 8 };
         let widths = TileWidths { kw_cap: p.kw_cap, ew_cap: p.ew_cap, kw_max: p.kw_max, ew_max: p.ew_max, lanes, elem };
         let set = (params.tile_warps.is_some() && lanes == dev.arch().warp, params.tile_groups.is_some());
-        let (tile_warps, tile_groups, tile_shared) = fit_tiles(&widths, (warps, groups), set, dev.arch().shared_bytes)?;
+        let (tile_warps, tile_groups, mut tile_shared) = fit_tiles(&widths, (warps, groups), set, dev.arch().shared_bytes)?;
+        let root_w = params.root_w_on(dev.arch());
+        // without pairs the tiles are only copied: no shared memory for sums
+        let rows = if root_w && p.np > 0 && params.row_lanes_on(dev.arch()) { RowTiles::new(&widths, tile_warps, tile_groups, dev.arch().shared_bytes) } else { None };
+        if let Some(r) = &rows {
+            tile_shared = r.shared_bytes;
+        }
         let (kt_ptr_words, kt_words) = tiles_by_kept_block(&p);
         // the warps a kept block takes in the kernels whose lanes are its
         // rows: the reduced right-hand side over its observers, the
@@ -1284,7 +1331,7 @@ impl<D: Device> GpuSchur<D> {
             "{}#define SCHUR_F32 {}\n#define RWARPS {rhs_warps}u\n#define SWARPS {symv_warps}u\n{}",
             values.defines(),
             params.f32_reduction as u32,
-            defines(&p, lanes, tile_warps, tile_groups)
+            defines(&p, lanes, tile_warps, tile_groups, root_w, rows.as_ref())
         );
         let mut words = p.words;
         // the blocks of the tile kernel the device runs at once
@@ -1370,7 +1417,7 @@ impl<D: Device> GpuSchur<D> {
             vec![
                 Section::u32s("pairs", 0, PX_REC * p.np).record(PX_REC).doc(
                     "per pair, by tile (ST_PAIR_PTR), a tile's in no fixed order: W's value offset in w of its observer of the tile's row \
-                     block, the coupling tile's value offset in h of its observer of the column block",
+                     block, the coupling tile's value offset in h of its observer of the column block (with root_w, W's in w)",
                 ),
                 Section::u32s("pair_sizes", 4 * PX_REC * p.np, p.side).doc(
                     "from the first pair of the first column whose observers differ in sizes (PAIR_MIXED) to the last one's end, at word \
@@ -1427,7 +1474,7 @@ impl<D: Device> GpuSchur<D> {
                 r("z", sec.z, p.z_len).doc("per eliminated block: z = D^-1 b"),
             ];
             if let WStorage::Work { at } = sec.w {
-                sections.push(r("w", at, p.w_len).doc("per observer, by kept block: W = C D^-1"));
+                sections.push(r("w", at, p.w_len).doc(if root_w { "per observer, by kept block: W = C L^-T, D = L L^T" } else { "per observer, by kept block: W = C D^-1" }));
             }
             sections.extend([
                 r("s", sec.s, p.s_len).doc("S's tile values: the reduced system"),
@@ -1457,6 +1504,8 @@ impl<D: Device> GpuSchur<D> {
             values,
             wide: values.wide(),
             f32_reduction: params.f32_reduction,
+            root_w,
+            row_lanes: rows.is_some(),
             k,
             ints,
             header,
@@ -1515,6 +1564,19 @@ impl<D: Device> GpuSchur<D> {
     /// taken in storage order.
     pub fn tile_order(&self) -> Option<TileOrder> {
         (self.tile_warps > 1).then_some(self.tile_order)
+    }
+
+    /// Whether S is formed from W alone ([`GpuSchurParams::root_w`]), as
+    /// given or the device's.
+    pub fn root_w(&self) -> bool {
+        self.root_w
+    }
+
+    /// Whether the tiles of S are summed with a lane a row
+    /// ([`GpuSchurParams::row_lanes`]): asked for, and possible for these
+    /// block widths on this device.
+    pub fn row_lanes(&self) -> bool {
+        self.row_lanes
     }
 
     /// The tiles of S formed by parts ([`Self::part_size`]) and their parts
@@ -2518,6 +2580,47 @@ fn tiles_shared_bytes(w: &TileWidths, warps: u32, groups: u32) -> usize {
     w.elem * warps as usize * unit
 }
 
+/// The fewest pairs a step of a unit whose lanes are rows takes: with fewer
+/// the tiles are summed by entries.
+const MIN_ROW_PAIRS: usize = 4;
+
+/// The tile kernels' shapes with a lane a row ([`GpuSchurParams::row_lanes`],
+/// the kernels' `sum_rows`).
+struct RowTiles {
+    /// The pairs a unit takes a step, `kw_max` lanes each.
+    pairs: usize,
+    /// The values from one pair's rows of W in shared memory to the next
+    /// pair's: a tile side's, rounded up to four (in f32 the 16 bytes AMD's
+    /// widest shared memory load is aligned to).
+    stride: usize,
+    /// A unit's values in shared memory: the larger of what its lane groups
+    /// take (tiles summed by entries), its pairs' rows, and its pairs' sums.
+    unit_values: usize,
+    /// The kernels' shared memory a block, in bytes.
+    shared_bytes: u32,
+}
+
+impl RowTiles {
+    /// The shapes for blocks of the widths `w` on `warps` units a block of
+    /// `groups` lane groups; `None` where a step would take fewer than
+    /// [`MIN_ROW_PAIRS`] pairs or the shared memory is over `limit` bytes.
+    ///
+    /// ```ignore
+    /// // cameras of 6 columns, points of 3, f32, 64 lanes: 10 pairs a step
+    /// // on 60 lanes, 18 values a side, 36 a pair's sum
+    /// let r = RowTiles::new(&w, 1, 1, 65536).unwrap();
+    /// assert_eq!((r.pairs, r.stride, r.unit_values), (10, 20, 360));
+    /// ```
+    fn new(w: &TileWidths, warps: u32, groups: u32, limit: u32) -> Option<Self> {
+        let pairs = w.lanes as usize / w.kw_max.max(1);
+        let stride = (w.kw_max * w.ew_max).next_multiple_of(4);
+        let unit_values = (2 * groups as usize * w.kw_cap * w.ew_cap).max(pairs * stride).max(pairs * w.kw_max * w.kw_max);
+        let sums = tile_acc(w.kw_max, w.lanes, groups) * (w.lanes / groups) as usize;
+        let bytes = w.elem * warps as usize * (unit_values + sums);
+        (pairs >= MIN_ROW_PAIRS && bytes <= limit as usize).then_some(RowTiles { pairs, stride, unit_values, shared_bytes: bytes as u32 })
+    }
+}
+
 /// Whether one group of one warp can reduce these tiles. The default
 /// schedule can shrink to this size before the layout becomes unusable.
 pub fn tiles_fit(kept: usize, eliminated: usize, warp: u32, elem: usize, shared_bytes: u32) -> bool {
@@ -2601,7 +2704,7 @@ fn issued_products(words: &[u32], nt: usize, lanes: u32, groups: u32) -> u64 {
 
 /// The `#define`s of `schur.cpp`: the block sizes, the width classes, and
 /// the plan header's and the status's slots of [`crate::schur`].
-fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32) -> String {
+fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32, root_w: bool, rows: Option<&RowTiles>) -> String {
     let mut s = String::new();
     define_u32s(
         &mut s,
@@ -2610,6 +2713,12 @@ fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32) -> Stri
             ("TILE_LANES", lanes as usize),
             ("TILE_WARPS", tile_warps as usize),
             ("TILE_GROUPS", tile_groups as usize),
+            ("ROOT_W", root_w as usize),
+            ("KWX", p.kw_max),
+            ("ROW_LANES", rows.is_some() as usize),
+            ("ROW_PAIRS", rows.map_or(0, |r| r.pairs)),
+            ("ROW_STRIDE", rows.map_or(0, |r| r.stride)),
+            ("UNIT_VALUES", rows.map_or(0, |r| r.unit_values)),
             ("EWX", p.ew_max),
             ("EW", p.ew_cap),
             ("KW", p.kw_cap),
@@ -2729,6 +2838,32 @@ mod tests {
         assert_eq!(devices.each_ref().map(|a| unset.tile_order_on(a)), [Columns, Pairs, Pairs, Pairs]);
         let set = GpuSchurParams { tile_order: Some(Columns), ..unset };
         assert_eq!(devices.each_ref().map(|a| set.tile_order_on(a)), [Columns; 4]);
+        // S from W alone: on an integrated AMD GPU, unless set
+        assert_eq!(devices.each_ref().map(|a| unset.root_w_on(a)), [false, false, true, false]);
+        assert!(!unset.root_w_on(&arch(Amd, false)));
+        for on in [false, true] {
+            let set = GpuSchurParams { root_w: Some(on), ..unset };
+            assert_eq!(devices.each_ref().map(|a| set.root_w_on(a)), [on; 4]);
+        }
+        // a lane a row: likewise
+        assert_eq!(devices.each_ref().map(|a| unset.row_lanes_on(a)), [false, false, true, false]);
+        assert!(!unset.row_lanes_on(&arch(Amd, false)));
+        for on in [false, true] {
+            let set = GpuSchurParams { row_lanes: Some(on), ..unset };
+            assert_eq!(devices.each_ref().map(|a| set.row_lanes_on(a)), [on; 4]);
+        }
+    }
+
+    /// The ways S is formed: from W and H, from W alone
+    /// ([`GpuSchurParams::root_w`]), and from W alone with a lane a row
+    /// ([`GpuSchurParams::row_lanes`]).
+    fn forms() -> [GpuSchurParams; 3] {
+        [(false, false), (true, false), (true, true)].map(|(r, l)| GpuSchurParams { root_w: Some(r), row_lanes: Some(l), ..Default::default() })
+    }
+
+    /// The wide scalars `dev` computes in, each with every form of S.
+    fn wides_and_forms(dev: &TestDevice) -> Vec<(Wide, GpuSchurParams)> {
+        wides(dev).into_iter().flat_map(|w| forms().map(|f| (w, f))).collect()
     }
 
     /// The factor scalars `dev` computes in, each with its refinement and
@@ -2798,6 +2933,28 @@ mod tests {
             matches!(&e, GpuError::Limit(m) if m.contains("one unit of one lane group") && m.contains("kept blocks of 40 and eliminated blocks of 40 columns")),
             "{e}"
         );
+    }
+
+    /// The shapes of tiles summed by rows: the pairs a step, the shared
+    /// memory of the largest of its three uses, and none where a step would
+    /// take under four pairs or the shared memory is not there.
+    #[test]
+    fn rows_take_as_many_pairs_as_the_lanes_hold() {
+        let ba = TileWidths { kw_cap: 8, ew_cap: 4, kw_max: 6, ew_max: 3, lanes: 64, elem: 4 };
+        let shape = |w: &TileWidths, warps, groups| RowTiles::new(w, warps, groups, 65536).map(|r| (r.pairs, r.stride, r.unit_values, r.shared_bytes));
+        // 10 pairs' sums of 36 values, and 64 of a split tile's
+        assert_eq!(shape(&ba, 1, 1), Some((10, 20, 360, 4 * (360 + 64))));
+        assert_eq!(shape(&TileWidths { elem: 8, ..ba }, 4, 1), Some((10, 20, 360, 8 * 4 * (360 + 64))));
+        assert_eq!(shape(&TileWidths { lanes: 32, ..ba }, 1, 1), Some((5, 20, 180, 4 * (180 + 64))));
+        // the lane groups' share is the largest: 8 groups of 2 x 8 x 4
+        assert_eq!(shape(&ba, 1, 8).unwrap().2, 512);
+        // a pair's rows are the largest: kept blocks narrower than eliminated
+        assert_eq!(shape(&TileWidths { kw_cap: 4, ew_cap: 16, kw_max: 2, ew_max: 13, ..ba }, 1, 1), Some((32, 28, 896, 4 * (896 + 64))));
+        // 9 columns: 7 pairs on 64 lanes, 3 on 32
+        let bal = TileWidths { kw_cap: 16, kw_max: 9, ..ba };
+        assert_eq!(shape(&bal, 1, 2).unwrap().0, 7);
+        assert_eq!(shape(&TileWidths { lanes: 32, ..bal }, 1, 1), None);
+        assert!(RowTiles::new(&ba, 1, 1, 4 * 424).is_some() && RowTiles::new(&ba, 1, 1, 4 * 424 - 1).is_none());
     }
 
     /// A checkerboard grid of `k x k` blocks (`k` odd), the even blocks `ew`
@@ -3146,9 +3303,12 @@ mod tests {
         let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
         for wide in wides(&*dev) {
-            for (warps, groups) in [(None, None), (Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(1))] {
+            for (warps, groups, root_w) in [
+                (None, None, None), (Some(1), Some(1), Some(false)), (Some(2), Some(2), Some(false)), (Some(3), Some(1), Some(false)),
+                (Some(1), Some(1), Some(true)), (Some(2), Some(2), Some(true)),
+            ] {
                 let with = |part_pairs: u32| {
-                    let params = GpuSchurParams { part_pairs, min_part_pairs: part_pairs, tile_warps: warps, tile_groups: groups, ..Default::default() };
+                    let params = GpuSchurParams { part_pairs, min_part_pairs: part_pairs, tile_warps: warps, tile_groups: groups, root_w, ..Default::default() };
                     GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap()
                 };
                 let mut whole = with(0);
@@ -3156,7 +3316,7 @@ mod tests {
                 whole.reduce(h.vals(), &rhs).unwrap();
                 let s_whole = whole.download().unwrap().0;
                 for part_pairs in [1, 3, 50, 299, 4096] {
-                    let at = (wide, warps, groups, part_pairs);
+                    let at = (wide, warps, groups, root_w, part_pairs);
                     let mut g = with(part_pairs);
                     match part_pairs {
                         4096 => assert_eq!((g.parts, g.cut_tiles), (0, 0), "{at:?}: no tile has that many pairs"),
@@ -3188,6 +3348,57 @@ mod tests {
         }
     }
 
+    /// Tiles summed with a lane a row reduce as the CPU: on 32 and 64
+    /// lanes, on one unit a block and on several, whole, split over a
+    /// block's units and cut into parts, in every wide scalar and in f32;
+    /// tiles as wide as the widest kept block and narrower ones (poses of 6
+    /// columns and a block of 2 or 7 that every landmark observes). Every
+    /// eliminated block is 3 columns wide, so every tile takes this path.
+    #[test]
+    fn tiles_by_rows_reduce_as_the_cpu() {
+        let dev = device();
+        for shared in [2, 7] {
+            let (h, _, rhs, elim) = ba_like_uniform(40, 300, shared, 5);
+            let hs = h.symbolic();
+            let sym = schur_symbolic(hs, &elim).unwrap();
+            let mut s_cpu = sym.alloc_s::<f64>();
+            let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+            schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+            let plan = || SchurPlan::reduction(&sym, hs, 1, PLAN_MIN_OBSERVERS);
+            assert!(plan().side == 0 && sym.elim_w().iter().all(|&w| w == 3), "a shared block of {shared}: pairs of one width");
+            for (wide, f32_reduction) in wides(&*dev).into_iter().flat_map(|w| [(w, false), (w, true)]) {
+                for lanes in [32, 64].into_iter().filter(|&l| l >= dev.arch().warp) {
+                    for (warps, groups, split_pairs, part_pairs) in [(1, 1, 128, 0), (1, 2, 128, 0), (4, 1, 128, 0), (4, 2, 3, 0), (1, 1, 128, 10), (3, 1, 128, 7)] {
+                        // units narrower than the build's run a block alone
+                        let tile_warps = (lanes == dev.arch().warp.max(PLANE)).then_some(warps);
+                        let params = GpuSchurParams {
+                            tile_warps, split_pairs, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), f32_reduction,
+                            root_w: Some(true), row_lanes: Some(true), ..Default::default()
+                        };
+                        let at = (shared, wide, f32_reduction, lanes, tile_warps, groups, split_pairs, part_pairs);
+                        let mut g = GpuSchur::build_lanes(&dev, plan(), hs.val_count(), wide.into(), lanes, &params, false).unwrap();
+                        // 7 columns: 4 pairs a step on 32 lanes, 9 on 64
+                        assert!(g.root_w() && g.row_lanes(), "{at:?}: summed by rows");
+                        assert_eq!(g.cut_tiles().0 > 0, part_pairs > 0, "{at:?}: {:?}", g.cut_tiles());
+                        g.reduce(h.vals(), &rhs).unwrap();
+                        let (s, r) = g.download().unwrap();
+                        let (es, er) = (err_max(&s, s_cpu.vals()), err_max(&r, &rhs_cpu));
+                        let tol = if f32_reduction { 2e-6 } else { 1e-12 };
+                        assert!(es < tol && er < tol, "{at:?}: S err/max {es}, rhs err/max {er}");
+                    }
+                }
+            }
+        }
+        // nothing eliminated: no pairs to sum
+        let (h, _, _, _) = ba_like_uniform(6, 20, 2, 5);
+        let rows = GpuSchurParams { root_w: Some(true), row_lanes: Some(true), ..Default::default() };
+        assert!(!GpuSchur::whole_with_params(&dev, h.symbolic(), wide(&*dev), &rows).unwrap().row_lanes());
+        // asked for without W's root form: summed by entries
+        let (h, _, sym) = checkerboard(3, 3, 6);
+        let params = GpuSchurParams { root_w: Some(false), row_lanes: Some(true), ..Default::default() };
+        assert!(!GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &params).unwrap().row_lanes());
+    }
+
     /// The f32 reduction's cut tiles hold f32 values, the exact reduction's
     /// to single precision.
     #[test]
@@ -3203,13 +3414,13 @@ mod tests {
         let mut rhs_exact = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h64, &r64, &mut SchurContext::new(), &mut s_exact, &mut rhs_exact).unwrap();
         for values in wides(&*dev).into_iter().flat_map(|w| [Values::from(w), Values::f32(w)]) {
-            for (part_pairs, groups) in [(1, 1), (3, 2), (50, 1), (50, 2)] {
-                let params = GpuSchurParams { f32_reduction: true, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), ..Default::default() };
+            for (part_pairs, groups, root_w) in [(1, 1, Some(false)), (3, 2, Some(false)), (50, 1, Some(false)), (50, 2, Some(false)), (3, 2, Some(true)), (50, 1, Some(true))] {
+                let params = GpuSchurParams { f32_reduction: true, part_pairs, min_part_pairs: part_pairs, tile_groups: Some(groups), root_w, ..Default::default() };
                 let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), values, &params).unwrap();
                 assert!(g.parts > 0, "a cut tile in the fixture");
                 g.reduce(&h32, &r32).unwrap();
                 let (s, r) = g.download().unwrap();
-                let at = (values, part_pairs, groups);
+                let at = (values, part_pairs, groups, root_w);
                 assert!(s.iter().chain(&r).all(|&v| v as f32 as f64 == v), "{at:?}: S and the right-hand side hold f32 values");
                 let (es, er) = (err_max(&s, s_exact.vals()), err_max(&r, &rhs_exact));
                 assert!(es < 1e-6 && er < 1e-6, "{at:?}: against the exact reduction, S err/max {es}, rhs err/max {er}");
@@ -3232,10 +3443,10 @@ mod tests {
         let mut s_cpu = sym.alloc_s::<f64>();
         let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
-        for wide in wides(&*dev) {
+        for (wide, form) in wides_and_forms(&dev) {
             // multiplying by D's rounded inverse: 1e-9 in f64, 1e-7 in df32
             let tol = if wide == Wide::F64 { 1e-14 } else { 1e-12 };
-            let mut g = GpuSchur::new(&dev, &sym, hs, wide).unwrap();
+            let mut g = GpuSchur::with_params(&dev, &sym, hs, wide, &form).unwrap();
             g.reduce(h.vals(), &rhs).unwrap();
             let (s, r) = g.download().unwrap();
             let (es, er) = (err_max(&s, s_cpu.vals()), err_max(&r, &rhs_cpu));
@@ -3244,7 +3455,7 @@ mod tests {
             let mut delta = vec![0.0f64; hs.ncols()];
             g.solve(&mut f, h.vals(), &rhs, refine, &mut delta).unwrap();
             let eb = point_residual(&h, &sym, &elim, &rhs, &delta);
-            assert!(es < tol && er < tol && eb < tol, "{wide:?}: S err/max {es}, rhs err/max {er}, points' residual {eb}");
+            assert!(es < tol && er < tol && eb < tol, "{wide:?}, {form:?}: S err/max {es}, rhs err/max {er}, points' residual {eb}");
         }
     }
 
@@ -3266,8 +3477,8 @@ mod tests {
         let (s_cpu32, rhs_cpu32): (Vec<f64>, Vec<f64>) = (s_cpu32.vals().iter().map(|&v| v as f64).collect(), rhs_cpu32.iter().map(|&v| v as f64).collect());
         let h64 = Matrix::new(hs.clone(), h32.vals().iter().map(|&v| v as f64).collect());
         let r64: Vec<f64> = r32.iter().map(|&v| v as f64).collect();
-        for wide in wides(&*dev) {
-            let params = GpuSchurParams { f32_reduction: true, ..Default::default() };
+        for (wide, form) in wides_and_forms(&dev) {
+            let params = GpuSchurParams { f32_reduction: true, ..form };
             let mut g = GpuSchur::with_params(&dev, &sym, hs, wide, &params).unwrap();
             g.reduce(h32.vals(), &r32).unwrap();
             let (s, r) = g.download().unwrap();
@@ -3276,7 +3487,7 @@ mod tests {
             let mut delta = vec![0.0f64; hs.ncols()];
             g.solve(&mut f, h64.vals(), &r64, None, &mut delta).unwrap();
             let eb = point_residual(&h64, &sym, &elim, &r64, &delta);
-            assert!(es < 2e-5 && er < 2e-5 && eb < 1e-6, "{wide:?}: S err/max {es}, rhs err/max {er}, points' residual {eb}");
+            assert!(es < 2e-5 && er < 2e-5 && eb < 1e-6, "{wide:?}, {form:?}: S err/max {es}, rhs err/max {er}, points' residual {eb}");
         }
     }
 
@@ -3344,12 +3555,12 @@ mod tests {
             let values = wides(&*dev).into_iter().flat_map(|w| [Values::from(w), Values::f32(w)]);
             for values in values {
                 let wide = values.wide();
-                for (groups, split_pairs) in [(1, 128), (2, 128), (1, 1)] {
-                    let params = GpuSchurParams { f32_reduction: true, tile_groups: Some(groups), split_pairs, ..Default::default() };
+                for (groups, split_pairs, form) in [(1, 128), (2, 128), (1, 1)].into_iter().flat_map(|(g, s)| forms().map(|f| (g, s, f))) {
+                    let params = GpuSchurParams { f32_reduction: true, tile_groups: Some(groups), split_pairs, ..form };
                     let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), values, &params).unwrap();
                     g.reduce(h32.vals(), &r32).unwrap();
                     let (s, r) = g.download().unwrap();
-                    let at = (fixture, values, groups, split_pairs);
+                    let at = (fixture, values, groups, split_pairs, form);
                     assert!(s.iter().chain(&r).all(|&v| v as f32 as f64 == v), "{at:?}: S and the right-hand side hold f32 values");
                     let (es, er) = (err_max(&s, &s_cpu32), err_max(&r, &rhs_cpu32));
                     assert!(es < 1e-6 && er < 1e-6, "{at:?}: against the CPU's f32 reduction, S err/max {es}, rhs err/max {er}");
@@ -3400,14 +3611,15 @@ mod tests {
         let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
         let dev = device();
-        for wide in wides(&*device()) {
+        for (wide, form) in wides_and_forms(&dev) {
             for split_pairs in [1, u32::MAX] {
                 for groups in [1, 2, 4, 8] {
-                    let params = GpuSchurParams { split_pairs, tile_groups: Some(groups), ..Default::default() };
+                    let params = GpuSchurParams { split_pairs, tile_groups: Some(groups), ..form };
                     let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                    assert_eq!(Some(g.root_w()), form.root_w);
                     g.reduce(h.vals(), &rhs).unwrap();
                     let es = err_max(&g.download().unwrap().0, s_cpu.vals());
-                    assert!(es < 1e-12, "{wide:?}, tiles over {split_pairs} pairs split, {groups} groups: S err/max {es}");
+                    assert!(es < 1e-12, "{wide:?}, {form:?}, tiles over {split_pairs} pairs split, {groups} groups: S err/max {es}");
                 }
             }
         }
@@ -3419,9 +3631,9 @@ mod tests {
     fn external_w_replaces_the_work_section_and_survives_replay() {
         let dev = device();
         let (h, rhs, sym) = checkerboard(5, 3, 7);
-        for wide in wides(&*dev) {
+        for (wide, form) in wides_and_forms(&dev) {
             for f32_reduction in [false, true] {
-                let params = GpuSchurParams { f32_reduction, ..Default::default() };
+                let params = GpuSchurParams { f32_reduction, ..form };
                 let mut owned = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
                 let mut shared = GpuSchur::with_external_w(&dev, &sym, h.symbolic(), wide, &params).unwrap();
                 let bytes = shared.external_w_bytes();
@@ -3533,7 +3745,8 @@ mod tests {
     /// grouped by tile of S in storage order: a tile (a, b) holds every
     /// pair (oa, ob) of one eliminated block's observers with kept(oa) = a
     /// and kept(ob) = b, in no fixed order, as W's offset of oa, the
-    /// coupling tile's offset of ob and ob's sizes: the column's
+    /// coupling tile's offset of ob (with S from W alone, W's offset of
+    /// ob) and ob's sizes: the column's
     /// (SK_PAIR_DIMS) where the column's observers share them, else a word
     /// of the pair's own (PAIR_SIDE_AT). The column's word holds its width
     /// in either case. The plan counts the pairs by tile (ST_PAIR_PTR) and
@@ -3544,13 +3757,15 @@ mod tests {
     /// before the poses, none.
     #[test]
     fn the_device_writes_each_tiles_pairs() {
-        for (poses, landmarks, uniform, seed) in [(10, 30, false, 2), (12, 60, false, 4), (6, 40, false, 5), (10, 30, true, 2), (12, 60, true, 4)] {
+        let systems = [(10, 30, false, 2), (12, 60, false, 4), (6, 40, false, 5), (10, 30, true, 2), (12, 60, true, 4)];
+        for (root_w, (poses, landmarks, uniform, seed)) in [false, true].into_iter().flat_map(|r| systems.map(|s| (r, s))) {
             let (h, _, _, elim) = if uniform { ba_like_uniform(poses, landmarks, 0, seed) } else { ba_like(poses, landmarks, seed) };
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
             let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
             let w = &p.words;
             let (ssym, kept, eptr, so) = (&sym.s, sym.obs_kept(), sym.elim_obs_ptr(), w[SO] as usize);
-            let rec = |oa: usize, ob: usize| [w[so + SO_REC * oa + SO_W_OFF], w[so + SO_REC * ob + SO_CA_OFF], w[so + SO_REC * ob + SO_DIMS]];
+            let col_off = if root_w { SO_W_OFF } else { SO_CA_OFF };
+            let rec = |oa: usize, ob: usize| [w[so + SO_REC * oa + SO_W_OFF], w[so + SO_REC * ob + col_off], w[so + SO_REC * ob + SO_DIMS]];
             let mut want: std::collections::HashMap<(usize, usize), Vec<[u32; 3]>> = std::collections::HashMap::new();
             for slot in 0..eptr.len() - 1 {
                 for i in eptr[slot] as usize..eptr[slot + 1] as usize {
@@ -3588,7 +3803,7 @@ mod tests {
                 assert!(!mixed.is_empty() && p.side > 0, "a pose's observers differ in sizes");
             }
             let dev = device();
-            let g = GpuSchur::new(&dev, &sym, h.symbolic(), wide(&*dev)).unwrap();
+            let g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &GpuSchurParams { root_w: Some(root_w), ..Default::default() }).unwrap();
             let mut px = vec![0u32; PX_REC * p.np + p.side];
             dev.read(&g.expanded, 0, bytemuck::cast_slice_mut(&mut px)).unwrap();
             for b in 0..ssym.nblk_cols() {
@@ -3940,18 +4155,18 @@ mod tests {
         let (h, _, rhs, elim) = ba_like(40, 300, 5);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
         let dev = device();
-        for wide in wides(&*device()) {
+        for (wide, form) in wides_and_forms(&dev) {
             for groups in [1, 4] {
                 let reduce = |lanes| {
                     let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS);
-                    let params = GpuSchurParams { tile_groups: Some(groups), ..Default::default() };
+                    let params = GpuSchurParams { tile_groups: Some(groups), ..form };
                     let mut g = GpuSchur::build_lanes(&dev, p, h.symbolic().val_count(), wide.into(), lanes, &params, false).unwrap();
                     g.reduce(h.vals(), &rhs).unwrap();
                     g.download().unwrap()
                 };
                 let ((s64, r64), (s32, r32)) = (reduce(64), reduce(32));
                 let (es, er) = (err_max(&s64, &s32), err_max(&r64, &r32));
-                assert!(es < 1e-12 && er < 1e-12, "{wide:?}, {groups} groups: S {es}, rhs {er}");
+                assert!(es < 1e-12 && er < 1e-12, "{wide:?}, {form:?}, {groups} groups: S {es}, rhs {er}");
             }
         }
     }
@@ -4360,12 +4575,12 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     fn the_kernels_keep_their_arrays_in_registers_in(wide: Wide) {
         let (h, _, _, _, sym, _) = setup(10, 30, 2);
-        for groups in [1, 2, 4, 8] {
-            let params = GpuSchurParams { tile_groups: Some(groups), ..Default::default() };
+        for (groups, form) in [1, 2, 4, 8].into_iter().flat_map(|g| forms().map(|f| (g, f))) {
+            let params = GpuSchurParams { tile_groups: Some(groups), ..form };
             let g = GpuSchur::with_params(&device(), &sym, h.symbolic(), wide, &params).unwrap();
             let k = &g.k;
-            for (name, kernel) in [("elim", &k.elim), ("tiles", &k.tiles), ("rhs", &k.rhs), ("backsub", &k.backsub), ("pairs", &k.pairs), ("kobs", &k.kobs), ("kt", &k.kt)] {
-                assert_eq!(kernel.local_bytes().unwrap(), 0, "{wide:?} k_schur_{name}, {groups} tile groups: {} registers", kernel.registers().unwrap());
+            for (name, kernel) in [("elim", &k.elim), ("w", &k.w), ("tiles", &k.tiles), ("tile_parts", &k.tile_parts), ("rhs", &k.rhs), ("backsub", &k.backsub), ("pairs", &k.pairs), ("kobs", &k.kobs), ("kt", &k.kt)] {
+                assert_eq!(kernel.local_bytes().unwrap(), 0, "{wide:?} k_schur_{name}, {groups} tile groups, {form:?}: {} registers", kernel.registers().unwrap());
             }
         }
     }

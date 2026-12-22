@@ -11,8 +11,13 @@
 // per unit: the device's lockstep width, 32 or 64), TILE_WARPS (its units
 // per block), TILE_GROUPS (a unit's lane groups), ACC (the widest kept
 // block's square over a group's lanes, rounded up: the entries of a tile of
-// S per lane), and RWARPS and SWARPS (the warps a kept block takes in
-// k_schur_rhs and in k_symv_sub);
+// S per lane), RWARPS and SWARPS (the warps a kept block takes in
+// k_schur_rhs and in k_symv_sub), ROOT_W (1: W_o = C_o L_e^-T, D_e =
+// L_e L_e^T, and S subtracts W_oa W_ob^T; 0: W_o = C_o D_e^-1, and S
+// subtracts W_oa C_ob^T), ROW_LANES (1: tiles are summed by rows, sum_rows)
+// and for it KWX (the widest kept block), ROW_PAIRS (the pairs a step),
+// ROW_STRIDE (the values from one pair's rows in shared memory to the
+// next's) and UNIT_VALUES (a unit's values in shared memory);
 // the plan header's slots (SE, SO, ST_*, OBS_KEPT, SK_*, SB_*; SHEADER of
 // them), the words of
 // an eliminated block's record (SE_*, SE_REC of them, in the table at SE),
@@ -80,11 +85,16 @@ KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, 
             }
         }
     }
+#if ROOT_W
+#define ELIM_DIAG(j) a[(j) + (j) * EW]
+#else
+#define ELIM_DIAG(j) piv[j]
+#endif
 #pragma unroll
     for (u32 j = 0; j < EW; j++)
 #pragma unroll
         for (u32 i = 0; i < EW; i++)
-            if (i < w && j < w && i >= j) dfac[doff + i + j * w] = i == j ? R(1.0f) / piv[j] : a[i + j * EW] / a[j + j * EW];
+            if (i < w && j < w && i >= j) dfac[doff + i + j * w] = i == j ? R(1.0f) / ELIM_DIAG(j) : a[i + j * EW] / a[j + j * EW];
     R t[EW];
 #pragma unroll
     for (u32 i = 0; i < EW; i++) t[i] = i < w ? to_r(rhs[orig + i]) : R(0.0f);
@@ -96,7 +106,8 @@ KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, 
 
 // Stage 2, KW threads per observer, one per row of W_o (those past wo
 // idle): row i of W_o = C_o D_e^-1, row-major wo x we, the row of C_o
-// solved with D's factor (ldlt_solve). An observer's threads read and
+// solved with D's factor (ldlt_solve); with ROOT_W, of W_o = C_o L_e^-T,
+// D_e = L_e L_e^T (ldlt_root_solve). An observer's threads read and
 // write neighbouring rows; W is laid out by kept block (SO_W_OFF), so the
 // observers of one eliminated block write apart.
 KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT dfac, GLOBAL R* RESTRICT w, u32 no) {
@@ -116,7 +127,11 @@ KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PA
     R c[EW];
 #pragma unroll
     for (u32 k = 0; k < EW; k++) c[k] = k < we ? to_r(coupling(h, ca, trans, wo, we, i, k)) : R(0.0f);
+#if ROOT_W
+    ldlt_root_solve(dfac + doff, we, c);
+#else
     ldlt_solve(dfac + doff, we, c);
+#endif
 #pragma unroll
     for (u32 l = 0; l < EW; l++)
         if (l < we) w[woff + i * we + l] = c[l];
@@ -138,6 +153,12 @@ KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PA
 // are copied once into its group's shared memory as they lie in memory; in
 // f64 the products go straight into the accumulators. A unit's tile is the
 // same in all its lanes, so are its plan words (scalar loads on AMD).
+// With ROOT_W, W_o = C_o L_e^-T, D_e = L_e L_e^T, and a pair's product is
+// W_oa W_ob^T, the same sum with both sides read from w: read C_ob below
+// and in tile_products as W_ob.
+// With ROW_LANES (and ROOT_W), a tile whose pairs are all as wide as the
+// widest eliminated block is summed by rows instead (sum_rows); the loop
+// over the groups' pairs takes the other tiles.
 // A unit's barrier: its lockstep width's, or, when a unit is wider than the
 // device's lockstep width (TILE_WARPS 1), the block's.
 #if TILE_WARPS == 1
@@ -146,6 +167,46 @@ KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PA
 #define UNIT_BARRIER() WARP_BARRIER()
 #endif
 #define GROUP_LANES (TILE_LANES / TILE_GROUPS)
+
+// A pair's column side as it lies in memory: the array it is in, the
+// observer's word with its offset there, and whether it is row-major.
+#if ROOT_W
+typedef R ColValue;
+#define COL_VALUES(h, w) (w)
+#define COL_OFF SO_W_OFF
+#define COL_TRANS(d) 1u
+#else
+typedef V ColValue;
+#define COL_VALUES(h, w) (h)
+#define COL_OFF SO_CA_OFF
+#define COL_TRANS(d) DIMS_TRANS(d)
+#endif
+
+// Whether a group has a lane for every value of a pair's side, and loads a
+// side in one step without a loop. AMD's compiler keeps the loop and waits
+// for each load in it. Not measured on CUDA and Metal, off there.
+#if GROUP_LANES >= KW * EW && (ARAEL_HIP || ARAEL_CPU)
+#define ONE_STEP_LOADS 1
+
+// A pair's two sides into its group's shared memory, lane `l` of the group:
+// `na` values at `a` to ws, `nc` at `c` to cs.
+DEVICE_INLINE void load_pair(SHARED_PTR R* ws, SHARED_PTR R* cs, GLOBAL const R* a, GLOBAL const ColValue* c, u32 l, u32 na, u32 nc) {
+    if (na == nc) {
+        // both loads out before either is waited for
+        if (l < na) {
+            R x = a[l];
+            R y = to_r(c[l]);
+            ws[l] = x;
+            cs[l] = y;
+        }
+    } else {
+        if (l < na) ws[l] = a[l];
+        if (l < nc) cs[l] = to_r(c[l]);
+    }
+}
+#else
+#define ONE_STEP_LOADS 0
+#endif
 
 // v + a c, a and c zeros where not `on` (past a group's pair's width;
 // always on with one group).
@@ -193,19 +254,125 @@ DEVICE_INLINE void tile_products(THREAD R* acc, THREAD const u32* ij, u32 n, u32
     }
 }
 
+// The tile kernels' shared memory, in R (schur.rs, tiles_shared_bytes): the
+// groups' W_oa, their C_ob from CS_AT on, and from RED_AT on the units' sums
+// of a split tile; SIDE_AT is a group's side among either's. With ROW_LANES
+// a unit's W_oa and C_ob lie together, in UNIT_VALUES values that also
+// serve sum_rows.
+#if ROW_LANES
+#define CS_AT (TILE_GROUPS * KW * EW)
+#define RED_AT (TILE_WARPS * UNIT_VALUES)
+#define SIDE_AT(unit, g) ((unit) * UNIT_VALUES + (g) * KW * EW)
+#else
+#define CS_AT (TILE_WARPS * TILE_GROUPS * KW * EW)
+#define RED_AT (2 * TILE_WARPS * TILE_GROUPS * KW * EW)
+#define SIDE_AT(unit, g) (((unit) * TILE_GROUPS + (g)) * KW * EW)
+#endif
+
+#if ROW_LANES
+// A row of W: EWX consecutive values, one load.
+struct Row {
+    R v[EWX];
+};
+
+// The products of the pairs [p0, p1) of a tile whose pairs all have EWX
+// columns, a lane a row: adds the sum of entry (i, j) to acc[m] of the lane
+// of the unit's first group that owns it (ij[m]); the other groups' acc stay.
+// A step takes ROW_PAIRS consecutive pairs, KWX lanes each: a pair's lane i
+// holds row i of W_oa in registers and copies row i of W_ob to shared
+// memory, then adds row i of W_oa W_ob^T to the pairs' sum so far. So a step
+// is one load a side and as many products a lane as a pair has values, over
+// ROW_PAIRS pairs. The unit takes the steps `first`, first + step, ...
+// K: KWX where the tile is KWX x KWX, the loops without conditions; 0 for
+// any other.
+template <u32 K>
+DEVICE_INLINE void sum_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 wc, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
+    u32 rg = lane / KWX;
+    u32 i = lane - rg * KWX;
+    bool row_a = rg < ROW_PAIRS && (K != 0 || i < wr);
+    bool row_b = rg < ROW_PAIRS && (K != 0 || i < wc);
+    // the pair's rows of W_ob
+    SHARED_PTR R* b = sh + rg * ROW_STRIDE;
+    R part[KWX];
+#pragma unroll
+    for (u32 j = 0; j < KWX; j++) part[j] = 0.0f;
+    for (u32 q = p0 + first * ROW_PAIRS; q < p1; q += step * ROW_PAIRS) {
+        u32 p = q + rg;
+        Row ra;
+        // the previous step's reads are done
+        UNIT_BARRIER();
+        if (p < p1 && (row_a || row_b)) {
+            GLOBAL const u32* rec = pairs + PX_REC * p;
+            u32 wa = rec[PX_W_OFF] + i * EWX;
+            u32 wb = rec[PX_C_OFF] + i * EWX;
+            if (row_a) ra = *(GLOBAL const Row*)(w + wa);
+            if (row_b) {
+                Row rb = *(GLOBAL const Row*)(w + wb);
+#pragma unroll
+                for (u32 k = 0; k < EWX; k++) b[i * EWX + k] = rb.v[k];
+            }
+        }
+        UNIT_BARRIER();
+        if (p < p1 && row_a) {
+#pragma unroll
+            for (u32 j = 0; j < KWX; j++) {
+                if (K != 0 || j < wc) {
+#if R_DF32
+                    // df32: the pair's sum first, then one accurate addition
+                    R v = 0.0f;
+#pragma unroll
+                    for (u32 k = 0; k < EWX; k++) v = r_fma(v, ra.v[k], b[j * EWX + k]);
+                    part[j] += v;
+#else
+#pragma unroll
+                    for (u32 k = 0; k < EWX; k++) part[j] = r_fma(part[j], ra.v[k], b[j * EWX + k]);
+#endif
+                }
+            }
+        }
+    }
+    // the pairs' sums, added in the lanes that own the entries
+    UNIT_BARRIER();
+    if (row_a) {
+#pragma unroll
+        for (u32 j = 0; j < KWX; j++) sh[(rg * KWX + j) * KWX + i] = part[j];
+    }
+    UNIT_BARRIER();
+#pragma unroll
+    for (u32 m = 0; m < ACC; m++) {
+        if (lane % TILE_GROUPS == 0 && lane / TILE_GROUPS + GROUP_LANES * m < n) {
+            SHARED_PTR const R* e = sh + (ij[m] >> 16) * KWX + (ij[m] & 0xffffu);
+#pragma unroll
+            for (u32 o = 0; o < ROW_PAIRS; o++) acc[m] += e[o * KWX * KWX];
+        }
+    }
+}
+
+// Sums the pairs [p0, p1) of a tile of column word `cd` by sum_rows where
+// it has pairs and they are all EWX wide: whether it did.
+DEVICE_INLINE bool tile_by_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 cd, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
+    if (p0 >= p1 || (cd & PAIR_MIXED) || DIMS_WE(cd) != EWX) return false;
+    u32 wc = DIMS_WO(cd);
+    if (wr == KWX && wc == KWX) sum_rows<KWX>(acc, ij, lane, n, wr, wc, p0, p1, first, step, pairs, w, sh);
+    else sum_rows<0>(acc, ij, lane, n, wr, wc, p0, p1, first, step, pairs, w, sh);
+    return true;
+}
+#endif
+
 // Each pair's expanded record (PX_REC words) for k_schur_tiles, grouped by
 // tile of S from the tile's first pair (ST_PAIR_PTR): of its observer of
 // the tile's row block (oa) the value offset of W in w, of its observer of
-// the column block (ob) the value offset of its coupling tile in h; ob's
-// sizes are the column's SK_PAIR_DIMS, or, when the column's observers
-// differ in sizes (PAIR_MIXED), written at PAIR_SIDE_AT plus the pair's
-// place. Once per structure, a thread a pair: its eliminated block found
-// among the blocks' first pairs (SE_PAIR_PTR), within the block its k-th
-// pair, by ob then oa: (oa, ob) = (first + i, first + j) with k = j (j + 1)
-// / 2 + i, i <= j (so kept(oa) <= kept(ob)); the tile of row kept(oa)
-// found in column kept(ob)'s tiles (SK_T_PTR, their rows ascending in
-// ST_A), the pair's place in the tile taken from the tile's counter (cnt,
-// zeroed): a tile's pairs in no fixed order.
+// the column block (ob) the value offset of its coupling tile in h (with
+// ROOT_W, of its W in w); ob's sizes are the column's SK_PAIR_DIMS, or,
+// when the column's observers differ in sizes (PAIR_MIXED), written at
+// PAIR_SIDE_AT plus the pair's place. Once per structure, a thread a
+// pair: its eliminated block found among the blocks' first pairs
+// (SE_PAIR_PTR), within the block its k-th pair, by ob then oa: (oa, ob) =
+// (first + i, first + j) with k = j (j + 1) / 2 + i, i <= j (so kept(oa) <=
+// kept(ob)); the tile of row kept(oa) found in column kept(ob)'s tiles
+// (SK_T_PTR, their rows ascending in ST_A), the pair's place in the tile
+// taken from the tile's counter (cnt, zeroed): a tile's pairs in no fixed
+// order.
 KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL u32* RESTRICT cnt, GLOBAL u32* RESTRICT px, u32 np, u32 ne) {
     SHARED u32 first_e[1];
     GLOBAL const u32* pp = plan + H.w[SE_PAIR_PTR];
@@ -252,7 +419,7 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
     GLOBAL const u32* rb = plan + H.w[SO] + SO_REC * ob;
     u32 at = plan[H.w[ST_PAIR_PTR] + lo] + atomic_add(cnt + lo, 1u);
     px[PX_REC * at + PX_W_OFF] = plan[H.w[SO] + SO_REC * oa + SO_W_OFF];
-    px[PX_REC * at + PX_C_OFF] = rb[SO_CA_OFF];
+    px[PX_REC * at + PX_C_OFF] = rb[COL_OFF];
     if (plan[H.w[SK_PAIR_DIMS] + b] & PAIR_MIXED) px[H.w[PAIR_SIDE_AT] + at] = rb[SO_DIMS];
 }
 
@@ -264,11 +431,9 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
 #define TILES_ENTRY KERNEL_THREADS(TILE_LANES * TILE_WARPS)
 #endif
 TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT pairs, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT s) {
-    // the launch's shared memory (schur.rs, tiles_shared_bytes): the groups'
-    // W_oa, their C_ob, the units' sums of a split tile, in R
     DYNAMIC_SHARED(R, ws_all);
-    SHARED_PTR R* cs_all = ws_all + TILE_WARPS * TILE_GROUPS * KW * EW;
-    SHARED_PTR R* red = cs_all + TILE_WARPS * TILE_GROUPS * KW * EW;
+    SHARED_PTR R* cs_all = ws_all + CS_AT;
+    SHARED_PTR R* red = ws_all + RED_AT;
     u32 lane = thread_x() % TILE_LANES;
     // the groups interleaved, so each 32-lane warp holds all of them and
     // their sums are shuffles
@@ -283,8 +448,8 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
     // a unit without a tile ends here; a split block has no idle unit, and
     // only it waits for the whole block
     if (t == NONE) return;
-    SHARED_PTR R* ws = ws_all + (unit * TILE_GROUPS + g) * KW * EW;
-    SHARED_PTR R* cs = cs_all + (unit * TILE_GROUPS + g) * KW * EW;
+    SHARED_PTR R* ws = ws_all + SIDE_AT(unit, g);
+    SHARED_PTR R* cs = cs_all + SIDE_AT(unit, g);
     u32 val = plan[H.w[ST_VAL_OFF] + t];
     u32 wr = plan[H.w[ST_WR] + t];
     u32 a = plan[H.w[ST_A] + t];
@@ -322,6 +487,9 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
         }
         ij[m] = i | (j << 16);
     }
+#if ROW_LANES
+    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, split ? unit : 0u, split ? TILE_WARPS : 1u, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
+#endif
     // a unit's steps, every TILE_WARPS-th of a split tile
     u32 stride = (split ? TILE_WARPS : 1u) * TILE_GROUPS;
     for (u32 q = p0 + (split ? unit * TILE_GROUPS : 0u); q < p1; q += stride) {
@@ -341,7 +509,7 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
             cb = pairs[pr + PX_C_OFF];
             u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
             we = DIMS_WE(db);
-            tb = DIMS_TRANS(db);
+            tb = COL_TRANS(db);
             wb = wc;
         }
         // the step's widest pair, uniform in the unit (one group's too, for
@@ -358,8 +526,12 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
         // W_oa (row-major wr x we) and C_ob as H holds it (coupling(): row j
         // at j we when transposed, else column k at k wb), both contiguous:
         // one pass of coalesced loads, no index division
+#if ONE_STEP_LOADS
+        load_pair(ws, cs, w + woff, COL_VALUES(h, w) + cb, l, wr * we, wc * we);
+#else
         for (u32 x = l; x < wr * we; x += GROUP_LANES) ws[x] = w[woff + x];
-        for (u32 x = l; x < wc * we; x += GROUP_LANES) cs[x] = to_r(h[cb + x]);
+        for (u32 x = l; x < wc * we; x += GROUP_LANES) cs[x] = to_r(COL_VALUES(h, w)[cb + x]);
+#endif
         UNIT_BARRIER();
         // entry (j, k) of C_ob at cs[j cj + k ck]
         u32 cj = tb != 0 ? we : 1u;
@@ -420,9 +592,9 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
 // steps are k_schur_tiles': change both together.
 TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT parts, GLOBAL const u32* RESTRICT pairs, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT sums) {
     DYNAMIC_SHARED(R, ws_all);
-    SHARED_PTR R* cs_all = ws_all + TILE_WARPS * TILE_GROUPS * KW * EW;
+    SHARED_PTR R* cs_all = ws_all + CS_AT;
 #if TILE_WARPS > 1
-    SHARED_PTR R* red = cs_all + TILE_WARPS * TILE_GROUPS * KW * EW;
+    SHARED_PTR R* red = ws_all + RED_AT;
 #endif
     u32 lane = thread_x() % TILE_LANES;
     u32 g = lane % TILE_GROUPS;
@@ -430,8 +602,8 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
     u32 unit = warp_uniform(thread_x() / TILE_LANES);
     GLOBAL const u32* part = parts + PT_REC * block_x();
     u32 t = warp_uniform(part[PT_TILE]);
-    SHARED_PTR R* ws = ws_all + (unit * TILE_GROUPS + g) * KW * EW;
-    SHARED_PTR R* cs = cs_all + (unit * TILE_GROUPS + g) * KW * EW;
+    SHARED_PTR R* ws = ws_all + SIDE_AT(unit, g);
+    SHARED_PTR R* cs = cs_all + SIDE_AT(unit, g);
     u32 wr = plan[H.w[ST_WR] + t];
     u32 b = plan[H.w[ST_B] + t];
     bool diag = plan[H.w[ST_A] + t] == b;
@@ -461,6 +633,9 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
         }
         ij[m] = i | (j << 16);
     }
+#if ROW_LANES
+    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, unit, TILE_WARPS, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
+#endif
     u32 stride = TILE_WARPS * TILE_GROUPS;
     for (u32 q = p0 + unit * TILE_GROUPS; q < p1; q += stride) {
         u32 p = q + g;
@@ -475,7 +650,7 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
             cb = pairs[pr + PX_C_OFF];
             u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
             we = DIMS_WE(db);
-            tb = DIMS_TRANS(db);
+            tb = COL_TRANS(db);
             wb = wc;
         }
         u32 wu = we;
@@ -486,8 +661,12 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
         }
         wu = warp_uniform(wu);
         UNIT_BARRIER();
+#if ONE_STEP_LOADS
+        load_pair(ws, cs, w + woff, COL_VALUES(h, w) + cb, l, wr * we, wc * we);
+#else
         for (u32 x = l; x < wr * we; x += GROUP_LANES) ws[x] = w[woff + x];
-        for (u32 x = l; x < wc * we; x += GROUP_LANES) cs[x] = to_r(h[cb + x]);
+        for (u32 x = l; x < wc * we; x += GROUP_LANES) cs[x] = to_r(COL_VALUES(h, w)[cb + x]);
+#endif
         UNIT_BARRIER();
         u32 cj = tb != 0 ? we : 1u;
         u32 ck = tb != 0 ? 1u : wb;
