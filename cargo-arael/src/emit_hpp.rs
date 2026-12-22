@@ -454,7 +454,7 @@ fn field_cpp(
         "component" => match of {
             "TransformParam" | "TransformParamF"
             | "ScaledTransformParam" | "ScaledTransformParamF" => {
-                let f32 = of.ends_with('F');
+                let f32 = f.component_is_f32();
                 let scaled = of.starts_with("Scaled");
                 let (v3, q, sc) = if f32 {
                     ("vect3f", "quaternf", "float")
@@ -506,7 +506,7 @@ fn field_cpp(
                      \x20   }}\n", fns.join(", ")));
             }
             "UnitVecParam" | "UnitVecParamF" => {
-                let v3 = if of == "UnitVecParamF" { "vect3f" } else { "vect3d" };
+                let v3 = if f.component_is_f32() { "vect3f" } else { "vect3d" };
                 cpp.ffi.push_str(&format!(
                     "{v3} {prefix}_{name}_unit(const {owner}*);\n\
                      void {prefix}_{name}_set_unit({owner}*, {v3});\n\
@@ -524,7 +524,7 @@ fn field_cpp(
                      \x20   {v3} {name}_unit_d1() const {{ return ffi::{prefix}_{name}_unit_d1(h_); }}\n"));
             }
             "AngleParam" | "AngleParamF" => {
-                let (sc, m) = if of == "AngleParamF" {
+                let (sc, m) = if f.component_is_f32() {
                     ("float", "matrix2f")
                 } else {
                     ("double", "matrix2d")

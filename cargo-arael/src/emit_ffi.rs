@@ -766,7 +766,7 @@ fn field_accessors(
         "component" => match of {
             "TransformParam" | "TransformParamF"
             | "ScaledTransformParam" | "ScaledTransformParamF" => {
-                let f32 = of.ends_with('F');
+                let f32 = f.component_is_f32();
                 let scaled = of.starts_with("Scaled");
                 let (v3, q, sc) = if f32 {
                     ("CVec3F32", "CQuatF32", "f32")
@@ -796,7 +796,7 @@ fn field_accessors(
                 }
             }
             "UnitVecParam" | "UnitVecParamF" => {
-                let v3 = if of == "UnitVecParamF" { "CVec3F32" } else { "CVec3F64" };
+                let v3 = if f.component_is_f32() { "CVec3F32" } else { "CVec3F64" };
                 rw(out, &format!("{fn_prefix}_{name}"), "unit", ptr_ty, access, v3,
                     &format!("{access}.{name}.unit.into()"),
                     &format!("{access}.{name}.unit = v.into();"));
@@ -815,7 +815,7 @@ pub unsafe extern \"C\" fn {fn_prefix}_{name}_unit_d{i}(p: *const {ptr_ty}) -> {
                 }
             }
             "AngleParam" | "AngleParamF" => {
-                let (sc, m) = if of == "AngleParamF" {
+                let (sc, m) = if f.component_is_f32() {
                     ("f32", "CMat2F32")
                 } else {
                     ("f64", "CMat2F64")

@@ -257,7 +257,7 @@ fn field_accessors(
         "component" => match of {
             "TransformParam" | "TransformParamF"
             | "ScaledTransformParam" | "ScaledTransformParamF" => {
-                let f32 = of.ends_with('F');
+                let f32 = f.component_is_f32();
                 let scaled = of.starts_with("Scaled");
                 let (v3, q, sc) = if f32 { ("vect3f", "quaternf", "f32") } else { ("vect3d", "quaternd", "f64") };
                 rw(out, &format!("{js}Translation"), &conv(v3).unwrap(), &format!("e.{name}.translation"));
@@ -276,7 +276,7 @@ fn field_accessors(
                 }
             }
             "UnitVecParam" | "UnitVecParamF" => {
-                let v3 = if of == "UnitVecParamF" { "vect3f" } else { "vect3d" };
+                let v3 = if f.component_is_f32() { "vect3f" } else { "vect3d" };
                 rw(out, &format!("{js}Unit"), &conv(v3).unwrap(), &format!("e.{name}.unit"));
                 rw(out, &format!("{js}Optimize"), &conv("bool").unwrap(), &format!("e.{name}.optimize"));
                 for i in 0..2 {
@@ -284,7 +284,7 @@ fn field_accessors(
                 }
             }
             "AngleParam" | "AngleParamF" => {
-                let (sc, m2) = if of == "AngleParamF" { ("f32", "matrix2f") } else { ("f64", "matrix2d") };
+                let (sc, m2) = if f.component_is_f32() { ("f32", "matrix2f") } else { ("f64", "matrix2d") };
                 rw(out, &format!("{js}Angle"), &conv(sc).unwrap(), &format!("e.{name}.angle.value"));
                 rw(out, &format!("{js}AngleOptimize"), &conv("bool").unwrap(), &format!("e.{name}.angle.optimize"));
                 let to = conv(m2).unwrap().to.replace("{x}", &format!("e.{name}.rotation_matrix()"));

@@ -235,6 +235,11 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) ->
                     Some(l) if l.component => {
                         parts.push("\"kind\": \"component\"".into());
                         parts.push(format!("\"of\": {}", q(inner)));
+                        // The registry name omits the type argument. Two fields
+                        // of the same built-in can have different precisions.
+                        if l.spelled_types.is_empty() && let scalar @ ("f32" | "f64") = generic_inner(bare) {
+                            parts.push(format!("\"scalar\": {}", q(scalar)));
+                        }
                     }
                     Some(l) if !l.fields.is_empty() => {
                         parts.push("\"kind\": \"struct\"".into());
@@ -399,6 +404,32 @@ mod tests {
         assert!(!json.contains("<T>"), "{json}");
         assert!(json.contains("\"ScgPt\": {\n      \"role\": \"entity\",\n      \"param_count\": 2,\n      \"generic\": true,"), "{json}");
         assert!(!json.contains("\"ScgWorld\": {\n      \"role\": \"root\",\n      \"param_count\": 0,\n      \"generic\""), "{json}");
+    }
+
+    #[test]
+    fn builtin_components_keep_their_field_precision() {
+        let fields = [
+            ("pose", "TransformParam", "arael::transform::TransformParam<T>"),
+            ("scaled", "ScaledTransformParam", "ScaledTransformParam<T>"),
+            ("dir", "UnitVecParam", "UnitVecParam<T>"),
+            ("heading", "AngleParam", "AngleParam<T>"),
+            ("wide", "TransformParam", "TransformParam<f64>"),
+            ("single", "TransformParam", "TransformParam<f32>"),
+        ];
+        store("ScbPose", SymLayout {
+            scalar_generic: Some("T".into()),
+            fields: fields.iter().map(|&(n, ty, _)| (n.into(), SymFieldType::Struct(ty.into()))).collect(),
+            spelled_types: fields.iter().map(|&(n, _, sp)| (n.into(), sp.into())).collect(),
+            ..Default::default()
+        });
+        for precision in ["f32", "f64"] {
+            let json = build_json("ScbWorld", precision, false, false, &["ScbPose".into()]);
+            for (name, ty, _) in fields {
+                let scalar = match name { "wide" => "f64", "single" => "f32", _ => precision };
+                let row = format!(r#""name": "{name}", "kind": "component", "of": "{ty}", "scalar": "{scalar}""#);
+                assert!(json.contains(&row), "{json}");
+            }
+        }
     }
 
     // A non-generic struct naming a generic entity at a precision reads as

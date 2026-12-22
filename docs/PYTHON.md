@@ -310,6 +310,10 @@ vn.h[1][3]                   # 0.4
 
 ### Transforms
 
+Transform views and columns use the field's precision. For example,
+`TransformParam<T>` in `Pose<f32>` uses `vect3f` and `quaternf`.
+An explicit `TransformParam<f64>` on the same pose keeps double precision.
+
 A `TransformParam` or `ScaledTransformParam` field is reachable two
 ways. The flat properties, `frame.pose_translation`,
 `frame.pose_rotation`, `frame.pose_optimize_translation`, and for the

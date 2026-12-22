@@ -81,6 +81,15 @@ pub struct Constraint {
 }
 
 impl Field {
+    /// Built-in component precision. Aliases and older sidecars encode
+    /// f32 with a trailing F and default to f64.
+    pub(crate) fn component_is_f32(&self) -> bool {
+        match self.scalar.as_deref() {
+            Some(scalar) => scalar == "f32",
+            None => self.of.as_deref().is_some_and(|name| name.ends_with('F')),
+        }
+    }
+
     /// The scalar of a rotation parameter's `value`: the field's scalar,
     /// or for the `mixed` variant its wide scalar, which has to be `f32`
     /// or `f64` to cross an interface. A `df32` value has no interface

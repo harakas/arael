@@ -170,7 +170,7 @@ pub fn leaves(model: &Model, t: &Type) -> Vec<Leaf> {
             "component" => match of {
                 "TransformParam" | "TransformParamF"
                 | "ScaledTransformParam" | "ScaledTransformParamF" => {
-                    let f32 = of.ends_with('F');
+                    let f32 = f.component_is_f32();
                     let scaled = of.starts_with("Scaled");
                     let (v3, q) = if f32 { ("vect3f", "quaternf") } else { ("vect3d", "quaternd") };
                     out.push(leaf(&format!("{name}_translation"),
@@ -194,14 +194,14 @@ pub fn leaves(model: &Model, t: &Type) -> Vec<Leaf> {
                     }
                 }
                 "UnitVecParam" | "UnitVecParamF" => {
-                    let v3 = if of == "UnitVecParamF" { "vect3f" } else { "vect3d" };
+                    let v3 = if f.component_is_f32() { "vect3f" } else { "vect3d" };
                     out.push(leaf(&format!("{name}_unit"), &format!("{name}.unit"),
                                   math_ty(v3).expect("builtin")));
                     out.push(leaf(&format!("{name}_optimize"), &format!("{name}.optimize"),
                                   LeafTy::Bool));
                 }
                 "AngleParam" | "AngleParamF" => {
-                    let sc = if of == "AngleParamF" { LeafTy::F32 } else { LeafTy::F64 };
+                    let sc = if f.component_is_f32() { LeafTy::F32 } else { LeafTy::F64 };
                     out.push(leaf(&format!("{name}_angle"),
                                   &format!("{name}.angle.value"), sc));
                     out.push(leaf(&format!("{name}_angle_optimize"),

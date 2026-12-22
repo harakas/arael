@@ -59,7 +59,7 @@ Each field has `name`, a `kind`, and kind-specific keys:
 | `data` | `of` (type spelling), `symbolic` (optional, `true`) | plain scalar or math value (`f64`, `bool`, `vect3f`, `matrix3f`, `quaternd`, ...). Symbolic fields are computed reads in constraint bodies but stay settable data |
 | `param` | `of` (inner type), `params` (scalar count) | `Param<T>` -- optimized value |
 | `euler_param` | `variant` (`simple` / `universal` / `mixed` / `rotvec`), `scalar`, `params`; for `mixed` also `wide`, the scalar of its `value` (`f64`, or `df32`, which the generators do not map) | rotation parameter (`SimpleEulerAngleParam`, `EulerAngleParam`, `MixedEulerAngleParam<T, H>`, `QuaternionParam`) |
-| `component` | `of` | compound parameter field (`#[arael(component)]` type); its params fold into this struct's count |
+| `component` | `of`, optional `scalar` | compound parameter field. Its parameters count towards the containing struct. For built-ins with a float argument, `scalar` gives the resolved `f32` or `f64` |
 | `struct` | `of` | direct-composed sub-model |
 | `optional` | `of` | `Option<Entity>` -- zero or one instance |
 | `collection` | `container` (`vec` / `deque` / `arena`), `of` (element type), `spelled` (full spelling) | entity collection |
@@ -76,6 +76,11 @@ an interface.
 
 - Field order is declaration order; type order is sorted by name.
   Output is deterministic for a given model.
+- Built-in components keep their bare type name in `of`. For example,
+  `TransformParam<T>` in an f32 entity has `"of": "TransformParam"` and
+  `"scalar": "f32"`. An explicit `TransformParam<f64>` keeps `"scalar": "f64"`.
+  Without `scalar`, an `F` suffix such as `TransformParamF` means f32.
+  The unsuffixed default is f64.
 - `collection.of` comes from the registry (reliable); `spelled` is the
   literal source spelling for generators that need the container
   flavor (`refs::Vec` vs `std::vec::Vec`).

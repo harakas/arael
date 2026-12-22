@@ -227,6 +227,10 @@ views are named by their container's nature: `PathPosesDeque`,
   sub-models: their fields (set-before / read-after values included)
   behind an accessor. Entity wrappers carry
   `static constexpr param_count`.
+- Built-in components use the field's precision in both accessors and
+  columns. For example, `TransformParam<T>` in `Pose<f32>` exposes
+  `vect3f` and `quaternf`, while `TransformParam<f64>` on the same pose
+  exposes `vect3d` and `quaternd`.
 - Transforms: a `TransformParam` / `ScaledTransformParam` field is
   also a live view, `frame.pose()`, whose parts read and write through
   (`translation()`, `set_rotation(q)`, `set_optimize_scale(false)`)

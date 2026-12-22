@@ -37,9 +37,9 @@
       "param_count": 15,
       "self_block": "hb",
       "fields": [
-        {"name": "pose", "kind": "component", "of": "TransformParam"},
-        {"name": "st", "kind": "component", "of": "ScaledTransformParam"},
-        {"name": "dir", "kind": "component", "of": "UnitVecParam"},
+        {"name": "pose", "kind": "component", "of": "TransformParam", "scalar": "f64"},
+        {"name": "st", "kind": "component", "of": "ScaledTransformParam", "scalar": "f64"},
+        {"name": "dir", "kind": "component", "of": "UnitVecParam", "scalar": "f64"},
         {"name": "anchor", "kind": "data", "of": "vect3d"},
         {"name": "tag", "kind": "data", "of": "i32"},
         {"name": "scale", "kind": "data", "of": "f32"},
@@ -96,7 +96,7 @@
       "self_block": "hb",
       "fields": [
         {"name": "ea", "kind": "euler_param", "variant": "simple", "scalar": "f64", "params": 3},
-        {"name": "heading", "kind": "component", "of": "AngleParam"},
+        {"name": "heading", "kind": "component", "of": "AngleParam", "scalar": "f64"},
         {"name": "pos", "kind": "param", "of": "vect3d", "params": 3},
         {"name": "target", "kind": "data", "of": "vect3d"},
         {"name": "target_dir", "kind": "data", "of": "vect2d"},

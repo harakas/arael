@@ -566,7 +566,7 @@ fn field_py(
         "component" => match of {
             "TransformParam" | "TransformParamF"
             | "ScaledTransformParam" | "ScaledTransformParamF" => {
-                let f32 = of.ends_with('F');
+                let f32 = f.component_is_f32();
                 let scaled = of.starts_with("Scaled");
                 let (v3, q, sc, val) = if f32 {
                     ("_m.vect3f", "_m.quaternf", "ctypes.c_float", "f")
@@ -606,7 +606,7 @@ fn field_py(
 "));
             }
             "UnitVecParam" | "UnitVecParamF" => {
-                let v3 = if of == "UnitVecParamF" { "_m.vect3f" } else { "_m.vect3d" };
+                let v3 = if f.component_is_f32() { "_m.vect3f" } else { "_m.vect3d" };
                 let p2 = format!("{prefix}_{name}");
                 prop(py, owner_cls, &p2, "unit", &format!("{name}_unit"), v3,
                      true);
@@ -624,7 +624,7 @@ fn field_py(
                 }
             }
             "AngleParam" | "AngleParamF" => {
-                let (sc, m) = if of == "AngleParamF" {
+                let (sc, m) = if f.component_is_f32() {
                     ("ctypes.c_float", "_m.matrix2f")
                 } else {
                     ("ctypes.c_double", "_m.matrix2d")

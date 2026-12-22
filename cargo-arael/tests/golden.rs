@@ -98,6 +98,35 @@ fn a_non_generic_entity_names_a_generic_one_by_its_handle() {
 }
 
 #[test]
+fn builtin_component_precision_reaches_accessors_and_columns() {
+    let mut m = model();
+    for owner in ["Frame", "Pose"] {
+        for f in &mut m.types.get_mut(owner).unwrap().fields {
+            if f.kind == "component" {
+                f.scalar = Some("f32".into());
+            }
+        }
+    }
+    let shim = emit_ffi::emit(&m, "cxx_fit").unwrap();
+    assert!(shim.contains("fit_frame_pose_translation(p: *const Frame) -> CVec3F32"));
+    assert!(shim.contains("fit_frame_pose_rotation(p: *const Frame) -> CQuatF32"));
+    assert!(shim.contains("fit_frame_st_scale(p: *const Frame) -> f32"));
+    assert!(shim.contains("fit_frame_dir_unit(p: *const Frame) -> CVec3F32"));
+    assert!(shim.contains("fit_pose_heading_angle(p: *const Pose) -> f32"));
+
+    let hpp = emit_hpp::emit(&m, "cxx_fit").unwrap();
+    assert!(hpp.contains("TransformParamView<ffi::Frame, float> pose()"));
+    assert!(hpp.contains("get_pose_translation(uint32_t start, vect3f* out"));
+    let (ffi, py) = emit_py::emit(&m, "cxx_fit_capi").unwrap();
+    assert!(ffi.contains(r#""fit_frame_pose_rotation", [ctypes.c_void_p], _m.quaternf"#));
+    assert!(py.contains(r#"ScaledTransformParamView(self, "st", _tf.scaled_transform3f)"#));
+    let wasm = emit_wasm::emit(&[&m], "cxx_fit").unwrap();
+    // JS numbers and arrays stay f64. The conversions follow the field.
+    assert!(wasm.contains("self.with(|e| e.heading.angle.value as f64)"));
+    assert!(wasm.contains("e.st.scale = c[0] as f32;"));
+}
+
+#[test]
 fn builtin_component_types_do_not_block_class_order() {
     // Builtin components (TransformParam, UnitVecParam, ...) appear in
     // the sidecar's type table but are inlined as methods, never
@@ -111,7 +140,8 @@ fn builtin_component_types_do_not_block_class_order() {
     v["types"]["Pose"]["fields"].as_array_mut().unwrap().insert(0,
         serde_json::json!({"name": "r2w", "kind": "component", "of": "TransformParamF"}));
     let m = Model::parse(&v.to_string()).unwrap();
-    emit_hpp::emit(&m, "cxx_fit").expect("builtin component must not deadlock the topo order");
+    let hpp = emit_hpp::emit(&m, "cxx_fit").expect("builtin component must not deadlock the topo order");
+    assert!(hpp.contains("vect3f r2w_translation() const"));
 }
 
 /// The golden sidecar with one extra entity type of `n` f64 data fields
