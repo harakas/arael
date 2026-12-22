@@ -449,6 +449,23 @@ pub fn config<M: Model>(input: &M::Input, max_iters: usize) -> LmConfig<M::Scala
     }
 }
 
+/// Runs the timed row's model and configuration once for the memory pass.
+/// A failed solve must stop the child before it reports a peak.
+pub fn memory_solve<M: Model>(input: &M::Input, max_iters: usize) {
+    let mut model = M::build(input);
+    let mut params = Vec::new();
+    model.serialize(&mut params);
+    let cfg = config::<M>(input, max_iters);
+    let mut ctx = arael::threads::Context::new();
+    ctx.set_timing(crate::env::timing());
+    let result = <M as Model>::solve(input, &params, &mut model, &cfg, &mut ctx).unwrap_or_else(|e| {
+        eprintln!("memory solve failed: {e}");
+        std::process::exit(1);
+    });
+    model.deserialize(&result.x);
+    std::hint::black_box(model.solution());
+}
+
 /// Prints the phase times of one arael solve to stderr, under TIMING=1
 /// ([`crate::env::timing`]): a `[timing]` line (total, assembly, analysis,
 /// linear solve, cost evaluation), a `[setup]` line (the parts of the

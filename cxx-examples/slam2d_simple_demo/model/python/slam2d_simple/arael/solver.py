@@ -692,8 +692,8 @@ class GpuReport:
             in use or free, in bytes.
         buffers_created: the GPU buffers its state has allocated over
             its life; unchanged across a solve that allocated nothing.
-        peak_bytes: the most GPU memory in use at once during the
-            solve, in bytes: what the solve needed.
+        peak_bytes: peak live bytes in the shared device pool, including
+            buffers already held when the solve began.
     """
 
     __slots__ = ("backend", "index", "name", "target", "integrated", "wide",

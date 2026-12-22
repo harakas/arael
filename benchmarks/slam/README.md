@@ -178,7 +178,7 @@ graph rather than its shipped default (the same policy as
 
 | system | initial damping | note |
 |--------|-----------------|------|
-| arael | `initial_lambda = 3e-7`, `2e-7` on the loop-closing scenes | plain fixed schedule, the same value at every size and for f64 and f32. No step is rejected here, so a gain-ratio driver would only over-damp and inflate the step count; `DRIVER=nielsen` opts into it. The Pi Zero W run uses `5e-7`. |
+| arael | up to 60 poses, `1e-8` in f64 and `1e-7` in f32. From 61 to 120 poses, `3e-7` in both. Above 120, `1e-8` in both | Requested values. The f32 solver raises values below `f32::EPSILON` to about `1.19209e-7`. Fixed schedule by default, `DRIVER=nielsen` for gain-ratio damping. The Pi Zero W run used `5e-7`. |
 | Ceres | `initial_trust_region_radius = 1e12` | |
 | tiny-solver | `initial_trust_region_radius = 1e12` | |
 | SymForce | `initial_lambda = 1e-10` | ships 1.0 |
@@ -652,7 +652,7 @@ shared ones:
 | `SLAM_GTOL`, `SLAM_PRED_TOL` | arael's gradient and predicted-reduction stopping tolerances (off) |
 | `SLAM_HESSIAN_BITMAP` | write the Hessian's fill pattern as a PNG (`1`: `hessian.png`, or a file name) |
 | `RUN_TINY` | include tiny-solver (off by default: an order of magnitude slower than the field) |
-| `CERES_SOLVERS` | comma list of Ceres linear solvers (Ceres's own names; the table shows the short one) |
+| `CERES_SOLVERS` | comma list of Ceres solver names. Only `sparse_schur_cuda` and `sparse_normal_cholesky_cuda` request CUDA |
 | `CERES_RADIUS0`, `G2O_LAMBDA_INIT`, `GTSAM_LAMBDA0`, `SYMFORCE_LAMBDA0`, `TINY_RADIUS0` | initial damping of the other systems |
 | `ROUNDS` | 3 |
 | `ARAEL_LAMBDA0` | per scene size and precision (`arael lambda0` in the header) |

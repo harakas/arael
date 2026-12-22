@@ -12,6 +12,13 @@ target_link_libraries(ceres_slam Ceres::ceres)
 # loaded when LD_LIBRARY_PATH lists the system's (the CUDA runs set it).
 target_link_options(ceres_slam PRIVATE "LINKER:--disable-new-dtags")
 
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(bench_ceres_test ../../cpp/bench_ceres_test.cpp)
+    target_link_libraries(bench_ceres_test Ceres::ceres)
+    add_test(NAME ceres_cuda_rows COMMAND bench_ceres_test)
+endif()
+
 # g2o runner: custom vertices + six custom edges with analytic Jacobians.
 # Skipped without g2o, so the other runners build on a machine that lacks it.
 find_package(Eigen3 REQUIRED)

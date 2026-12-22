@@ -607,8 +607,10 @@ which reads them back after each accepted step.
 
 All solves of a process on one GPU share its memory, so solve after
 solve of the same structure allocates nothing (`buffers_created` stays
-the same). `peak_bytes` is the most GPU memory in use at once during
-the solve, `reserved_bytes` what is held, in use or free
+the same). `peak_bytes` is the maximum live byte count in the shared
+device pool since the latest solve began. It includes buffers still
+held by earlier sessions at that point. `reserved_bytes` also counts
+spare capacity and free buffers at the end of the solve
 ([docs/SOLVERS.md](SOLVERS.md#choosing-a-gpu)). The GPU's kernels are
 compiled at their first use and kept
 in a disk cache, so only a program's first run on a machine compiles

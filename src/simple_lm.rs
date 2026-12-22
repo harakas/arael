@@ -2283,7 +2283,7 @@ fn render_gpu(g: &GpuReport, style: Style) -> String {
         solve.to_string(),
         format!("system in {}", if g.f32_system { "f32" } else { wide }),
         format!(
-            "{:.1} MB in use at the peak, {:.1} MB reserved in {} buffers",
+            "device pool peak {:.1} MB live, {:.1} MB reserved, {} buffers created",
             g.peak_bytes as f64 / 1e6,
             g.reserved_bytes as f64 / 1e6,
             g.buffers_created
@@ -5839,9 +5839,9 @@ impl GpuDevice {
         }
     }
 
-    /// Bytes of GPU memory in use: what the solvers of this state asked
-    /// for and hold. The rest of [`reserved_bytes`](Self::reserved_bytes)
-    /// is free for the next solve.
+    /// Bytes requested by all live blocks in this device pool.
+    /// [`reserved_bytes`](Self::reserved_bytes) also counts unused capacity
+    /// in live blocks and blocks available for reuse.
     pub fn live_bytes(&self) -> usize {
         match self.backend {
             #[cfg(feature = "gpu-cuda")]
@@ -5857,14 +5857,16 @@ impl GpuDevice {
         }
     }
 
-    /// The most bytes of GPU memory in use at once since the last solve on
-    /// this state began: what that solve needed. Solves that run at the
-    /// same time on clones of one value share the figure.
+    /// The maximum [`live_bytes`](Self::live_bytes) since the most recent
+    /// solve started on this device state. This includes buffers already
+    /// live at entry, even if a session replaces them during setup.
+    /// Clones share the counter and each solve resets it. Use a fresh
+    /// device value to measure one solve in isolation.
     ///
     /// ```ignore
     /// let gpu = GpuDevice::cuda(0);
     /// model.solve_with(&mut SparseFaer::from_options(&SparseFaerOptions::default().with_gpu(Some(gpu.clone()))), &cfg)?;
-    /// println!("{} MB needed, {} MB reserved", gpu.peak_bytes() >> 20, gpu.reserved_bytes() >> 20);
+    /// println!("{} MiB peak live, {} MiB reserved", gpu.peak_bytes() >> 20, gpu.reserved_bytes() >> 20);
     /// ```
     pub fn peak_bytes(&self) -> usize {
         match self.backend {
@@ -6184,8 +6186,8 @@ pub struct GpuReport {
     pub f32_system: bool,
     /// How much of the solve ran on the GPU.
     pub work: GpuWork,
-    /// The most GPU memory in use at once during the solve, in bytes
-    /// ([`GpuDevice::peak_bytes`]): what the solve needed.
+    /// Peak live bytes in the shared device pool, including buffers
+    /// already held when the solve began ([`GpuDevice::peak_bytes`]).
     pub peak_bytes: usize,
     /// GPU memory the GPU's state holds after the solve, in use or free,
     /// in bytes ([`GpuDevice::reserved_bytes`]).

@@ -993,7 +993,7 @@ fn the_report_says_what_ran_on_the_gpu() {
     assert!(
         s.contains(
             "assembly, damped solves and the LM loop on the device, f32 factor, system in df32, \
-             301.2 MB in use at the peak, 412.3 MB reserved in 57 buffers"
+             device pool peak 301.2 MB live, 412.3 MB reserved, 57 buffers created"
         ),
         "{s}"
     );
@@ -1012,7 +1012,7 @@ fn the_report_says_what_ran_on_the_gpu() {
     // conjugate gradients have no factor to name
     r.gpu = Some(GpuReport { solve: Some(GpuSolve::ConjugateGradients), ..gpu.clone() });
     let s = r.report();
-    assert!(s.contains("the LM loop on the device, conjugate gradients, system in df32, 301.2 MB in use at the peak, 412.3 MB"), "{s}");
+    assert!(s.contains("the LM loop on the device, conjugate gradients, system in df32, device pool peak 301.2 MB live, 412.3 MB"), "{s}");
     assert!(!s.contains("factor"), "{s}");
     r.gpu = Some(GpuReport { work: GpuWork::Solves(HostAssembly::Asked), ..gpu.clone() });
     assert!(r.report().contains("assembly on the host (as asked)"));

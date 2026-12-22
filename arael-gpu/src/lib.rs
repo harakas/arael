@@ -917,8 +917,8 @@ pub trait Device: Send + Sync {
     /// [`mark_peak`](Self::mark_peak), or over the device's life.
     fn peak_bytes(&self) -> usize;
 
-    /// Starts [`peak_bytes`](Self::peak_bytes) again, from the bytes in use
-    /// now. A solve marks its start: the peak is then what it needed.
+    /// Resets [`peak_bytes`](Self::peak_bytes) to the bytes currently in
+    /// use across the device pool, including blocks held by other solvers.
     ///
     /// ```ignore
     /// dev.mark_peak();

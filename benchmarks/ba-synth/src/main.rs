@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use ba_synth_bench::runner::{capped, cg_options, label_of, routes, Problem, Route};
+use ba_synth_bench::runner::{cg_options, label_of, routes, Problem, Route};
 use ba_synth_bench::{io, model, scene};
 
 /// The presets of the run: BA_PRESET (comma-separated names), every one but
@@ -15,16 +15,19 @@ use ba_synth_bench::{io, model, scene};
 /// observations replaced by uniform pixels) and BA_LOSS (`none`, or
 /// `cauchy`, `soft_l1` or `huber` with the scale in pixels: `cauchy:2`)
 /// applied to each.
-fn selected() -> Vec<scene::Preset> {
-    let mut presets = match std::env::var("BA_PRESET") {
-        Ok(v) => v.split(',').map(|n| scene::preset(n.trim())).collect(),
-        Err(_) => scene::default_presets(),
-    };
+fn selected(names: Option<&str>) -> Vec<scene::Preset> {
     let outliers: Option<f64> = bench_harness::env::parsed("BA_OUTLIERS", "a share of the observations");
+    if let Some(o) = outliers {
+        assert!((0.0..=1.0).contains(&o), "BA_OUTLIERS={o}: expected a fraction in [0, 1]");
+    }
     let loss = std::env::var("BA_LOSS").ok().map(|v| parse_loss(&v).unwrap_or_else(|why| {
         eprintln!("BA_LOSS={v}: {why}");
         std::process::exit(2);
     }));
+    let mut presets = match names {
+        Some(v) => v.split(',').map(|n| scene::preset(n.trim())).collect(),
+        None => scene::default_presets(),
+    };
     for p in &mut presets {
         if let Some(o) = outliers {
             p.draws.outliers = o;
@@ -48,10 +51,11 @@ fn parse_loss(v: &str) -> Result<scene::Loss, String> {
         _ => return Err(format!("unknown loss {name}: none, cauchy, soft_l1 or huber")),
     };
     let a: f64 = scale.parse().map_err(|_| format!("{scale} is not a scale"))?;
-    if a <= 0.0 {
-        return Err("the scale must be positive".into());
+    let k2 = a * a;
+    if a <= 0.0 || k2 == 0.0 || !k2.is_finite() {
+        return Err("the scale and its square must be finite and positive".into());
     }
-    Ok(scene::Loss { kind, k2: a * a })
+    Ok(scene::Loss { kind, k2 })
 }
 
 /// BA_SEED, the scenes' seed (default 1).
@@ -98,10 +102,9 @@ fn print_header(rounds: usize, presets: &[scene::Preset]) {
 
 /// Peak memory: each arael row alone in a process of its own (VmHWM is the
 /// process's high-water mark). BA_MEM names the row, BA_MEM_PRESET the preset.
-fn mem_pass() -> bool {
-    let Ok(which) = std::env::var("BA_MEM") else { return false };
-    let preset = scene::preset(&std::env::var("BA_MEM_PRESET").expect("BA_MEM_PRESET"));
-    let s = Rc::new(scene::generate(&preset, seed()));
+fn mem_pass(which: &str, preset: &scene::Preset) {
+    use bench_harness::arael::memory_solve;
+    let s = Rc::new(scene::generate(preset, seed()));
     let iters = bench_harness::env::mem_iters();
     for (route, f32_row) in routes() {
         if label_of(route, f32_row) != which {
@@ -109,12 +112,12 @@ fn mem_pass() -> bool {
         }
         let p = Problem { scene: s, lambda0: preset.lambda0, route };
         if f32_row {
-            std::hint::black_box(capped::<model::SceneF>(&p, iters));
+            memory_solve::<model::SceneF>(&p, iters);
         } else {
-            std::hint::black_box(capped::<model::Scene>(&p, iters));
+            memory_solve::<model::Scene>(&p, iters);
         }
         bench_harness::mem::report_peak();
-        return true;
+        return;
     }
     panic!("unknown system for the memory pass: {which}");
 }
@@ -200,12 +203,19 @@ impl bench_harness::table::Geometry for Geo<'_> {
 fn main() {
     bench_harness::env::check(NOT_READ);
     bench_harness::pin::enforce_cores();
-    if mem_pass() {
+    let memory = std::env::var("BA_MEM").ok();
+    let names = match &memory {
+        Some(_) => Some(std::env::var("BA_MEM_PRESET").expect("BA_MEM_PRESET")),
+        None => std::env::var("BA_PRESET").ok(),
+    };
+    let presets = selected(names.as_deref());
+    if let Some(which) = memory {
+        let [preset] = presets.as_slice() else { panic!("expected one BA_MEM_PRESET") };
+        mem_pass(&which, preset);
         return;
     }
     bench_harness::env::note_filtered();
     let rounds = bench_harness::env::rounds(3);
-    let presets = selected();
     print_header(rounds, &presets);
 
     let runner = bench_harness::ceres::runner("ceres_ba_synth");

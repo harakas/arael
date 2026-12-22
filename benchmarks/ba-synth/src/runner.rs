@@ -106,16 +106,3 @@ impl bench_harness::arael::Model for model::SceneF {
     }
     fn inexact(p: &Problem) -> bool { p.route == Route::SchurCg }
 }
-
-/// One solve capped at `iters` iterations, without the probes: the memory
-/// pass.
-pub fn capped<M: bench_harness::arael::Model<Input = Problem, Solution = scene::Solution>>(p: &Problem, iters: usize)
-    -> Option<scene::Solution> {
-    let mut m = M::build(p);
-    let mut x = Vec::new();
-    bench_harness::arael::Model::serialize(&mut m, &mut x);
-    let cfg = bench_harness::arael::config::<M>(p, iters);
-    let r = <M as bench_harness::arael::Model>::solve(p, &x, &mut m, &cfg, &mut Default::default()).ok()?;
-    bench_harness::arael::Model::deserialize(&mut m, &r.x);
-    Some(bench_harness::arael::Model::solution(&m))
-}

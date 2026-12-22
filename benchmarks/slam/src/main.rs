@@ -32,7 +32,7 @@ fn print_header(problem: &arael_runner::Problem, cfg: &SceneConfig, rounds: usiz
         .systems()
         .line("optional systems", format!("tiny-solver {} [RUN_TINY]", on_off(skip_tiny)))
         .line("ceres solvers", format!("{} [CERES_SOLVERS]", ceres_solvers.join(", ")))
-        .line("arael lambda0", format!("{:e} (f64), {:e} (f32) [ARAEL_LAMBDA0]",
+        .line("arael lambda0", format!("requested {:e} (f64), {:e} (f32) [ARAEL_LAMBDA0]",
             bench_harness::arael::lambda0::<arael_runner::Path>(problem),
             bench_harness::arael::lambda0::<arael_runner::PathF>(problem)))
         .line("arael damping", format!("{} [DRIVER: fixed|nielsen]",
@@ -100,18 +100,19 @@ fn config() -> SceneConfig {
 // them reached. Each is therefore run alone, in a process of its own, doing
 // nothing but the solve. The subprocess systems report their own.
 fn mem_pass() -> bool {
+    use arael_runner::{Path, PathF, Problem, Route};
+    use bench_harness::arael::memory_solve;
     let Ok(which) = std::env::var("SLAM_MEM") else { return false };
-    let scene = scene::generate(&config());
+    let scene = std::rc::Rc::new(scene::generate(&config()));
+    let problem = |route| Problem::new(&scene, route);
     // The peak fill-in is reached in the first factorization, so a capped solve
     // measures the same high-water mark as the full one, faster.
     let iters = bench_harness::env::mem_iters();
     match which.as_str() {
-        "arael LM f64" => { std::hint::black_box(arael_runner::run_capped(&scene, iters)); }
-        "arael LM f32" => { std::hint::black_box(arael_runner::run_f32_capped(&scene, iters)); }
-        "arael CG f64" => { std::hint::black_box(
-            arael_runner::run_capped_route(&scene, iters, arael_runner::Route::Cg)); }
-        "arael CG f32" => { std::hint::black_box(
-            arael_runner::run_f32_capped_route(&scene, iters, arael_runner::Route::Cg)); }
+        "arael LM f64" => memory_solve::<Path>(&problem(Route::Factorize), iters),
+        "arael LM f32" => memory_solve::<PathF>(&problem(Route::Factorize), iters),
+        "arael CG f64" => memory_solve::<Path>(&problem(Route::Cg), iters),
+        "arael CG f32" => memory_solve::<PathF>(&problem(Route::Cg), iters),
         "tiny-solver LM" => {
             std::env::set_var("TINY_MAXITER", iters.to_string());
             tiny_runner::install_iter_counter();
@@ -184,7 +185,7 @@ fn main() {
     println!("factrs initial cost matches reference to {:.2e}", rel);
 
     if bench_harness::env::cov() {
-        cov_benchmark(&scene);
+        cov_benchmark(&factorized);
         return;
     }
 
@@ -371,7 +372,8 @@ use bench_harness::cov::{fmt_cell, print_table, run_cov_cpp};
 // Covariance recovery cost as the query count scales, for poses (6-DOF) and
 // landmarks (3-DOF): arael's PerQuery and AllMarginals against Ceres and GTSAM.
 // Validates that the middle pose's std dev agrees across all four.
-fn cov_benchmark(scene: &Scene) {
+fn cov_benchmark(problem: &arael_runner::Problem) {
+    let scene = &problem.scene;
     let budget: f64 = std::env::var("COV_BUDGET_S").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
     let cap: usize = std::env::var("COV_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
     // BENCH_SYSTEMS selects rows here as it does in the solve table, so a run
@@ -399,7 +401,7 @@ fn cov_benchmark(scene: &Scene) {
         }
     }
 
-    let ar = arael_runner::cov_bench(scene, budget, cap);
+    let ar = arael_runner::cov_bench(problem, budget, cap);
     let cc = ceres.then(|| run_cov_cpp(std::process::Command::new(&ceres_slam), &[scene_path, "cov"]));
     let gc = gtsam.then(|| run_cov_cpp(std::process::Command::new("cpp/build/gtsam_slam"), &[scene_path, "cov"]));
     let g2 = g2o.then(|| run_cov_cpp(std::process::Command::new("cpp/build/g2o_slam"), &[scene_path, "cov"]));

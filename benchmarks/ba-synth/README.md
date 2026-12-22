@@ -216,8 +216,8 @@ cargo run -r
 |---|---|---|
 | `BA_PRESET` | comma-separated presets | every one but the optional ones |
 | `BA_SEED` | the scenes' seed | 1 |
-| `BA_OUTLIERS` | share of observations replaced by uniform pixels | 0 |
-| `BA_LOSS` | `none`, or `cauchy`, `soft_l1`, `huber` with the scale in pixels (`cauchy:2`) | `none` |
+| `BA_OUTLIERS` | fraction of observations replaced by uniform pixels, from 0 to 1 | 0 |
+| `BA_LOSS` | `none`, or `cauchy`, `soft_l1`, `huber` with a positive scale in pixels (`cauchy:2`). The squared scale must be finite and positive | `none` |
 
 The shared variables are in [../README.md](../README.md). A GPU needs the
 feature (`--features gpu-metal`, `gpu-cuda`, `gpu-hip`) and `ARAEL_GPU`; on

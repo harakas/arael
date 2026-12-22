@@ -160,8 +160,7 @@ impl<R> Pool<R> {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Starts the peak again, from the bytes in use now: a solve marks its
-    /// start, and the peak is then what that solve needed.
+    /// Resets the peak to the bytes currently in use across the pool.
     pub fn mark(&self) {
         self.peak.store(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
     }

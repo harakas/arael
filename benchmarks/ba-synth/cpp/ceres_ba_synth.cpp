@@ -7,8 +7,8 @@
 // point is held (SubsetManifold), frame 0 is constant and frame 1 holds one
 // translation coordinate (the gauge). The points are eliminated first.
 // Protocol:
-//   ceres_ba_synth <problem.bin> <solution_out> [dense_schur|sparse_schur|
-//                  iterative_schur|sparse_normal_cholesky][_cuda]
+//   ceres_ba_synth <problem.bin> <solution_out> [dense_schur|iterative_schur|
+//                  sparse_schur[_cuda]|sparse_normal_cholesky[_cuda]]
 // prints the shared benchmark protocol line (../../cpp/bench.h); the file
 // formats are in ../src/io.rs.
 
@@ -268,14 +268,13 @@ static bench::Result solve(Problem p, ceres::LinearSolverType linsolver, bool cu
     // The termination class of the other benchmarks.
     options.function_tolerance = 1e-5;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
-    if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
     bench::progress(&options);
-    bench::check_options(options);
+    bench::check_options(options, cuda);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    bench::report(summary);
+    bench::report(summary, cuda);
     delete loss;
     if (out) *out = p;
     // Linear solves are the attempts; the unsuccessful ones did not reduce

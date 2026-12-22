@@ -262,35 +262,6 @@ fn extract_f32(path: &PathF) -> Solution {
     extract_parts(&path.poses, &path.landmarks)
 }
 
-// The plain fixed schedule with a problem-appropriate initial damping is
-// the default (this well-initialized graph needs no adaptive driver -- no
-// step is ever rejected, so a gain-ratio schedule only over-damps and
-// inflates the step count; see benchmarks/pgo's fairness rules). The
-// gain-ratio Nielsen driver is selected via DRIVER=nielsen.
-fn nielsen() -> bool {
-    bench_harness::arael::nielsen::<Path>()
-}
-
-// The config of the memory pass's and the covariance benchmark's solves; the
-// timed rows take bench_harness::arael::config.
-fn cfg(max_iters: usize) -> arael::simple_lm::LmConfig<f64> {
-    let cfg = arael::simple_lm::LmConfig {
-        abs_precision: 1e-5,
-        rel_precision: 1e-5,
-        patience: 1,
-        // Terminate at true convergence like the other solvers: the
-        // LmConfig default min_iters is 5, which on this easy problem
-        // (converges by step 2) would pad the count with noise iterations.
-        min_iters: 1,
-        max_iters,
-        initial_lambda: bench_harness::arael::lambda0_override().unwrap_or(1e-8),
-        verbose: bench_harness::env::verbose(),
-        gather_timing: bench_harness::env::timing(),
-        ..Default::default()
-    };
-    if nielsen() { cfg.with_driver(arael::simple_lm::NielsenLambdaDriver::default()) } else { cfg }
-}
-
 // SLAM_ARAEL_SOLVER selects the arael sparse backend: schur (default --
 // Schur-complement, landmarks marginalized every damped solve), faer
 // (plain sparse faer, landmarks-first ordering), eigen (Eigen
@@ -435,29 +406,6 @@ pub fn write_hessian_bitmap(scene: &Scene, out: &str) {
     }
 }
 
-fn cfg32(max_iters: usize, poses: usize) -> arael::simple_lm::LmConfig<f32> {
-    // Problem-appropriate initial damping, per pose count. At the small
-    // (60-pose) size the f32 solution lands a hair above the 1e-5 stop
-    // threshold at 1e-8 and then bounces in the f32 noise floor (a
-    // termination/precision interaction, not divergence); a slightly
-    // heavier 1e-7 makes the last step small enough to stop cleanly. The
-    // larger sizes are clean at 1e-8 (1e-7 would grind there instead --
-    // there is no single value clean at every size). ARAEL_LAMBDA0 overrides.
-    let default_lambda = if poses <= 60 { 1e-7 } else { 1e-8 };
-    let cfg = arael::simple_lm::LmConfig {
-        abs_precision: 1e-5,
-        rel_precision: 1e-5,
-        patience: 1,
-        min_iters: 1,
-        max_iters,
-        initial_lambda: bench_harness::arael::lambda0_override().map_or(default_lambda, |l| l as f32),
-        verbose: bench_harness::env::verbose(),
-        gather_timing: bench_harness::env::timing(),
-        ..Default::default()
-    };
-    if nielsen() { cfg.with_driver(arael::simple_lm::NielsenLambdaDriver::default()) } else { cfg }
-}
-
 fn solve32(params: &[f32], path: &mut PathF, cfg: &arael::simple_lm::LmConfig<f32>,
            ctx: &mut arael::threads::Context)
     -> Solved<f32> {
@@ -487,36 +435,6 @@ fn solve32(params: &[f32], path: &mut PathF, cfg: &arael::simple_lm::LmConfig<f3
         .with_block_supernodal_memory_lean(block_supernodal_lean())
         .with_mixed_precision(bench_harness::arael::mixed_precision())
         .with_gpu(bench_harness::arael::gpu())), path, cfg, ctx)
-}
-
-// Capped single solve (no timing) -- used for peak-memory measurement.
-pub fn run_capped(scene: &Scene, max_iters: usize) -> Solution {
-    run_capped_route(scene, max_iters, Route::Factorize)
-}
-
-pub fn run_capped_route(scene: &Scene, max_iters: usize, route: Route) -> Solution {
-    let mut path = build(scene);
-    let mut params: Vec<f64> = Vec::new();
-    path.serialize(&mut params);
-    let result = route.solve64(&params, &mut path, &cfg(max_iters), &mut Default::default())
-        .expect("capped solve failed");
-    path.deserialize(&result.x);
-    extract(&path)
-}
-
-pub fn run_f32_capped(scene: &Scene, max_iters: usize) -> Solution {
-    run_f32_capped_route(scene, max_iters, Route::Factorize)
-}
-
-pub fn run_f32_capped_route(scene: &Scene, max_iters: usize, route: Route) -> Solution {
-    let mut path = build_f32(scene);
-    let mut params: Vec<f32> = Vec::new();
-    path.serialize(&mut params);
-    let result = route.solve32(&params, &mut path, &cfg32(max_iters, scene.poses.len()),
-                               &mut Default::default())
-        .expect("capped solve failed");
-    path.deserialize(&result.x);
-    extract_f32(&path)
 }
 
 /// The same scene through more than one linear route, the way the bundle
@@ -600,13 +518,8 @@ impl Route {
 
 // ---------------------------------------------------------------- pipeline
 
-/// Problem-appropriate initial damping, per scene size and precision. No single
-/// value is clean at every size, so each size takes the one that stops cleanly
-/// there: 1e-8 at 60 and 300 poses, 3e-7 at 120, both precisions -- except f32
-/// at 60, which takes 1e-7. At 1e-8 the f32 solution lands a hair above the 1e-5
-/// stop threshold there and then bounces in the f32 noise floor (a
-/// termination/precision interaction, not divergence); 1e-7 makes the last step
-/// small enough to stop cleanly, and would grind at the large size.
+/// Requested initial damping by scene size and precision. Both drivers
+/// raise the first step to at least the scalar's epsilon.
 ///
 /// ARAEL_LAMBDA0 overrides every size and both precisions with one value.
 fn lambda0(poses: usize, single_precision: bool) -> f64 {
@@ -695,16 +608,17 @@ pub struct CovScaling {
 // scales, for poses (6-DOF) and landmarks. PerQuery times the full cold cost
 // (assemble H + factor + query N marginals) each rep; AllMarginals is the bulk
 // selected inverse over the whole factor (every pose and landmark at once).
-pub fn cov_bench(scene: &Scene, budget_s: f64, cap: usize) -> CovScaling {
+pub fn cov_bench(problem: &Problem, budget_s: f64, cap: usize) -> CovScaling {
     use bench_harness::cov::{cell_cap_s, query_counts, scale_counts, spread};
     use bench_harness::probe::median_ms;
     use std::hint::black_box;
     use std::time::Duration;
 
-    let mut path = build(scene);
+    let mut path = build(&problem.scene);
     let mut params: Vec<f64> = Vec::new();
     path.serialize(&mut params);
-    let result = solve64(&params, &mut path, &cfg(200), &mut Default::default())
+    let cfg = bench_harness::arael::config::<Path>(problem, 200);
+    let result = problem.route.solve64(&params, &mut path, &cfg, &mut Default::default())
         .expect("covariance solve failed");
     path.deserialize(&result.x);
     let (np, nl) = (path.poses.len(), path.landmarks.len());

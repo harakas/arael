@@ -5757,11 +5757,9 @@ fn a_user_function_of_rust_code_has_no_device_form() {
     assert!(why.contains("OpaqueE") && why.contains("opaque_dev_eval") && why.contains("no C++ form"), "{why}");
 }
 
-/// The peak of device memory a solve reports is its own: a small solve
-/// after a large one on the same GPU reports what it needed, while the
-/// GPU's state still holds the large solve's buffers.
+/// Free buffers count towards the reservation but not the live peak.
 #[test]
-fn a_solve_reports_its_own_peak_of_device_memory() {
+fn a_fresh_solver_excludes_free_blocks_from_the_device_peak() {
     use arael::simple_lm::SparseFaer;
     for d in devices() {
         let solve = |nc: usize, np: usize| {
@@ -5778,6 +5776,28 @@ fn a_solve_reports_its_own_peak_of_device_memory() {
         assert_eq!(small.peak_bytes, d.peak_bytes(), "{}", label(&d));
         assert!(small.reserved_bytes >= large.peak_bytes, "{}: the buffers of the large solve are kept", label(&d));
         assert_eq!(d.live_bytes(), 0, "{}: the solvers are gone", label(&d));
+    }
+}
+
+/// An invalidated session still holds the previous structure at solve entry.
+#[test]
+fn the_device_peak_includes_live_blocks_at_session_entry() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    for d in f32_devices() {
+        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&options(Some(&d), true)));
+        let mut solve = |nc, np| {
+            let (cameras, points, observations) = consistent_scene_of::<f32>(nc, np, 7);
+            let mut s = SceneF { cameras, points, observations };
+            session.invalidate();
+            session.solve(&mut s, &LmConfig { max_iters: 3, ..Default::default() }).unwrap().gpu.unwrap()
+        };
+        solve(12, 400);
+        let held = d.live_bytes();
+        let first = solve(4, 40);
+        assert!(first.peak_bytes >= held && held > d.live_bytes(), "{}: {held} at entry, {first:?}", label(&d));
+        let next = solve(4, 40);
+        assert!(next.peak_bytes < held, "{}: {held} before rebuilding, {next:?}", label(&d));
+        assert_eq!(next.peak_bytes, d.peak_bytes());
     }
 }
 

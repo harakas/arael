@@ -4,9 +4,9 @@
 // + 3-param point block) on BAL's native camera convention. Schur-based
 // linear solver -- Ceres's tuned configuration for exactly these
 // problems. Protocol:
-//   ceres_bal <problem.txt> <params_out> [dense_schur|sparse_schur|
-//             iterative_schur|sparse_normal_cholesky][_cuda]
-// (_cuda: the sparse factorization on the GPU, CUDA_SPARSE) prints the shared benchmark protocol line (see ../../cpp/bench.h);
+//   ceres_bal <problem.txt> <params_out> [dense_schur|iterative_schur|
+//             sparse_schur[_cuda]|sparse_normal_cholesky[_cuda]]
+// Prints the shared benchmark protocol line (see ../../cpp/bench.h).
 // params_out carries one camera per line (9 values) followed by one
 // point per line (3 values).
 
@@ -101,14 +101,13 @@ static bench::Result solve(Bal b, ceres::LinearSolverType linsolver, bool cuda, 
     // the usual env override.
     options.function_tolerance = 1e-5;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
-    if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
     bench::progress(&options);
-    bench::check_options(options);
+    bench::check_options(options, cuda);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    bench::report(summary);
+    bench::report(summary, cuda);
 
     if (cams_out) *cams_out = b.cameras;
     if (points_out) *points_out = b.points;

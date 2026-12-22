@@ -72,9 +72,19 @@ inline bool startup(int argc, char** argv) {
     return true;
 }
 
-// Stops the runner when Ceres rejects the options (a CUDA_SPARSE row on a
-// Ceres built without it, say): Ceres would return a failed solve instead.
-inline void check_options(const ceres::Solver::Options& options) {
+inline bool sparse_direct(ceres::LinearSolverType solver) {
+    return solver == ceres::SPARSE_SCHUR || solver == ceres::SPARSE_NORMAL_CHOLESKY;
+}
+
+// IsValid accepts CUDA_SPARSE on solvers that ignore the sparse library.
+inline void check_options(ceres::Solver::Options& options, bool cuda) {
+    if (cuda) {
+        if (!sparse_direct(options.linear_solver_type)) {
+            fprintf(stderr, "_cuda requires sparse_schur or sparse_normal_cholesky\n");
+            exit(2);
+        }
+        options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
+    }
     std::string error;
     if (!options.IsValid(&error)) {
         fprintf(stderr, "ceres rejects the options: %s\n", error.c_str());
@@ -88,10 +98,22 @@ inline void progress(ceres::Solver::Options* options) {
     if (getenv("CERES_VERBOSE")) options->minimizer_progress_to_stdout = true;
 }
 
+// Ceres can change the solver after inspecting the problem.
+inline bool used_cuda_sparse(const ceres::Solver::Summary& summary) {
+    return summary.IsSolutionUsable() && summary.num_linear_solves > 0 &&
+           sparse_direct(summary.linear_solver_type_used) &&
+           summary.linear_solver_type_used == summary.linear_solver_type_given &&
+           summary.sparse_linear_algebra_library_type == ceres::CUDA_SPARSE;
+}
+
 // CERES_REPORT=1 (the harness sets it under TIMING and VERBOSE) or
 // CERES_VERBOSE=1: Ceres's full report on stderr, with its own phase times
 // and the termination criterion. Every runner calls it after the solve.
-inline void report(const ceres::Solver::Summary& summary) {
+inline void report(const ceres::Solver::Summary& summary, bool cuda = false) {
+    if (cuda && !used_cuda_sparse(summary)) {
+        fprintf(stderr, "Ceres did not complete the requested CUDA sparse solve\n%s\n", summary.FullReport().c_str());
+        exit(1);
+    }
     if (getenv("CERES_REPORT") || getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
 }
 

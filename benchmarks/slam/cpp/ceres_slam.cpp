@@ -9,8 +9,8 @@
 // via the initial cost). Bearings and GPS are plain Gaussian (outlier-free
 // problem; no robust kernel), matching arael.
 //
-//   ceres_slam <scene.txt> <solution_out> [dense_schur|sparse_schur|
-//              sparse_normal_cholesky|iterative_schur][_cuda]
+//   ceres_slam <scene.txt> <solution_out> [dense_schur|iterative_schur|
+//              sparse_schur[_cuda]|sparse_normal_cholesky[_cuda]]
 // (_cuda: the sparse factorization on the GPU, CUDA_SPARSE)
 // JSON {solve_ms, first_iter_ms, iterations, accepted, initial_cost,
 // peak_rss_kb, cpus_allowed} on stdout; solution_out carries one pose
@@ -239,13 +239,12 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, bool cud
     options.initial_trust_region_radius = 1e12;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
     bench::progress(&options);
-    if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
-    bench::check_options(options);
+    bench::check_options(options, cuda);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    bench::report(summary);
+    bench::report(summary, cuda);
     if (pose_out) *pose_out = poses;
     if (lm_out) *lm_out = lms;
     // Count LINEAR SOLVES (factorizations), the unit the parenthesised total

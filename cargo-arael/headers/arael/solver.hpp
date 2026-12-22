@@ -778,8 +778,8 @@ struct GpuReport {
     /// The GPU buffers its state has allocated over its life; unchanged
     /// across a solve that allocated nothing.
     uint64_t buffers_created;
-    /// The most GPU memory in use at once during the solve, in bytes:
-    /// what the solve needed.
+    /// Peak live bytes in the shared device pool, including buffers
+    /// already held when the solve began.
     uint64_t peak_bytes;
 };
 

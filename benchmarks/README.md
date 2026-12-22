@@ -110,7 +110,9 @@ with NVIDIA cuDSS (`CUDA_SPARSE`). Built against such a Ceres, the bal and
 slam benchmarks add a `cuda` row: `ceres sparse_schur cuda` and
 `ceres sparse_cholesky cuda`. Ceres keeps the Jacobian, the Schur
 elimination and the LM loop on the CPU; the reduced system is factored and
-solved on the GPU.
+solved on the GPU. Only `sparse_schur` and `sparse_normal_cholesky`
+accept the `_cuda` suffix. The runner checks the actual solver and sparse
+library in the Ceres summary before reporting a CUDA row.
 
 Build Ceres with CUDA, cuDSS 1.0 or later, and SuiteSparse, which Ceres's
 master leaves off by default (`89` is the RTX 40 series):

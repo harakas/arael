@@ -1071,9 +1071,15 @@ When no free buffer fits a request of 64 MiB or more, the free buffers of
 that size go back to the driver before the new one is made, so a
 structure that grows from solve to solve leaves nothing behind. When the
 driver refuses a buffer, every free one goes back and it is asked for
-once more. `GpuDevice::peak_bytes` is the most memory in use at once
-since the last solve began, `reserved_bytes` what the state holds, in
-use or free. What is left is held until the last clone is dropped.
+once more.
+
+`GpuDevice::peak_bytes` is the maximum live byte count in the shared
+device pool since the most recent solve began. Each solve starts the
+counter at the bytes already in use. A small solve that replaces a
+large session's buffers can therefore report the previous buffers'
+size. Clones share this counter. For an isolated measurement, create a
+fresh device value and solver. `reserved_bytes` counts all capacity
+held by the pool, including free buffers and spare room in live ones.
 
 ### What runs on the GPU
 
@@ -1180,7 +1186,7 @@ if let Some(gpu) = &r.gpu {
 | `solve` | `Some(GpuSolve::Factor { f32 })` with whether the factor is f32, `Some(GpuSolve::ConjugateGradients)`, or `None` when the GPU was not used |
 | `f32_system` | the system the GPU formed and solved is f32 (see the table under [Precision](#precision)); otherwise it is in the wide scalar |
 | `work` | how much of the solve ran on the GPU (`GpuWork`, below) |
-| `peak_bytes` | the most GPU memory in use at once during the solve: what it needed |
+| `peak_bytes` | peak live bytes in the shared device pool, including buffers held at solve entry |
 | `reserved_bytes` | the GPU memory the `GpuDevice`'s state holds, in use or free |
 | `buffers_created` | the GPU buffers the `GpuDevice`'s state has allocated over its life; unchanged across a solve when the solve allocated nothing |
 
