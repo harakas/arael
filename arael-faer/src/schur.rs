@@ -331,13 +331,9 @@ pub struct SchurSymbolic<I: Index> {
     obs_kept: Vec<I>,
     /// observer-pair products per reduction
     pairs: usize,
-    /// per kept column, where the tile of each row from the column's
-    /// topmost stored row (`col_top`) down to the diagonal starts in S's
-    /// values, `ValueIndex::MAX` where the column has no such tile:
-    /// `col_at[col_at_ptr[b] + (a - col_top[b])]` is the tile `(a, b)`
-    col_at_ptr: Vec<usize>,
-    col_top: Vec<I>,
-    col_at: Vec<ValueIndex>,
+    /// where each tile of S starts, built when first asked for
+    /// ([`tile_table`](Self::tile_table))
+    tile_table: std::sync::OnceLock<TileTable<I>>,
     /// the work before each kept column, `nk + 1` entries each, for
     /// cutting the columns between threads ([`column_weight`]): the
     /// multiply-adds of the pair products `C_a Z_b` (`wa * we * wb`), and
@@ -365,7 +361,81 @@ pub struct SchurSymbolic<I: Index> {
     reduce_flops: f64,
 }
 
+/// Where each tile of S starts in its values: per kept column an entry for
+/// every row from the column's topmost stored row down to the diagonal.
+///
+/// The entries grow with the columns' heights, not with S's tiles, and can
+/// be many times as many. Only the host's reduction reads them.
+#[derive(Clone, Debug)]
+struct TileTable<I> {
+    /// where each column's entries start, `nk + 1` entries
+    ptr: Vec<usize>,
+    /// each column's topmost stored row
+    top: Vec<I>,
+    /// `at[ptr[b] + (a - top[b])]` is the tile `(a, b)`'s first value,
+    /// `ValueIndex::MAX` where the column has no such tile
+    at: Vec<ValueIndex>,
+}
+
+/// Entries of a [`TileTable`] a thread fills at least.
+const TABLE_MIN: usize = 1 << 16;
+
+impl<I: Index> TileTable<I> {
+    /// The table of `s`, its columns cut between up to `threads` threads,
+    /// each filling at least `min` entries.
+    fn new(s: &SymbolicSparseBlockColMat<I>, threads: usize, min: usize) -> Self {
+        let nk = s.nblk_cols();
+        let mut ptr = Vec::with_capacity(nk + 1);
+        let mut top = Vec::with_capacity(nk);
+        let mut n = 0usize;
+        ptr.push(0);
+        for b in 0..nk {
+            let col = s.col_range(b);
+            let first = if col.is_empty() { b } else { s.blk_row(col.start) };
+            top.push(I::truncate(first));
+            n += b - first + 1;
+            ptr.push(n);
+        }
+        let mut at: Vec<ValueIndex> = Vec::with_capacity(n);
+        let parts = threads.min(n / min.max(1)).max(1);
+        let cols: Vec<usize> = (0..=parts).map(|p| if p == parts { nk } else { ptr.partition_point(|&e| e < n / parts * p) }).collect();
+        let cuts: Vec<usize> = cols.iter().map(|&b| ptr[b]).collect();
+        let mut tasks = crate::cut_slices(&mut at.spare_capacity_mut()[..n], &cuts);
+        crate::pool::run_over(&mut tasks, |p, at| {
+            for b in cols[p]..cols[p + 1] {
+                let col = &mut at[ptr[b] - cuts[p]..ptr[b + 1] - cuts[p]];
+                for e in col.iter_mut() {
+                    e.write(ValueIndex::MAX);
+                }
+                for t in s.col_range(b) {
+                    col[s.blk_row(t) - top[b].zx()].write(value_index(s.val_range(t).start));
+                }
+            }
+        });
+        // the ranges cover every column, a column every one of its entries
+        unsafe { at.set_len(n) };
+        TileTable { ptr, top, at }
+    }
+
+    /// Column `b`'s topmost stored row and its entries from there down.
+    #[inline]
+    fn col(&self, b: usize) -> (usize, &[ValueIndex]) {
+        (self.top[b].zx(), &self.at[self.ptr[b]..self.ptr[b + 1]])
+    }
+}
+
 impl<I: Index> SchurSymbolic<I> {
+    /// S's [`TileTable`], built on up to `threads` threads the first time.
+    fn tile_table(&self, threads: usize) -> &TileTable<I> {
+        if let Some(table) = self.tile_table.get() {
+            return table;
+        }
+        // built outside the lock: a build waits for the worker pool, which
+        // a caller waiting for the lock may hold
+        let table = TileTable::new(&self.s, threads, TABLE_MIN);
+        self.tile_table.get_or_init(|| table)
+    }
+
     /// allocate a zeroed S with this structure (reused across iterations)
     pub fn alloc_s<T: ComplexField>(&self) -> SparseBlockColMat<I, T> {
         SparseBlockColMat::zeroed(self.s.clone())
@@ -501,13 +571,14 @@ impl<I: Index> SchurSymbolic<I> {
         (&self.copy_src, &self.copy_dst)
     }
     /// Where the tile `(a, b)` of S starts in its values, for kept ids
-    /// `a <= b`; `None` when S has no such tile.
+    /// `a <= b`; `None` when S has no such tile. The first call builds a
+    /// table of S's columns, unless [`schur_reduce`] has.
     pub fn s_tile(&self, a: usize, b: usize) -> Option<ValueIndex> {
-        let top = self.col_top[b].zx();
+        let (top, at) = self.tile_table(1).col(b);
         if a < top || a > b {
             return None;
         }
-        let v = self.col_at[self.col_at_ptr[b] + (a - top)];
+        let v = at[a - top];
         (v != ValueIndex::MAX).then_some(v)
     }
 }
@@ -1251,22 +1322,10 @@ fn symbolic<I: Index>(
         val_ptr,
     );
 
-    // The tile table of every kept column, top row to diagonal.
-    let mut col_at_ptr = Vec::with_capacity(nk + 1);
-    let mut col_top = Vec::with_capacity(nk);
-    let mut col_at: Vec<ValueIndex> = Vec::new();
-    for kc in 0..nk {
-        let base = col_at.len();
-        col_at_ptr.push(base);
-        let col = s.col_range(kc);
-        let top = if col.is_empty() { kc } else { s.blk_row(col.start) };
-        col_top.push(I::truncate(top));
-        col_at.resize(base + (kc - top + 1), ValueIndex::MAX);
-        for b in col {
-            col_at[base + s.blk_row(b) - top] = value_index(s.val_range(b).start);
-        }
+    // every tile's start fits the tile table's entries, whenever it is built
+    if let Some(last) = ntiles.checked_sub(1) {
+        value_index(s.val_range(last).start);
     }
-    col_at_ptr.push(col_at.len());
     let copy_src: Vec<I> = copy_kk.iter().map(|&(hb, _, _)| hb).collect();
 
     Ok(SchurSymbolic {
@@ -1289,9 +1348,7 @@ fn symbolic<I: Index>(
         obs_orig_off,
         obs_kept,
         pairs: total_pairs,
-        col_at_ptr,
-        col_top,
-        col_at,
+        tile_table: Default::default(),
         col_pair_work,
         col_obs_work,
         col_obs: land_ptr,
@@ -2584,6 +2641,7 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
             &mut *ctx;
         let (efactors, efactor_at, z, z_at, chunk) = (&*efactors, &*efactor_at, &*z, &*z_at, *chunk);
         cut.prepare::<I, T>(sym, *threads);
+        let table = sym.tile_table(*threads);
         let bounds = cut.bounds.clone();
         let vbounds: Vec<usize> = bounds.iter().map(|&c| col_vals(&sym.s, c)).collect();
         let rbounds: Vec<usize> = bounds.iter().map(|&c| sym.s.col_part()[c].zx()).collect();
@@ -2688,8 +2746,7 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
                     let wb = sym.obs_w[ob].zx();
                     let b = kept[bi].zx();
                     let zb = &panel[pc * we..(pc + wb) * we];
-                    let at = &sym.col_at[sym.col_at_ptr[b]..sym.col_at_ptr[b + 1]];
-                    let top = sym.col_top[b].zx();
+                    let (top, at) = table.col(b);
 
                     // S(a, b) -= C_a Z_b for every observer a <= b of e
                     let krun = &sym.obs_kept[start..=ob];
@@ -4018,6 +4075,44 @@ mod tests {
             let got = symbolic(&h, &elim, threads, min_work, min_obs);
             assert!(format!("{got:?}") == want, "{threads} threads, {min_work} pattern work and {min_obs} observers at least");
         }
+    }
+
+    /// The table of S's tiles is built by the first reduction or the first
+    /// `s_tile`, not by the analysis, and holds every tile's start and no
+    /// other, on any number of threads.
+    #[test]
+    fn the_tile_table_is_built_when_first_read() {
+        // kept blocks 0..40 in a band and some far couplings, block 7 with
+        // its diagonal alone; eliminated blocks 40..60 see two each
+        let part: Vec<usize> = (0..=60).map(|b| 2 * b + b / 3).collect();
+        let mut cells: Vec<(usize, usize)> = (0..60).map(|b| (b, b)).collect();
+        cells.extend((0..39).filter(|k| ![6, 7].contains(k)).map(|k| (k, k + 1)));
+        cells.extend([(0, 30), (3, 39), (12, 25)]);
+        cells.extend((40..60).flat_map(|e| [(e - 32, e), (e - 21, e)]));
+        let (h, rhs) = build_upper(&part, &cells, 5);
+        let elim: Vec<usize> = (40..60).collect();
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        assert!(sym.tile_table.get().is_none(), "the analysis builds no table");
+        let read = sym.clone();
+        assert_eq!(read.s_tile(0, 30), Some(value_index(read.s.val_range(read.s.col_range(30).start).start)));
+        assert!(read.tile_table.get().is_some(), "s_tile builds it");
+
+        let s = &sym.s;
+        let want = |a: usize, b: usize| s.col_range(b).find(|&t| s.blk_row(t) == a).map(|t| value_index(s.val_range(t).start));
+        for b in 0..40 {
+            for a in 0..40 {
+                assert_eq!(read.s_tile(a, b), want(a, b), "tile ({a}, {b})");
+            }
+        }
+        let one = TileTable::new(s, 1, TABLE_MIN);
+        for (threads, min) in [(2, 1), (3, 50), (8, 1), (64, 1)] {
+            let many = TileTable::new(s, threads, min);
+            assert!(many.ptr == one.ptr && many.top == one.top && many.at == one.at, "{threads} threads, {min} entries at least");
+        }
+
+        let (mut out, mut rhs_out) = (sym.alloc_s::<f64>(), vec![0.0; sym.kept_size()]);
+        schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut out, &mut rhs_out).unwrap();
+        assert!(sym.tile_table.get().is_some_and(|t| t.at == one.at), "a reduction builds it");
     }
 
     /// The per-observer lists split over threads report the first
