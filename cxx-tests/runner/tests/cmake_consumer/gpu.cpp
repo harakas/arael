@@ -110,6 +110,11 @@ int main() {
     bool first = gpus.empty() ? !detected : (detected && detected->backend == gpus[0].backend && detected->index == gpus[0].index);
     std::printf("gpus %zu\ndetected %d\ndetect_first %d\n", gpus.size(), detected ? 1 : 0, first ? 1 : 0);
     std::printf("gpu_info_size %zu\ngpu_info_name_at %zu\n", sizeof(GpuInfo), offsetof(GpuInfo, name));
+    // the runtimes built in, a bit for each GpuBackend value
+    unsigned runtimes = 0;
+    for (uint32_t b = 0; b <= uint32_t(GpuBackend::Other); b++)
+        runtimes |= unsigned(has_gpu_runtime(GpuBackend(b))) << b;
+    std::printf("runtimes %u\n", runtimes);
     for (const GpuInfo& gpu : gpus)
         std::fprintf(stderr, "gpu %u:%u %s%s\n", unsigned(gpu.backend), gpu.index, gpu.name, gpu.integrated ? " (integrated)" : "");
     return 0;

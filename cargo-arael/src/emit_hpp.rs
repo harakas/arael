@@ -916,6 +916,7 @@ private:
          void {root_sn}_arael_version(AraelVersion*);\n\
          uint64_t {root_sn}_gpu_available(GpuInfo*, uint64_t);\n\
          bool {root_sn}_gpu_detect(GpuInfo*);\n\
+         bool {root_sn}_gpu_runtime(uint32_t);\n\
          void {root_sn}_sparse_options(SparseOptions*);\n\
          int32_t {root_sn}_solve_dense({root}*, const LmConfig*, LmResultT<{fp}>*);\n\
          int32_t {root_sn}_solve_sparse({root}*, const LmConfig*, const SparseOptions*, LmResultT<{fp}>*);\n\
@@ -1118,6 +1119,16 @@ inline AraelVersion arael_version() {{
 /// keep their kernels. Leaves the disk cache intact.
 inline void flush_gpu_kernels() {{
     ffi::{root_sn}_gpu_flush();
+}}
+
+/// Whether the interface was built with a GPU runtime (ARAEL_GPU). It does
+/// not say whether the machine has such a GPU: available_gpus() does. A
+/// solve given a runtime the interface lacks fails.
+///
+///     if (has_gpu_runtime(GpuBackend::Cuda))
+///         opts.gpu = GpuBackend::Cuda;
+inline bool has_gpu_runtime(GpuBackend backend) {{
+    return ffi::{root_sn}_gpu_runtime(static_cast<uint32_t>(backend));
 }}
 
 /// The machine's GPUs among the runtimes the interface was built with

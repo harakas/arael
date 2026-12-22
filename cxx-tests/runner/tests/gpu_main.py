@@ -121,5 +121,7 @@ else:
 pi("detect_first", 1 if first else 0)
 pi("gpu_info_size", ctypes.sizeof(fit.GpuInfoRaw))
 pi("gpu_info_name_at", fit.GpuInfoRaw.name.offset)
+# the runtimes built in, a bit for each GpuBackend value
+pi("runtimes", sum(int(fit.has_gpu_runtime(b)) << int(b) for b in fit.GpuBackend))
 for gpu in gpus:
     print("gpu", gpu, file=sys.stderr)

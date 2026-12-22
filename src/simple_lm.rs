@@ -6082,6 +6082,25 @@ impl GpuBackend {
         self != GpuBackend::Metal
     }
 
+    /// Whether this build of arael has the backend's runtime: its cargo
+    /// feature is on, and for Metal the target is an Apple one. It does not
+    /// say whether the machine has such a GPU ([`GpuDevice::available`]).
+    /// A solve given a GPU of a backend not compiled in fails with
+    /// [`SetupError::SolverUnavailable`].
+    ///
+    /// ```
+    /// use arael::simple_lm::GpuBackend;
+    /// assert_eq!(GpuBackend::Cuda.compiled_in(), cfg!(feature = "gpu-cuda"));
+    /// ```
+    pub fn compiled_in(self) -> bool {
+        match self {
+            GpuBackend::Cuda => cfg!(feature = "gpu-cuda"),
+            GpuBackend::Hip => cfg!(feature = "gpu-hip"),
+            GpuBackend::Cpu => cfg!(feature = "gpu-cpu"),
+            GpuBackend::Metal => cfg!(gpu_metal),
+        }
+    }
+
     /// The runtime as the report and the log name it: `cuda`.
     fn label(self) -> &'static str {
         match self {

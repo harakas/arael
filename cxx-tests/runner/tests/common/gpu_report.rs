@@ -13,15 +13,19 @@ pub fn verify(text: &str) {
     // the machine's GPUs: the interface has the CPU device alone, which
     // is not a GPU, so none is listed and none detected
     assert_eq!((g("gpus"), g("detected"), g("detect_first")), (0.0, 0.0, 1.0), "{text}");
+    // has_gpu_runtime: GpuBackend::Cpu, bit 3, and no other
+    assert_eq!(g("runtimes"), 8.0, "{text}");
 }
 
-/// [`verify`] for an interface built with the CPU device and other
-/// runtimes: the solves are the same, and whatever GPUs the machine has
+/// [`verify`] for an interface built with the CPU device and CUDA: the
+/// solves are the same, and whatever GPUs the machine has
 /// are listed, the first of them detected.
 pub fn verify_with_other_runtimes(text: &str) {
     let g = verify_report(text);
     let detected = if g("gpus") > 0.0 { 1.0 } else { 0.0 };
     assert_eq!((g("detected"), g("detect_first")), (detected, 1.0), "{text}");
+    // has_gpu_runtime: GpuBackend::Cuda and Cpu, bits 1 and 3
+    assert_eq!(g("runtimes"), 10.0, "{text}");
 }
 
 /// The checks of the solves' reports, shared by [`verify`] and

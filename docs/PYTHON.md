@@ -602,6 +602,10 @@ then CUDA, HIP, Metal, then the lower index. It logs what it found.
 `cuda:0 NVIDIA GeForce RTX 4090`. Neither opens a device, and neither
 lists the CPU device.
 
+`has_gpu_runtime(GpuBackend.CUDA)` says whether the cdylib was built
+with a runtime, whatever GPUs the machine has. A solve given a runtime
+the cdylib lacks fails.
+
 `fit.flush_gpu_kernels()` clears the in-memory kernel
 caches on all devices of the model's library: every model the library
 exports shares them, and another model library keeps its own. Existing

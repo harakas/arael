@@ -126,6 +126,18 @@ def flush_gpu_kernels():
     _f.line_gpu_flush()
 
 
+def has_gpu_runtime(backend):
+    """Whether the cdylib was built with the runtime of `backend`
+    (GpuBackend). It does not say whether the machine has such a GPU:
+    available_gpus() does. A solve given a runtime the cdylib lacks fails.
+
+        if has_gpu_runtime(GpuBackend.CUDA):
+            backends.append("CUDA")
+    """
+    load()
+    return _f.line_gpu_runtime(int(backend))
+
+
 def available_gpus():
     """The machine's GPUs (arael.solver.GpuInfo) among the runtimes the
     cdylib was built with, the preferred first: discrete before

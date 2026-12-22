@@ -1084,6 +1084,7 @@ class Covariance:
         "ctypes.c_uint64");
     sig(&mut py, &format!("{root_sn}_gpu_detect"),
         &["ctypes.POINTER(_solver.GpuInfoRaw)"], "ctypes.c_bool");
+    sig(&mut py, &format!("{root_sn}_gpu_runtime"), &["ctypes.c_uint32"], "ctypes.c_bool");
     sig(&mut py, &format!("{root_sn}_result_report"),
         &["ctypes.c_void_p", "ctypes.c_bool"], "ctypes.c_char_p");
     sig(&mut py, &format!("{root_sn}_result_plan"),
@@ -1528,6 +1529,18 @@ def flush_gpu_kernels():
     their kernels. Leaves the disk cache intact.\"\"\"
     load()
     _f.{root_sn}_gpu_flush()
+
+
+def has_gpu_runtime(backend):
+    \"\"\"Whether the cdylib was built with the runtime of `backend`
+    (GpuBackend). It does not say whether the machine has such a GPU:
+    available_gpus() does. A solve given a runtime the cdylib lacks fails.
+
+        if has_gpu_runtime(GpuBackend.CUDA):
+            backends.append(\"CUDA\")
+    \"\"\"
+    load()
+    return _f.{root_sn}_gpu_runtime(int(backend))
 
 
 def available_gpus():

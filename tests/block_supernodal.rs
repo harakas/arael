@@ -740,7 +740,8 @@ fn gpu_reduced_route_on_an_f32_solver() {
     }
 }
 
-/// A device whose runtime is not compiled in is a setup error.
+/// A device whose runtime is not compiled in is a setup error that says so,
+/// also for Metal and an f64 solve, which Metal could not run either.
 #[cfg(feature = "gpu")]
 #[test]
 fn a_runtime_not_compiled_in_is_unavailable() {
@@ -751,8 +752,11 @@ fn a_runtime_not_compiled_in_is_unavailable() {
         arael::simple_lm::GpuDevice::hip(0),
         #[cfg(not(feature = "gpu-cpu"))]
         arael::simple_lm::GpuDevice::cpu(),
+        #[cfg(not(gpu_metal))]
+        arael::simple_lm::GpuDevice::metal(0),
     ];
     for device in devices {
+        assert!(!device.backend().compiled_in(), "{:?}", device.backend());
         let cfg = LmConfig { max_iters: 60, ..Default::default() };
         let mut w = build(0.1, 2);
         let mut params = Vec::new();
@@ -765,7 +769,7 @@ fn a_runtime_not_compiled_in_is_unavailable() {
             .with_gpu(Some(device)));
         let err = lm_solve(&params, &mut solver, &mut w, &cfg).err().expect("unavailable");
         assert!(
-            matches!(err.kind, arael::simple_lm::SolveFailureKind::Setup(arael::simple_lm::SetupError::SolverUnavailable { solver: "gpu", .. })),
+            matches!(err.kind, arael::simple_lm::SolveFailureKind::Setup(arael::simple_lm::SetupError::SolverUnavailable { solver: "gpu", reason }) if reason.contains("not compiled in")),
             "{backend:?}: {:?}",
             err.kind
         );

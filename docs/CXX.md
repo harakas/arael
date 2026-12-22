@@ -570,6 +570,10 @@ then CUDA, HIP, Metal, then the lower index. It logs what it found.
 `index`, `name`, `integrated`), preferred first. Neither opens a
 device, and neither lists the CPU device.
 
+`has_gpu_runtime(GpuBackend::Cuda)` says whether the interface was
+built with a runtime, whatever GPUs the machine has. A solve given a
+runtime the interface lacks fails.
+
 `flush_gpu_kernels()` clears the in-memory kernel caches
 on all devices of the model's library: every model the library exports
 shares them, and another model library keeps its own. Existing solvers
