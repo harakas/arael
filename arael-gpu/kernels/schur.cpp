@@ -745,6 +745,68 @@ KERNEL_THREADS(THREADS) void k_schur_kobs(GLOBAL const u32* RESTRICT plan, TABLE
     ko[KO_REC * q + KO_Z_OFF] = plan[H.w[SE] + SE_REC * plan[ro + SO_E] + SE_Z_OFF];
 }
 
+// Whether k_schur_rhs loads a coupling tile's row, and k_schur_backsub a
+// whole KWX x EWX tile, in one step. AMD's compiler otherwise waits for each
+// value before it loads the next. Tiles of over 32 values would take too many
+// registers. Not measured on CUDA and Metal, off there.
+#if KWX * EWX <= 32 && (ARAEL_HIP || ARAEL_CPU)
+#define TILE_LOADS 1
+
+// Values next to each other in memory, one load: a coupling tile, a kept
+// block's part of x, an eliminated block's part of z.
+struct CouplingTile {
+    V v[KWX * EWX];
+};
+struct KeptPart {
+    V v[KWX];
+};
+struct ElimPart {
+    R v[EWX];
+};
+
+// acc plus the product of row `row` of the wo x EWX coupling tile at `c`
+// (row-major if `trans`) and the EWX values at `z`.
+DEVICE_INLINE R add_coupling_row(R acc, GLOBAL const V* c, u32 trans, u32 wo, u32 row, GLOBAL const R* z) {
+    u32 at = trans != 0 ? row * EWX : row;
+    u32 step = trans != 0 ? 1u : wo;
+    V cv[EWX];
+#pragma unroll
+    for (u32 k = 0; k < EWX; k++) cv[k] = c[at + k * step];
+    ElimPart zv = *(GLOBAL const ElimPart*)z;
+#pragma unroll
+    for (u32 k = 0; k < EWX; k++) acc = r_fma(acc, to_r(cv[k]), zv.v[k]);
+    return acc;
+}
+
+// t -= C^T x, C the KWX x EWX coupling tile at `c`, row-major if `trans`.
+DEVICE_INLINE void sub_coupling_transposed(THREAD R* t, GLOBAL const V* c, u32 trans, GLOBAL const V* x) {
+    KeptPart xv = *(GLOBAL const KeptPart*)x;
+    R sum[EWX];
+#pragma unroll
+    for (u32 k = 0; k < EWX; k++) sum[k] = 0.0f;
+    if (trans != 0) {
+        CouplingTile cv = *(GLOBAL const CouplingTile*)c;
+#pragma unroll
+        for (u32 i = 0; i < KWX; i++) {
+#pragma unroll
+            for (u32 k = 0; k < EWX; k++) sum[k] = r_fma(sum[k], to_r(cv.v[i * EWX + k]), to_r(xv.v[i]));
+        }
+    } else {
+        // a column at a time: fewer registers than the whole tile
+#pragma unroll
+        for (u32 k = 0; k < EWX; k++) {
+            KeptPart cv = *(GLOBAL const KeptPart*)(c + k * KWX);
+#pragma unroll
+            for (u32 i = 0; i < KWX; i++) sum[k] = r_fma(sum[k], to_r(cv.v[i]), to_r(xv.v[i]));
+        }
+    }
+#pragma unroll
+    for (u32 k = 0; k < EWX; k++) t[k] -= sum[k];
+}
+#else
+#define TILE_LOADS 0
+#endif
+
 // Stage 4, a block of threads per kept block k: rhs_kept = b_k - sum over
 // the block's observers of C_o z_e (each observer's expanded record).
 #if KW <= PLANE
@@ -775,6 +837,12 @@ KERNEL_THREADS(RWARPS * PLANE) void k_schur_rhs(GLOBAL const u32* RESTRICT plan,
         u32 ca = kobs[ro + KO_C_OFF];
         u32 trans = DIMS_TRANS(dims);
         u32 zoff = kobs[ro + KO_Z_OFF];
+#if TILE_LOADS
+        if (row < wk && we == EWX) {
+            acc = add_coupling_row(acc, h + ca, trans, wk, row, z + zoff);
+            continue;
+        }
+#endif
         if (row < wk)
             for (u32 kk = 0; kk < we; kk++) acc = r_fma(acc, to_r(coupling(h, ca, trans, wk, we, row, kk)), z[zoff + kk]);
     }
@@ -873,6 +941,12 @@ KERNEL_THREADS(THREADS) void k_schur_backsub(GLOBAL const u32* RESTRICT plan, TA
         u32 ca = r[SO_CA_OFF];
         u32 trans = DIMS_TRANS(dims);
         u32 xo = r[SO_ORIG_OFF];
+#if TILE_LOADS
+        if (wa == KWX && w == EWX) {
+            sub_coupling_transposed(t, h + ca, trans, x + xo);
+            continue;
+        }
+#endif
 #pragma unroll
         for (u32 kk = 0; kk < EW; kk++) {
             if (kk < w) {

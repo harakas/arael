@@ -4204,6 +4204,38 @@ mod tests {
         }
     }
 
+    /// The reduced right-hand side is the CPU's and the solve solves the
+    /// whole system where the coupling tiles are all of the largest widths,
+    /// where some are narrower on either side, and where the largest has
+    /// more values (12 x 3) than k_schur_backsub loads at once.
+    #[test]
+    fn coupling_tiles_of_every_size_solve_the_whole_system() {
+        let dev = device();
+        // kept blocks of 6 columns, the last of `shared` where not 0
+        for (shared, uniform) in [(0, true), (2, false), (10, true), (10, false), (12, false)] {
+            let (h, dense, rhs, elim) = if uniform { ba_like_uniform(20, 150, shared, 4) } else { ba_like_shared(20, 150, shared, 4) };
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let sn = SupernodalSymbolic::new(&sym.s, Some(&nd_block_order(&sym.s)), &SupernodalParams::default()).unwrap();
+            let mut s_cpu = sym.alloc_s::<f64>();
+            let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+            schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+            let n = h.symbolic().ncols();
+            for wide in wides(&*dev) {
+                let mut g = GpuSchur::new(&dev, &sym, h.symbolic(), wide).unwrap();
+                g.reduce(h.vals(), &rhs).unwrap();
+                let er = err_max(&g.download().unwrap().1, &rhs_cpu);
+                assert!(er < 1e-12, "shared {shared}, uniform {uniform}, {wide:?}: rhs err/max {er}");
+                for (precision, refine, tol) in solve_settings(&dev) {
+                    let mut f = factor(&dev, precision, &sn, &sym.s, wide);
+                    let mut delta = vec![0.0f64; n];
+                    g.solve(&mut f, h.vals(), &rhs, refine, &mut delta).unwrap();
+                    let res = rel_residual(&dense, n, &delta, &rhs);
+                    assert!(res < tol, "shared {shared}, uniform {uniform}, {wide:?}, {precision:?}: residual {res}");
+                }
+            }
+        }
+    }
+
     /// With nothing eliminated S is H: the reduction solves the whole
     /// system, refinement included.
     #[test]
@@ -4593,6 +4625,16 @@ mod tests {
             }
         }
         assert!(spills.is_empty(), "{wide:?}, in local memory:\n{}", spills.join("\n"));
+        // the largest coupling tile k_schur_backsub loads at once: 10 x 3
+        let (h, _, _, elim) = ba_like_shared(10, 30, 10, 2);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        for f32_reduction in [false, true] {
+            let params = GpuSchurParams { f32_reduction, ..Default::default() };
+            let g = GpuSchur::with_params(&device(), &sym, h.symbolic(), wide, &params).unwrap();
+            for (name, kernel) in [("rhs", &g.k.rhs), ("backsub", &g.k.backsub)] {
+                assert_eq!(kernel.local_bytes().unwrap(), 0, "k_schur_{name}, {wide:?}, f32_reduction {f32_reduction}, 10 x 3 tiles");
+            }
+        }
     }
 
 }
