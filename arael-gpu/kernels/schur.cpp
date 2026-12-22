@@ -423,9 +423,10 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
     if (plan[H.w[SK_PAIR_DIMS] + b] & PAIR_MIXED) px[H.w[PAIR_SIDE_AT] + at] = rb[SO_DIMS];
 }
 
-// df32: registers uncapped, as capped to fit more blocks the accumulators of
-// several groups spill (CUDA); f64 and f32 run faster capped.
-#if R_DF32
+// Registers uncapped where, capped to fit more blocks, the accumulators of
+// the groups (df32; f32 with 8 groups) or a row's sums (f64 by rows) spill
+// (CUDA). The others run faster capped.
+#if R_DF32 || (SCHUR_F32 ? TILE_GROUPS == 8 : ROW_LANES)
 #define TILES_ENTRY KERNEL_THREADS_REGS(TILE_LANES * TILE_WARPS)
 #else
 #define TILES_ENTRY KERNEL_THREADS(TILE_LANES * TILE_WARPS)

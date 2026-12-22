@@ -4575,14 +4575,21 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     fn the_kernels_keep_their_arrays_in_registers_in(wide: Wide) {
         let (h, _, _, _, sym, _) = setup(10, 30, 2);
-        for (groups, form) in [1, 2, 4, 8].into_iter().flat_map(|g| forms().map(|f| (g, f))) {
-            let params = GpuSchurParams { tile_groups: Some(groups), ..form };
+        let shapes = [1, 2, 4, 8].into_iter().flat_map(|g| forms().map(|f| (g, f))).flat_map(|(g, f)| [(g, f, false), (g, f, true)]);
+        let mut spills = Vec::new();
+        for (groups, form, f32_reduction) in shapes {
+            let params = GpuSchurParams { tile_groups: Some(groups), f32_reduction, ..form };
             let g = GpuSchur::with_params(&device(), &sym, h.symbolic(), wide, &params).unwrap();
             let k = &g.k;
             for (name, kernel) in [("elim", &k.elim), ("w", &k.w), ("tiles", &k.tiles), ("tile_parts", &k.tile_parts), ("rhs", &k.rhs), ("backsub", &k.backsub), ("pairs", &k.pairs), ("kobs", &k.kobs), ("kt", &k.kt)] {
-                assert_eq!(kernel.local_bytes().unwrap(), 0, "{wide:?} k_schur_{name}, {groups} tile groups, {form:?}: {} registers", kernel.registers().unwrap());
+                let bytes = kernel.local_bytes().unwrap();
+                if bytes > 0 {
+                    let (root_w, row_lanes) = (form.root_w, form.row_lanes);
+                    spills.push(format!("k_schur_{name}: {bytes} bytes at {} registers, {groups} tile groups, f32_reduction {f32_reduction}, root_w {root_w:?}, row_lanes {row_lanes:?}", kernel.registers().unwrap()));
+                }
             }
         }
+        assert!(spills.is_empty(), "{wide:?}, in local memory:\n{}", spills.join("\n"));
     }
 
 }
