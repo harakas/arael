@@ -24,6 +24,9 @@ A root behind a cargo feature of the model crate (`root-features`, see
 with such a root fails while `python` is selected, so leave `python`
 out of `interfaces`.
 
+The fields that cannot be exported are listed in
+[CXX.md](CXX.md#what-cannot-be-exported).
+
 ## Using the model
 
 Build the cdylib once (`cargo build --release -p <crate>-capi`), put

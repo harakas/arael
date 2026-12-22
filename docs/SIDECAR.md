@@ -90,6 +90,10 @@ an interface.
   `CrossBlock<Point, Pose, f32>`, and entity names carry no argument.
   The type entry carries `"generic": true`, so a generator that names
   the Rust type instantiates it (`Pose<f32>`).
+- A `struct`, `component`, `optional` or `collection` field that holds a
+  generic struct at another precision than the root's carries it in
+  `scalar`: `Info<f64>` in an f32 root gives `"of": "Info", "scalar":
+  "f64"`. `cargo arael export` refuses such a field.
 - A struct that is not generic and names a generic entity or a math
   type at a float reads the same way: `Ref<Pose<f64>>` gives `"of":
   "Pose"`, `CrossBlock<Pose<f64>, Pose<f64>, f64>` gives `"a": "Pose",

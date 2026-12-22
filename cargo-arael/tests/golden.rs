@@ -195,6 +195,55 @@ fn a_field_named_index_keeps_its_name() {
 }
 
 #[test]
+fn an_export_names_every_field_it_cannot_represent() {
+    let export = |json: &serde_json::Value| {
+        let m = Model::parse(&json.to_string()).unwrap();
+        cargo_arael::export::generate(&[&m], "cxx-mr", "{ path = \"..\" }", None).map(|_| ())
+    };
+    let mut v: serde_json::Value = serde_json::from_str(include_str!("golden/mr_decay.json")).unwrap();
+    let types = v["types"].as_object_mut().unwrap();
+    types.insert("TransformParam".into(), serde_json::json!(
+        {"role": "component", "param_count": 6, "builtin": true, "fields": []}));
+    types.insert("Info".into(), serde_json::json!(
+        {"role": "entity", "param_count": 0, "generic": true, "fields": [{"name": "v", "kind": "data", "of": "vect3f"}]}));
+    // What each of these stands beside has a form and is not named.
+    let good = [
+        serde_json::json!({"name": "pose", "kind": "component", "of": "TransformParam", "scalar": "f64"}),
+        serde_json::json!({"name": "info", "kind": "struct", "of": "Info"}),
+        serde_json::json!({"name": "some_info", "kind": "optional", "of": "Info"}),
+        serde_json::json!({"name": "note", "kind": "opaque", "of": "String"}),
+    ];
+    v["types"]["Cell"]["fields"].as_array_mut().unwrap().extend(good);
+    export(&v).unwrap();
+
+    let bad = [
+        (serde_json::json!({"name": "a", "kind": "optional", "of": "TransformParam"}),
+            "the built-in `TransformParam` in an `Option`; put it in a struct"),
+        (serde_json::json!({"name": "b", "kind": "struct", "of": "Info", "scalar": "f64"}),
+            "the generic `Info` at f64 in an f32 root"),
+        (serde_json::json!({"name": "c", "kind": "optional", "of": "Info", "scalar": "f64"}),
+            "the generic `Info` at f64 in an f32 root"),
+        (serde_json::json!({"name": "d", "kind": "collection", "container": "vec", "of": "Info", "spelled": "refs::Vec<Info>", "scalar": "f64"}),
+            "the generic `Info` at f64 in an f32 root"),
+        (serde_json::json!({"name": "e", "kind": "collection", "container": "vec", "of": "f32", "spelled": "Vec<f32>"}),
+            "a collection of `f32`"),
+        (serde_json::json!({"name": "f", "kind": "data", "of": "usize"}), "a value of type `usize`"),
+        (serde_json::json!({"name": "g", "kind": "param", "of": "arael::vect::vect3f", "params": 3}),
+            "the type is written `arael::vect::vect3f`; import it and write `vect3f`"),
+        (serde_json::json!({"name": "h", "kind": "euler_param", "variant": "mixed", "scalar": "f32", "wide": "df32", "params": 3}),
+            "a MixedEulerAngleParam with the wide scalar `df32`"),
+    ];
+    let fields = v["types"]["Cell"]["fields"].as_array_mut().unwrap();
+    fields.extend(bad.iter().map(|(f, _)| f.clone()));
+    let e = export(&v).unwrap_err();
+    assert!(e.starts_with("`Decay` cannot be exported:\n"), "{e}");
+    assert_eq!(e.lines().count(), 1 + bad.len(), "{e}");
+    for (f, why) in &bad {
+        assert!(e.contains(&format!("\n  `Cell.{}`: {why}", f["name"].as_str().unwrap())), "{e}");
+    }
+}
+
+#[test]
 fn unsupported_kinds_error_loudly() {
     let mut m = model();
     let t = m.types.get_mut("N").unwrap();

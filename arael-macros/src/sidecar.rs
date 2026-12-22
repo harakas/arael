@@ -146,10 +146,26 @@ fn sft_size(sft: &SymFieldType) -> u32 {
     }
 }
 
+/// The precision of the generic struct `of` that field `fname` holds,
+/// where it is not the root's: from the argument (`Info<f64>`), or from
+/// the parameter's default when the field names the struct alone.
+fn other_precision(layout: &SymLayout, fname: &str, of: &str, precision: &str) -> Option<String> {
+    let held = registry_lookup(of)?;
+    held.scalar_generic.as_ref()?;
+    let spelled = &layout.spelled_types.iter().find(|(f, _)| f == fname)?.1;
+    let float = match layout.inst_precisions.iter().find(|(f, _, _)| f == fname) {
+        Some((_, _, float)) => Some(float.clone()),
+        None if !spelled.contains(&format!("{of}<")) => held.scalar_default,
+        None => None,
+    };
+    float.filter(|f| f != precision)
+}
+
 /// One field's JSON object body (the `{...}` content, no braces), from
 /// the field's canonical spelling; `spelled` is what a collection reports
-/// as its spelling.
-fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) -> String {
+/// as its spelling, `precision` the root's.
+fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str, precision: &str) -> String {
+    let mut held: Option<&str> = None;
     let sft = layout.fields.iter().find(|(n, _)| n == fname).map(|(_, s)| s);
     let bare = spelling.strip_prefix("Option<")
         .and_then(|s| s.strip_suffix('>'))
@@ -219,12 +235,16 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) ->
         parts.push(format!("\"container\": {}", q(container)));
         parts.push(format!("\"of\": {}", q(&elem)));
         parts.push(format!("\"spelled\": {}", q(spelled)));
+        if let Some(SymFieldType::Struct(e)) = sft {
+            held = Some(e);
+        }
     } else {
         match sft {
             Some(SymFieldType::OptionalStruct(inner)) => {
                 if registry_lookup(inner).is_some_and(|l| !l.fields.is_empty()) {
                     parts.push("\"kind\": \"optional\"".into());
                     parts.push(format!("\"of\": {}", q(inner)));
+                    held = Some(inner);
                 } else {
                     parts.push("\"kind\": \"opaque\"".into());
                     parts.push(format!("\"of\": {}", q(spelling)));
@@ -235,6 +255,7 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) ->
                     Some(l) if l.component => {
                         parts.push("\"kind\": \"component\"".into());
                         parts.push(format!("\"of\": {}", q(inner)));
+                        held = Some(inner);
                         // The registry name omits the type argument. Two fields
                         // of the same built-in can have different precisions.
                         if l.spelled_types.is_empty() && let scalar @ ("f32" | "f64") = generic_inner(bare) {
@@ -244,6 +265,7 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) ->
                     Some(l) if !l.fields.is_empty() => {
                         parts.push("\"kind\": \"struct\"".into());
                         parts.push(format!("\"of\": {}", q(inner)));
+                        held = Some(inner);
                     }
                     _ if is_data_name(inner) => {
                         parts.push("\"kind\": \"data\"".into());
@@ -266,6 +288,9 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str) ->
                 parts.push(format!("\"of\": {}", q(spelling)));
             }
         }
+    }
+    if let Some(scalar) = held.and_then(|of| other_precision(layout, fname, of, precision)) {
+        parts.push(format!("\"scalar\": {}", q(&scalar)));
     }
     if layout.symbolic_fields.iter().any(|(n, _)| n == fname) {
         parts.push("\"symbolic\": true".into());
@@ -326,7 +351,7 @@ pub(crate) fn build_json(
                         }
                         None => (canonical(sp), sp.clone()),
                     };
-                    format!("        {{{}}}", field_kind(&layout, fname, &canon, &spelled))
+                    format!("        {{{}}}", field_kind(&layout, fname, &canon, &spelled, precision))
                 })
                 .collect();
             e.push_str(&rows.join(",\n"));
@@ -428,6 +453,58 @@ mod tests {
                 let scalar = match name { "wide" => "f64", "single" => "f32", _ => precision };
                 let row = format!(r#""name": "{name}", "kind": "component", "of": "{ty}", "scalar": "{scalar}""#);
                 assert!(json.contains(&row), "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_struct_at_another_precision_than_the_root_carries_it() {
+        store("ScoInfo", SymLayout {
+            fields: vec![("v".into(), SymFieldType::Vec3)],
+            scalar_generic: Some("T".into()),
+            scalar_default: Some("f64".into()),
+            spelled_types: vec![("v".into(), "vect3<T>".into())],
+            ..Default::default()
+        });
+        // (field, spelling, explicit float, scalar in an f32 root, in an f64 root)
+        let fields = [
+            ("own", "ScoInfo<T>", None, None, None),
+            ("wide", "ScoInfo<f64>", Some("f64"), Some("f64"), None),
+            ("narrow", "m::ScoInfo<f32>", Some("f32"), None, Some("f32")),
+            ("bare", "ScoInfo", None, Some("f64"), None),
+        ];
+        let info = || SymFieldType::Struct("ScoInfo".into());
+        store("ScoPose", SymLayout {
+            scalar_generic: Some("T".into()),
+            fields: fields.iter().map(|f| (f.0.into(), info())).chain([
+                ("some".into(), SymFieldType::OptionalStruct("ScoInfo".into())),
+                ("list".into(), info()),
+            ]).collect(),
+            collection_fields: vec!["list".into()],
+            inst_precisions: fields.iter().filter_map(|f| Some((f.0.into(), "ScoInfo".into(), f.2?.into()))).chain([
+                ("some".into(), "ScoInfo".into(), "f64".into()),
+                ("list".into(), "ScoInfo".into(), "f64".into()),
+            ]).collect(),
+            spelled_types: fields.iter().map(|f| (f.0.into(), f.1.into())).chain([
+                ("some".into(), "Option<ScoInfo<f64>>".into()),
+                ("list".into(), "refs::Vec<ScoInfo<f64>>".into()),
+            ]).collect(),
+            ..Default::default()
+        });
+        for precision in ["f32", "f64"] {
+            let json = build_json("ScoWorld", precision, false, false, &["ScoPose".into()]);
+            let other = |scalar: Option<&str>| scalar.map(|s| format!(r#", "scalar": "{s}""#)).unwrap_or_default();
+            for (name, _, _, in_f32, in_f64) in fields {
+                let scalar = other(if precision == "f32" { in_f32 } else { in_f64 });
+                let row = format!(r#"{{"name": "{name}", "kind": "struct", "of": "ScoInfo"{scalar}}}"#);
+                assert!(json.contains(&row), "{row}\n{json}");
+            }
+            let scalar = other((precision == "f32").then_some("f64"));
+            for row in [
+                format!(r#"{{"name": "some", "kind": "optional", "of": "ScoInfo"{scalar}}}"#),
+                format!(r#""of": "ScoInfo", "spelled": "refs::Vec<ScoInfo>"{scalar}}}"#),
+            ] {
+                assert!(json.contains(&row), "{row}\n{json}");
             }
         }
     }

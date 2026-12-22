@@ -540,6 +540,9 @@ pub fn generate_gated(
                  and cxx only; leave python and wasm out of `interfaces`"));
         }
     }
+    for m in models {
+        m.check_exportable()?;
+    }
     let rust_ident = crate_name.replace('-', "_");
     let ns = namespace.map(str::to_string).unwrap_or_else(|| rust_ident.clone());
     let multi = models.len() > 1;

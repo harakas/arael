@@ -117,6 +117,50 @@ impl Model {
         }
         Ok(m)
     }
+
+    /// `Err` with every field the generated interfaces cannot represent,
+    /// and what to write instead. The list is in docs/CXX.md, "What cannot
+    /// be exported".
+    pub fn check_exportable(&self) -> Result<(), String> {
+        let lines: Vec<String> = self.types.iter()
+            .flat_map(|(name, t)| t.fields.iter().map(move |f| (name, f)))
+            .filter_map(|(name, f)| Some(format!("  `{name}.{}`: {}", f.name, self.not_exportable(f)?)))
+            .collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        Err(format!("`{}` cannot be exported:\n{}", self.root, lines.join("\n")))
+    }
+
+    /// Why field `f` cannot be exported, if it cannot.
+    fn not_exportable(&self, f: &Field) -> Option<String> {
+        let of = f.of.as_deref().unwrap_or("?");
+        let held = self.types.get(of);
+        match f.kind.as_str() {
+            "optional" if held.is_some_and(|t| t.builtin) => Some(format!(
+                "the built-in `{of}` in an `Option`; put it in a struct and make the struct optional")),
+            "collection" if held.is_none() => Some(format!(
+                "a collection of `{of}`; the elements have to be structs of the model")),
+            "struct" | "component" | "optional" | "collection" if held.is_some_and(|t| t.generic) => {
+                let scalar = f.scalar.as_deref().filter(|s| *s != self.precision)?;
+                Some(format!(
+                    "the generic `{of}` at {scalar} in an {} root; use the root's precision, \
+                     or a struct without the type parameter", self.precision))
+            }
+            "data" | "param" if !crate::emit_ffi::has_accessor(of) => {
+                let short = of.rsplit("::").next().unwrap_or(of);
+                Some(if short != of && crate::emit_ffi::has_accessor(short) {
+                    format!("the type is written `{of}`; import it and write `{short}`")
+                } else {
+                    format!("a value of type `{of}`; use f32, f64, bool, i32, u32 or a math type")
+                })
+            }
+            "euler_param" if f.variant.as_deref() == Some("mixed")
+                && !matches!(f.wide.as_deref(), None | Some("f32" | "f64")) => Some(format!(
+                "a MixedEulerAngleParam with the wide scalar `{}`; use f32 or f64", f.wide.as_deref()?)),
+            _ => None,
+        }
+    }
 }
 
 /// The N-dimensional math spellings, parsed to (scalar, dims):

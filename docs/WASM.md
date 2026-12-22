@@ -12,6 +12,9 @@ A root behind a cargo feature of the model crate (`root-features`, see
 crate with such a root fails while `wasm` is selected, so leave `wasm`
 out of `interfaces`.
 
+The fields that cannot be exported are listed in
+[CXX.md](CXX.md#what-cannot-be-exported).
+
 [cxx-examples/m3500_demo](../cxx-examples/m3500_demo) has a working
 page under `web/`, live at [arael.mare.ee/pgo](https://arael.mare.ee/pgo/):
 a pose graph composed from a g2o file, solved through one session,

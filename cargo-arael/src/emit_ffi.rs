@@ -49,6 +49,11 @@ fn math_mirror(of: &str) -> Option<String> {
     })
 }
 
+/// Whether a `data` or `param` field of this type has accessors.
+pub(crate) fn has_accessor(of: &str) -> bool {
+    scalar_c(of).is_some() || math_mirror(of).is_some()
+}
+
 /// Mirror struct name of an N-dimensional math instantiation:
 /// ("f64", [4]) -> CVecF64x4, ("f32", [2, 4]) -> CMatF32x2x4.
 pub(crate) fn ndim_mirror_name((scalar, dims): &(String, Vec<usize>)) -> String {

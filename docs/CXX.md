@@ -108,6 +108,24 @@ flat single-root layout instead. A generic entity (`Cell<T: Float>`)
 is exported at each root's precision: the f32 root's header reads
 its fields as `float`, the f64 root's as `double`.
 
+### What cannot be exported
+
+`export` and `check` stop with an error that names every field of these
+kinds:
+
+| Field | Use instead |
+|---|---|
+| a built-in component in an `Option`: `Option<TransformParam<T>>` | a struct holding the component, in the `Option` |
+| a generic struct at another precision than the root's, held directly, in an `Option` or in a collection: `Info<f64>` in an f32 root | the root's precision, or a struct without the type parameter |
+| a collection of plain values: `std::vec::Vec<f32>` | a collection of structs |
+| an integer other than `i32` and `u32`: `usize`, `u8` | `i32` or `u32` |
+| a math type written with its path: `arael::vect::vect3d` | `use arael::vect::vect3d;` and `vect3d` |
+| `MixedEulerAngleParam<f32, df32>` | `MixedEulerAngleParam<f32, f64>` |
+
+These fields are left out, and the rest of the struct is exported: a
+`String`, an `Option` of a plain value or of a `Param`, and a field
+marked `#[arael(skip)]`.
+
 ## C++ consumer
 
 ```cmake

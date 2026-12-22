@@ -221,6 +221,9 @@ struct SymLayout {
     /// The struct's float type parameter (`T` in `Pose<T: Float>`), when
     /// generic: the sidecar spells such a struct at each root's precision.
     scalar_generic: Option<String>,
+    /// The default of that parameter (`f64` in `Info<T: Float = f64>`): the
+    /// precision of a field that names the struct without an argument.
+    scalar_default: Option<String>,
     /// Every declared field with its type spelling as written (normalized
     /// whitespace), in declaration order. `fields` collapses data types
     /// (`f64` / `bool` / `String` all read as Scalar or Struct), so this
@@ -1478,6 +1481,7 @@ fn register_model_layout(input: &syn::DeriveInput, site: Option<(String, u32)>) 
     // own codegen path and stay concrete too.
     let is_component = has_struct_attr_ident(&input.attrs, "component");
     let mut scalar_generic: Option<String> = None;
+    let mut scalar_default: Option<String> = None;
     if !input.generics.params.is_empty() {
         if has_struct_attr_ident(&input.attrs, "root") {
             return Err(syn::Error::new_spanned(&input.generics,
@@ -1508,6 +1512,7 @@ fn register_model_layout(input: &syn::DeriveInput, site: Option<(String, u32)>) 
                         name, tp.ident, tp.ident)));
         }
         scalar_generic = Some(tp.ident.to_string());
+        scalar_default = tp.default.as_ref().map(type_spelling);
     }
 
     let mut param_count: u32 = 0;
@@ -1809,6 +1814,7 @@ fn register_model_layout(input: &syn::DeriveInput, site: Option<(String, u32)>) 
         self_block_var: self_block_var_reg,
         is_root: has_struct_attr_ident(&input.attrs, "root"),
         scalar_generic: scalar_generic.clone(),
+        scalar_default,
         spelled_types: spelled_types_reg,
     }, site).map_err(|msg| syn::Error::new_spanned(name, msg))?;
 
