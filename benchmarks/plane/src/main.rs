@@ -76,8 +76,8 @@ fn mem_pass() -> bool {
     // solve measures the same high-water mark as the full one, faster.
     let iters = bench_harness::env::mem_iters();
     match which.as_str() {
-        "arael LM f64" => { std::hint::black_box(arael_runner::run_capped(&sc.raw, iters)); }
-        "arael LM f32" => { std::hint::black_box(arael_runner::run_f32_capped(&sc.raw, iters)); }
+        "arael LM f64" => bench_harness::arael::memory_solve::<arael_runner::World>(&sc.raw, iters),
+        "arael LM f32" => bench_harness::arael::memory_solve::<arael_runner::WorldF>(&sc.raw, iters),
         "factrs LM" => { std::hint::black_box(factrs_runner::run(&sc.raw).solution); }
         other => panic!("unknown system for the memory pass: {}", other),
     }

@@ -15,7 +15,7 @@ use arael::refs::Ref;
 use arael::transform::TransformParam;
 use arael::unitvec::UnitVecParam;
 use arael::simple_lm::{
-    lm_solve, lm_solve_with_context, EnvelopeMode, LmConfig, LmResult, SchurPolicy,
+    lm_solve_with_context, EnvelopeMode, LmConfig, LmResult, SchurPolicy,
     SolveFailure, SparseFaer,
 };
 use arael::matrix::matrix3;
@@ -335,49 +335,6 @@ pub type RunOut = Result<bench_harness::table::Row<Solution>, String>;
 
 pub fn run(raw: &RawScene) -> RunOut { bench_harness::arael::run::<World>(raw) }
 pub fn run_f32(raw: &RawScene) -> RunOut { bench_harness::arael::run::<WorldF>(raw) }
-
-// Capped single solves (no timing) -- for the peak-memory pass.
-pub fn run_capped(raw: &RawScene, max_iters: usize) -> Solution {
-    let mut world = build(raw);
-    let mut params: Vec<f64> = Vec::new();
-    world.serialize(&mut params);
-    let cfg = bench_harness::arael::config::<World>(raw, max_iters);
-    let r = lm_solve(
-        &params,
-        &mut SparseFaer::<f64>::from_options(&bench_harness::arael::sparse_options()
-            .with_block_supernodal(block_supernodal())
-            .with_block_supernodal_batching(block_supernodal_batch())
-        .with_block_supernodal_memory_lean(block_supernodal_lean())
-        .with_mixed_precision(bench_harness::arael::mixed_precision())
-        .with_gpu(bench_harness::arael::gpu())),
-        &mut world,
-        &cfg,
-    )
-    .unwrap();
-    world.deserialize(&r.x);
-    extract(&world)
-}
-
-pub fn run_f32_capped(raw: &RawScene, max_iters: usize) -> Solution {
-    let mut world = build_f32(raw);
-    let mut params: Vec<f32> = Vec::new();
-    world.serialize(&mut params);
-    let cfg = bench_harness::arael::config::<WorldF>(raw, max_iters);
-    let r = lm_solve(
-        &params,
-        &mut SparseFaer::<f32>::from_options(&bench_harness::arael::sparse_options()
-            .with_block_supernodal(block_supernodal())
-            .with_block_supernodal_batching(block_supernodal_batch())
-        .with_block_supernodal_memory_lean(block_supernodal_lean())
-        .with_mixed_precision(bench_harness::arael::mixed_precision())
-        .with_gpu(bench_harness::arael::gpu())),
-        &mut world,
-        &cfg,
-    )
-    .unwrap();
-    world.deserialize(&r.x);
-    extract_f32(&world)
-}
 
 // ------------------------------------------------------------ the f32 root
 
