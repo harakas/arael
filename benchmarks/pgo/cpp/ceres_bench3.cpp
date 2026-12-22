@@ -153,10 +153,12 @@ static bench::Result solve(const std::vector<PoseIn>& poses_in, const std::vecto
     options.initial_trust_region_radius = 1e12;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
     options.max_trust_region_radius = 1e32;
+    bench::progress(&options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
+    bench::report(summary);
 
     if (out) {
         out->resize(poses_in.size());

@@ -102,14 +102,13 @@ static bench::Result solve(Bal b, ceres::LinearSolverType linsolver, bool cuda, 
     options.function_tolerance = 1e-5;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
     if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
+    bench::progress(&options);
     bench::check_options(options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    // CERES_REPORT=1 (the harness sets it under TIMING): Ceres's full report
-    // on stderr.
-    if (getenv("CERES_REPORT")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
+    bench::report(summary);
 
     if (cams_out) *cams_out = b.cameras;
     if (points_out) *points_out = b.points;

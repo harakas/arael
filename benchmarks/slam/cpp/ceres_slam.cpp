@@ -238,16 +238,14 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, bool cud
     // on this well-initialized graph), matching the pgo benchmark policy.
     options.initial_trust_region_radius = 1e12;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
-    // CERES_VERBOSE=1: per-iteration progress (cost, |gradient|, |step|) and
-    // the full report, which names the termination criterion and its tolerance.
-    if (getenv("CERES_VERBOSE")) options.minimizer_progress_to_stdout = true;
+    bench::progress(&options);
     if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
     bench::check_options(options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    if (getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
+    bench::report(summary);
     if (pose_out) *pose_out = poses;
     if (lm_out) *lm_out = lms;
     // Count LINEAR SOLVES (factorizations), the unit the parenthesised total

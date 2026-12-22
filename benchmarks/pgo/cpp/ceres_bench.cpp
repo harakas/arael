@@ -144,17 +144,13 @@ static bench::Result solve(std::vector<Pose> poses, const std::vector<Edge>& edg
     }
     // Same termination class as the other systems.
     options.function_tolerance = 1e-5;
+    bench::progress(&options);
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     auto t0 = std::chrono::steady_clock::now();
     ceres::Solve(options, &problem, &summary);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    // CERES_REPORT=1 prints Ceres's own phase split on stderr -- the
-    // residual and Jacobian evaluation against the linear solver, which
-    // is what says whether a thread count reached anything.
-    if (getenv("CERES_REPORT")) {
-        std::fprintf(stderr, "%s\n", summary.FullReport().c_str());
-    }
+    bench::report(summary);
 
     if (out) {
         out->resize(poses.size());

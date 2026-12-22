@@ -82,6 +82,19 @@ inline void check_options(const ceres::Solver::Options& options) {
     }
 }
 
+// CERES_VERBOSE=1: Ceres prints each iteration (cost, |gradient|, |step|) on
+// stdout. Every runner calls it before the solve.
+inline void progress(ceres::Solver::Options* options) {
+    if (getenv("CERES_VERBOSE")) options->minimizer_progress_to_stdout = true;
+}
+
+// CERES_REPORT=1 (the harness sets it under TIMING and VERBOSE) or
+// CERES_VERBOSE=1: Ceres's full report on stderr, with its own phase times
+// and the termination criterion. Every runner calls it after the solve.
+inline void report(const ceres::Solver::Summary& summary) {
+    if (getenv("CERES_REPORT") || getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
+}
+
 // The time of every iteration of one Ceres solve, read from its iteration
 // callback. A Ceres iteration is one linear solve, so it is an attempt:
 // a rejected step and the retry that follows make one iteration that is not

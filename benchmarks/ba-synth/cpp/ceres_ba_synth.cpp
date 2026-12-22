@@ -269,12 +269,13 @@ static bench::Result solve(Problem p, ceres::LinearSolverType linsolver, bool cu
     options.function_tolerance = 1e-5;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
     if (cuda) options.sparse_linear_algebra_library_type = ceres::CUDA_SPARSE;
+    bench::progress(&options);
     bench::check_options(options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
-    if (getenv("CERES_REPORT")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
+    bench::report(summary);
     delete loss;
     if (out) *out = p;
     // Linear solves are the attempts; the unsuccessful ones did not reduce

@@ -7,7 +7,8 @@
 //
 // Probes + protocol line via ../../cpp/bench.h; costs reported as chi2
 // (2x Ceres's). CERES_RADIUS0 overrides the initial trust region radius;
-// CERES_VERBOSE=1 prints per-iteration progress and the full report.
+// CERES_VERBOSE=1 prints per-iteration progress and the full report,
+// CERES_REPORT=1 the report alone.
 
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
@@ -178,12 +179,12 @@ static bench::Result solve(const Scene& scene, int max_iters,
     // Nothing below 300 poses moves.
     options.initial_trust_region_radius = 1e7;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
-    if (getenv("CERES_VERBOSE")) options.minimizer_progress_to_stdout = true;
+    bench::progress(&options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &prob, &summary);
-    if (getenv("CERES_VERBOSE")) fprintf(stderr, "%s\n", summary.FullReport().c_str());
+    bench::report(summary);
     if (t_out) { *t_out = t; *q_out = q; *pn_out = pn; *pc_out = pc; }
     // Count LINEAR SOLVES (factorizations), the unit the parenthesised total
     // reports; the ones that did not reduce cost are num_unsuccessful_steps.

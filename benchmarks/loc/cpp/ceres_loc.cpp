@@ -206,10 +206,12 @@ static bench::Result solve(Scene& s, ceres::LinearSolverType linsolver, int max_
     // this well-initialized graph), matching the pgo benchmark policy.
     options.initial_trust_region_radius = 1e12;
     if (const char* r = getenv("CERES_RADIUS0")) options.initial_trust_region_radius = atof(r);
+    bench::progress(&options);
 
     ceres::Solver::Summary summary;
     bench::CeresIterations iterations(&options);
     ceres::Solve(options, &problem, &summary);
+    bench::report(summary);
     if (pose_out) *pose_out = poses;
     // Count linear solves (factorizations), the unit the parenthesised total
     // reports. num_successful_steps is not that count: it includes iteration 0
