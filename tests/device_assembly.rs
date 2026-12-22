@@ -7562,3 +7562,178 @@ fn an_f64_root_on_a_gpu_without_f64_needs_the_host_stores() {
     assert!(!needs64(&cpu, true), "an f64 root on a GPU with f64 can assemble on the device");
     assert!(needs64(&cpu, false), "without the device assembly a root assembles on the host");
 }
+
+// -- walks on several threads --------------------------------------------
+//
+// A nested model large enough for the structure and values walks to run on
+// several threads: marks in an arena with free slots, each holding its
+// sightings of the shared stations, some of which a guard drops, and the
+// stations' type in two collections.
+
+#[arael::model]
+#[arael(constraint(hb, {
+    [(station.x - station.ax) * 0.2, (station.y - station.ay) * 0.2]
+}))]
+#[derive(Clone)]
+struct Station {
+    x: Param<f64>,
+    y: Param<f64>,
+    ax: f64,
+    ay: f64,
+    hb: SelfBlock<Station>,
+}
+
+#[arael::model]
+#[arael(constraint(hb, {
+    [(mark.x - mark.ax) * 0.1, (mark.y - mark.ay) * 0.1]
+}))]
+#[derive(Clone)]
+struct Mark {
+    x: Param<f64>,
+    y: Param<f64>,
+    ax: f64,
+    ay: f64,
+    sightings: std::vec::Vec<Sighting>,
+    hb: SelfBlock<Mark>,
+}
+
+#[arael::model]
+#[arael(constraint(hb, guard = self.on, {
+    let dx = mark.x - station.x;
+    let dy = mark.y - station.y;
+    [dx * sighting.w - sighting.dx, dy * sighting.w - sighting.dy, dx * dy * 0.01]
+}))]
+#[derive(Clone)]
+struct Sighting {
+    #[arael(ref = root.stations)]
+    station: Ref<Station>,
+    dx: f64,
+    dy: f64,
+    w: f64,
+    on: bool,
+    hb: CrossBlock<Mark, Station>,
+}
+
+#[arael::model]
+#[arael(root)]
+#[derive(Clone)]
+struct Survey {
+    stations: refs::Vec<Station>,
+    spare: refs::Vec<Station>,
+    marks: refs::Arena<Mark>,
+}
+
+/// About 4,000 marks and 18,000 sightings of 40 stations, 0 to 9 a mark, a
+/// seventh of the sightings off, every ninth place of the arena free, and
+/// 2,500 stations no mark sees.
+fn survey() -> Survey {
+    let mut rng = Lcg(11);
+    let place = |k: usize| ((k % 8) as f64 * 3.0, (k / 8) as f64 * 3.0);
+    let station = |k: usize| {
+        let (ax, ay) = place(k);
+        Station { x: Param::new(ax + 0.1), y: Param::new(ay - 0.1), ax, ay, hb: SelfBlock::new() }
+    };
+    let mut stations = refs::Vec::new();
+    let seen: Vec<Ref<Station>> = (0..40).map(|k| stations.push(station(k))).collect();
+    let spare = (0..2500).map(|k| station(k % 40)).collect::<Vec<_>>().into();
+    let mut marks = refs::Arena::new();
+    let held: Vec<Ref<Mark>> = (0..4500)
+        .map(|k| {
+            let (ax, ay) = (24.0 * rng.uniform(), 15.0 * rng.uniform());
+            let sightings = (0..k * 7 % 10)
+                .map(|_| {
+                    let s = (rng.uniform() * 40.0) as usize % 40;
+                    let w = 1.0 + rng.uniform();
+                    let (sx, sy) = place(s);
+                    Sighting {
+                        station: seen[s],
+                        dx: (ax - sx) * w + 0.02 * rng.uniform(),
+                        dy: (ay - sy) * w - 0.02 * rng.uniform(),
+                        w,
+                        on: rng.uniform() > 1.0 / 7.0,
+                        hb: CrossBlock::new(),
+                    }
+                })
+                .collect();
+            marks.push(Mark { x: Param::new(ax + 0.05), y: Param::new(ay + 0.05), ax, ay, sightings, hb: SelfBlock::new() })
+        })
+        .collect();
+    for r in held.into_iter().step_by(9) {
+        marks.remove(r);
+    }
+    Survey { stations, spare, marks }
+}
+
+/// The parameters' values, the marks in slot order.
+fn survey_state(s: &Survey) -> Vec<f64> {
+    let stations = s.stations.iter().chain(s.spare.iter()).flat_map(|p| [p.x.value, p.y.value]);
+    stations.chain(s.marks.iter().flat_map(|m| [m.x.value, m.y.value])).collect()
+}
+
+/// The structure and the values read on several threads, from a container
+/// with free slots, two places of one type and dropped instances, are the
+/// model's: the device assembles what the CPU does.
+#[test]
+fn a_large_nested_model_assembles_on_the_device_as_on_the_cpu() {
+    if !checks_f64("the survey") {
+        return;
+    }
+    let mut s = survey();
+    assert_eq!(LmProblemInternals::<f64>::device_unsupported(&s), None);
+    let mut x = Vec::new();
+    s.serialize(&mut x);
+    let x1: Vec<f64> = x.iter().enumerate().map(|(i, v)| v + 1e-3 * ((i % 7) as f64 - 3.0)).collect();
+    for wide in check_wides() {
+        let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), wide);
+        assert!((chk.device_cost - chk.host_cost).abs() <= 1e-12 * chk.host_cost, "{wide:?}: {chk:?}");
+        assert!(chk.grad_err < 1e-10 && chk.hess_err < 1e-10, "{wide:?}: {chk:?}");
+    }
+}
+
+/// A warm solve reads the changed values of a large model on several
+/// threads: it ends where the CPU's solve of the changed model does.
+#[test]
+fn a_warm_solve_of_a_large_nested_model_reads_its_changed_values() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let cfg = LmConfig::<f64> { max_iters: 30, ..Default::default() }.with_num_threads(8);
+    for d in devices() {
+        let name = label(&d);
+        let mut s = survey();
+        let mut session = LmSession::new(SparseFaer::<f64>::from_options(&options(Some(&d), true)));
+        session.solve(&mut s, &cfg).unwrap();
+        assert!(looped(session.solver().gpu_report()), "{name}");
+        for (k, m) in s.marks.iter_mut().enumerate() {
+            m.x.value += 0.01 * (k % 5) as f64;
+            m.ax -= 0.02 * (k % 3) as f64;
+            for o in &mut m.sightings {
+                o.dx += 0.01;
+            }
+        }
+        s.spare.iter_mut().for_each(|p| p.ay += 0.03);
+        let mut host = s.clone();
+        let expect = host.solve_with(&mut SparseFaer::<f64>::from_options(&options(None, false)), &cfg).unwrap();
+        let r = session.solve(&mut s, &cfg).unwrap();
+        assert!((r.end_cost - expect.end_cost).abs() <= 1e-9 * expect.end_cost, "{name}: {} against {}", r.end_cost, expect.end_cost);
+        assert_close(&survey_state(&s), &survey_state(&host), 1e-6, &format!("{name}: the warm solve's model"));
+    }
+}
+
+/// A sighting moved from the first mark to the last without `invalidate()`,
+/// every guard true, leaves the model's counts and kept blocks as they were,
+/// and the warm solve still panics: each part of the values walk holds what
+/// the structure walk found there.
+#[test]
+#[should_panic(expected = "it changed without LmSession::invalidate()")]
+fn a_sighting_moved_between_marks_in_a_warm_session_panics() {
+    use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
+    let d = devices().into_iter().next().expect("it changed without LmSession::invalidate() (no f64 device here)");
+    let cfg = LmConfig::<f64> { max_iters: 2, ..Default::default() }.with_num_threads(8);
+    let mut s = survey();
+    s.marks.iter_mut().flat_map(|m| &mut m.sightings).for_each(|o| o.on = true);
+    let mut session = LmSession::new(SparseFaer::<f64>::from_options(&options(Some(&d), true)));
+    session.solve(&mut s, &cfg).unwrap();
+    assert!(looped(session.solver().gpu_report()));
+    let moved = s.marks.iter_mut().find(|m| m.sightings.len() > 1).unwrap().sightings.pop().unwrap();
+    s.marks.iter_mut().last().unwrap().sightings.push(moved);
+    let _ = session.solve(&mut s, &cfg);
+}

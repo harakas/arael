@@ -8108,8 +8108,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         if !ctx.has_blocks() && self.may_assemble_on_gpu(&*problem) {
             problem.device_root_mut().expect("checked above").device_update(params);
             let root = problem.device_root().expect("checked above");
-            let st = crate::device::structure_of(root);
-            crate::device::cells_of(&root.device_shape(), &st, cells, (self.ctx.threads(), crate::device::PAR_MIN));
+            let st = crate::device::structure_of(root, (self.ctx.threads(), crate::device::WALK_MIN));
+            crate::device::cells_of(&root.device_shape(), &st, cells, (self.ctx.threads(), crate::device::WALK_MIN));
             self.device_structure = Some(st);
             self.stores_pending = true;
             return true;

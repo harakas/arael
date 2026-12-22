@@ -680,7 +680,7 @@
 //! | `#[arael(root, cost_plain)]` / `cost_kahan` / `cost_f64` | how the cost is summed: plain adds (the default), Kahan summation for more precision at a slight computational cost, or an f64 sum on an f32 root; the last two combine (docs/MODEL.md, "The cost sum") |
 //! | `#[arael(root, grad_plain)]` / `grad_kahan` / `grad_f64` | the same three choices for the gradient's sums in the block stores (docs/MODEL.md, "The gradient sum") |
 //! | `#[arael(root, wide = <type>)]` | the scalar the constraint bodies' `with_wide(x)` scopes compute in: `f64` when absent, or [`df32`], two f32s with 48 bits of significand, for a target without f64. A `MixedEulerAngleParam<T, H>` in the model must have the same `H` |
-//! | `#[arael(root, seq)]` | keep the cost and assembly sweeps on one thread whatever `num_threads` says; the linear solve still threads. For a root that is not `Sync` (a `Cell`, `RefCell` or `Rc` field) or one that should stay sequential |
+//! | `#[arael(root, seq)]` | keep the cost and assembly sweeps, and a GPU solve's reading of the model, on one thread whatever `num_threads` says; the linear solve still threads. For a root that is not `Sync` (a `Cell`, `RefCell` or `Rc` field) or one that should stay sequential |
 //! | `#[arael(root, marginalize(field, ...))]` | landmark-style fields (small blocks coupled to poses but never to each other) the sparse solver eliminates first |
 //! | `#[arael(fit(coll, \|e\| body))]` | shorthand: sum-of-squares fit of a residual body over one collection (optional trailing `loss = \|s\| rho(s)` for a robust M-estimator) |
 //! | `#[arael(skip_self_block)]` | opt out of the mandatory `SelfBlock<Self>` (rare) |

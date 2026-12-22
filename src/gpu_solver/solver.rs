@@ -436,7 +436,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         let dev = &self.dev;
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "route"));
         if let Some(layout) = &grouping {
-            let st = structure.get_or_insert_with(|| crate::device::structure_of(root));
+            let st = structure.get_or_insert_with(|| crate::device::structure_of(root, (threads, crate::device::WALK_MIN)));
             for i in st.idx.iter_mut().flatten() {
                 if *i != arael_gpu::FIXED {
                     *i = layout.to_solver()[*i as usize];

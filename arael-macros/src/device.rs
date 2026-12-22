@@ -967,12 +967,23 @@ fn cpp_kernels(
     Ok(format!("{gh_kernel}\n{reduce}\n{cost_kernel}"))
 }
 
-/// The walk over a constraint's instances, as the root's emission hands it
-/// over: loops around a body that reads the instance as `__frine`, its
-/// entities, its parents and the root by the names the body and the plan's
-/// block places use.
-pub(crate) struct DevGroup {
+/// One walk of the root's device head, as the root's emission hands it over:
+/// loops around a body, the outermost over the slots `__r` (`(u32, u32)`,
+/// first and end) of its container, everything below a slot in full.
+pub(crate) struct DevWalk {
+    /// The outermost container's slots, a `u32` expression over `self`.
+    pub units: TokenStream2,
+    /// The bodies run under the slots `__r` at most (an arena's free slots
+    /// count too), a `u64` expression over `self`.
+    pub under: TokenStream2,
     pub walk: Box<dyn Fn(&TokenStream2) -> TokenStream2>,
+}
+
+/// The walks over a constraint's instances, one per containment path. Their
+/// body reads the instance as `__frine`, its entities, its parents and the
+/// root by the names the body and the plan's block places use.
+pub(crate) struct DevGroup {
+    pub walks: Vec<DevWalk>,
 }
 
 /// A data record of the image (an entity table's or the root's): its fields
@@ -1091,17 +1102,18 @@ impl Record {
 
 /// The device items of a root whose every constraint has a device form,
 /// and their C++ (the root's `device_cpp`). The cost sums in the root's
-/// scalar, or with `cost_f64` in the wide one. `entity_walk(type, body)`
-/// walks every entity of `type` in slot order, `body` reading it as
-/// `__ent`; `idx_stmts(type, acc, idx)` fills `idx` with the parameters'
-/// global indices of the entity `acc`.
+/// scalar, or with `cost_f64` in the wide one; a `par` root's walks may run
+/// on several threads. `entity_walks(type)` are the walks over the entities
+/// of `type`, in slot order, their body reading one as `__ent`;
+/// `idx_stmts(type, acc, idx)` fills `idx` with the parameters' global
+/// indices of the entity `acc`.
 pub(crate) fn device_root(
     root_name: &syn::Ident,
     ft: &str,
-    cost_f64: bool,
+    (cost_f64, par): (bool, bool),
     constraints: &[DevConstraint],
     groups: &std::collections::BTreeMap<String, DevGroup>,
-    entity_walk: &dyn Fn(&str, TokenStream2) -> TokenStream2,
+    entity_walks: &dyn Fn(&str) -> Vec<DevWalk>,
     idx_stmts: &dyn Fn(&str, &TokenStream2, &syn::Ident) -> Vec<TokenStream2>,
 ) -> (TokenStream2, String) {
     let scalar: syn::Type = syn::parse_str(ft).unwrap();
@@ -1290,28 +1302,25 @@ pub(crate) fn device_root(
     }
     let cpp = format_cpp(&cpp);
 
-    // the structure walk: per entity table its indices in slot order, per
-    // group the cost sweep's loop, per constraint its guard and its kept
-    // instances' slots
+    // the walks: per entity table and per constraint group, one per
+    // containment path, each its shape, its bodies under a slot range, and
+    // the structure and values passes over one
     let idx_ident = format_ident!("__idx");
-    let structure_entities: Vec<TokenStream2> = entities.iter().enumerate().map(|(e, en)| {
+    let mut shapes: Vec<TokenStream2> = Vec::new();
+    let mut unders: Vec<TokenStream2> = Vec::new();
+    let mut structure_walks: Vec<TokenStream2> = Vec::new();
+    let mut values_walks: Vec<TokenStream2> = Vec::new();
+    // per entity table its indices in slot order; its fixed values,
+    // references and data record
+    for (e, en) in entities.iter().enumerate() {
         let (hb, n, ty) = (format_ident!("{}", en.hb), en.params.len(), &en.ty);
         let fill = idx_stmts(&en.ty, &quote! { __ent }, &idx_ident);
         let msg = format!("{ty}: the device numbers the entities in container order, as the block markers are");
-        let body = quote! {
-            assert_eq!(__ent.#hb.slot() as usize, __n, #msg);
+        let structure = quote! {
             let mut __idx = [u32::MAX; #n];
             #(#fill)*
-            __s.idx[#e].extend_from_slice(&__idx);
-            __n += 1;
+            assert!(__s.entity(__ent.#hb.slot(), __idx), #msg);
         };
-        let walk = entity_walk(&en.ty, body);
-        quote! { { let mut __n = 0usize; #walk } }
-    }).collect();
-    // the values walk: per entity table its fixed values, references and
-    // data record; the root's record; per group the cost sweep's loop, per
-    // kept instance its data
-    let values_entities: Vec<TokenStream2> = entities.iter().enumerate().map(|(e, en)| {
         let reads: Vec<syn::Expr> = en.params.iter().map(|p| syn::parse_str(&format!("__ent.{p}")).expect("a parameter path is an expression")).collect();
         let fixed = quote! {
             {
@@ -1333,33 +1342,44 @@ pub(crate) fn device_root(
                 }
             }
         });
-        let walk = entity_walk(&en.ty, quote! {
+        let changed = format!("{ty}: the model has other entities than its structure: it changed without LmSession::invalidate()");
+        let values = quote! {
+            assert!(__n < __slots.end, #changed);
             #fixed
             #(#refs)*
             #data
             __n += 1;
-        });
-        quote! { { let mut __n = 0usize; #walk } }
-    }).collect();
+        };
+        for w in entity_walks(&en.ty) {
+            let units = &w.units;
+            shapes.push(quote! { ::arael::__gpu::DeviceWalk { units: #units, over: ::arael::__gpu::WalkOver::Entities(#e) } });
+            unders.push(w.under.clone());
+            structure_walks.push((w.walk)(&structure));
+            let walk = (w.walk)(&values);
+            values_walks.push(quote! {
+                let __slots = __w.slots(#e);
+                let mut __n = __slots.start;
+                #walk
+                assert_eq!(__n, __slots.end, #changed);
+            });
+        }
+    }
+    // the root's record of data
     let values_root = (!root_record.fields.is_empty()).then(|| {
         let value = root_record.value(&root_ident, &quote! { self }, &scalar);
         quote! {
-            {
-                let __v = #value;
-                __w.root_data(__v);
-            }
+            let __v = #value;
+            __w.root_data(__v);
         }
     });
-    let mut structure_walks: Vec<TokenStream2> = Vec::new();
-    let mut values_walks: Vec<TokenStream2> = Vec::new();
     for (key, g) in groups {
-        let mine: Vec<(&DevConstraint, &Ids)> = constraints.iter().zip(&ids).filter(|(c, _)| c.group_key == *key).collect();
+        let mine: Vec<&DevConstraint> = constraints.iter().filter(|c| c.group_key == *key).collect();
         if mine.is_empty() {
             continue;
         }
         // per constraint its keep flags and its kept instances' words: the
         // sides' slots, then the pairs' cross slots
-        let structure: Vec<TokenStream2> = mine.iter().map(|(c, _)| {
+        let structure: Vec<TokenStream2> = mine.iter().map(|c| {
             let cid = c.cid;
             let words = c
                 .sides
@@ -1374,40 +1394,65 @@ pub(crate) fn device_root(
                 }));
             let cond = c.filter.clone().unwrap_or_else(|| quote! { true });
             quote! {
-                {
-                    let __k: bool = #cond;
-                    __s.keep[#cid].push(__k);
-                    if __k {
-                        __s.rows[#cid].extend_from_slice(&[#(#words),*]);
-                    }
+                if __s.keep(#cid, #cond) {
+                    __s.row(#cid, [#(#words),*]);
                 }
             }
         }).collect();
-        let values: Vec<TokenStream2> = mine.iter().map(|(c, _)| {
+        // per kept instance its data
+        let at = |c: &DevConstraint| (format_ident!("__keep{}", c.cid), format_ident!("__i{}", c.cid), format_ident!("__row{}", c.cid));
+        let values: Vec<TokenStream2> = mine.iter().map(|c| {
             let cid = c.cid;
+            let (keep, i, row) = at(c);
             let reads: Vec<syn::Expr> = c.inst.iter().map(|d| syn::parse_str(d).expect("a data leaf is an expression")).collect();
             let write = (!reads.is_empty()).then(|| quote! {
                 let __v = [#( __w.leaf(#reads) as #scalar ),*];
-                __w.instance(#cid, __row[#cid], __v);
+                __w.instance(#cid, #row, __v);
             });
             let msg = format!("{}: the model has more instances than its structure: it changed without LmSession::invalidate()", c.holder);
             quote! {
                 {
-                    let __k = *__keep[#cid].get(__i[#cid]).expect(#msg);
-                    __i[#cid] += 1;
+                    let __k = *#keep.get(#i).expect(#msg);
+                    #i += 1;
                     if __k {
                         #write
-                        __row[#cid] += 1;
+                        #row += 1;
                     }
                 }
             }
         }).collect();
-        structure_walks.push((g.walk)(&quote! { #(#structure)* }));
-        values_walks.push((g.walk)(&quote! { #(#values)* }));
+        let starts: Vec<TokenStream2> = mine.iter().map(|c| {
+            let cid = c.cid;
+            let (keep, i, row) = at(c);
+            quote! { let (#keep, mut #row) = __w.instances(#cid); let mut #i = 0usize; }
+        }).collect();
+        let ends: Vec<TokenStream2> = mine.iter().map(|c| {
+            let (keep, i, _) = at(c);
+            let fewer = format!("{}: the model has fewer instances than its structure: it changed without LmSession::invalidate()", c.holder);
+            quote! { assert_eq!(#i, #keep.len(), #fewer); }
+        }).collect();
+        let cids: Vec<usize> = mine.iter().map(|c| c.cid).collect();
+        for w in &g.walks {
+            let units = &w.units;
+            shapes.push(quote! { ::arael::__gpu::DeviceWalk { units: #units, over: ::arael::__gpu::WalkOver::Instances(&[#(#cids),*]) } });
+            unders.push(w.under.clone());
+            structure_walks.push((w.walk)(&quote! { #(#structure)* }));
+            let walk = (w.walk)(&quote! { #(#values)* });
+            values_walks.push(quote! { #(#starts)* #walk #(#ends)* });
+        }
     }
-    let n_constraints = constraints.len();
-    let fewer: Vec<String> = constraints.iter().map(|c| format!("{}: the model has fewer instances than its structure: it changed without LmSession::invalidate()", c.holder)).collect();
-    let cids: Vec<usize> = constraints.iter().map(|c| c.cid).collect();
+    let arms = |bodies: &[TokenStream2]| -> TokenStream2 {
+        let k = 0..bodies.len();
+        quote! { match __walk { #(#k => { #bodies })* _ => unreachable!("the root has no walk {}", __walk), } }
+    };
+    let (unders, structure_walks, values_walks) = (arms(&unders), arms(&structure_walks), arms(&values_walks));
+    // as the sweeps run: through `run_indexed`, whose `Sync` bound a `par`
+    // root meets already
+    let run = if par {
+        quote! { ::arael::store::run_indexed(self, __threads > 1, &mut vec![(); __threads], |__root, _, _| __task(__root)); }
+    } else {
+        quote! { (0..__threads).for_each(|_| __task(self)); }
+    };
     let root_str = root_name.to_string();
     let items = quote! {
         ::arael::__gpu_items! {
@@ -1430,24 +1475,42 @@ pub(crate) fn device_root(
                     arael::model::Model::__update_params::<_, false>(self, __params);
                 }
 
+                fn device_walks(&self) -> ::std::vec::Vec<::arael::__gpu::DeviceWalk> {
+                    vec![#(#shapes),*]
+                }
+
                 #[allow(unused_variables, clippy::all)]
-                fn device_structure(&self, __s: &mut ::arael::__gpu::DeviceStructure) {
+                fn device_under(&self, __walk: usize, __r: (u32, u32)) -> u64 {
+                    #unders
+                }
+
+                #[allow(unused_variables, clippy::all)]
+                fn device_structure(&self, __walk: usize, __r: (u32, u32), __s: &mut ::arael::__gpu::StructurePart<'_>) {
                     use arael::utils::{Float as _, SelectIndex as _};
                     use arael::store::Leaves as _;
-                    #(#structure_entities)*
-                    #(#structure_walks)*
+                    #structure_walks
                 }
 
                 #[allow(unused_variables, unused_mut, clippy::all)]
-                fn device_values(&self, __keep: &[::std::vec::Vec<bool>], __w: &mut ::arael::__gpu::DeviceWriter<'_, #scalar>) {
+                fn device_values(&self, __walk: usize, __r: (u32, u32), __w: &mut ::arael::__gpu::DeviceWriter<'_, #scalar>) {
                     use arael::utils::{Float as _, SelectIndex as _};
                     use arael::store::Leaves as _;
-                    #(#values_entities)*
+                    #values_walks
+                }
+
+                #[allow(unused_variables, clippy::all)]
+                fn device_root_data(&self, __w: &mut ::arael::__gpu::DeviceWriter<'_, #scalar>) {
+                    use arael::utils::{Float as _, SelectIndex as _};
+                    use arael::store::Leaves as _;
                     #values_root
-                    let mut __i = [0usize; #n_constraints];
-                    let mut __row = [0usize; #n_constraints];
-                    #(#values_walks)*
-                    #( assert_eq!(__i[#cids], __keep[#cids].len(), #fewer); )*
+                }
+
+                fn device_threaded(&self) -> bool {
+                    #par
+                }
+
+                fn device_run(&self, __threads: usize, __task: &(dyn Fn(&dyn ::arael::__gpu::DeviceRoot<#scalar>) + ::core::marker::Sync)) {
+                    #run
                 }
 
                 fn device_cpp(&self) -> &'static str {

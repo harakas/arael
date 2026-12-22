@@ -4621,6 +4621,65 @@ fn unit_count_expr(prefix: &[AccessSegment], inner: &syn::Ident) -> TokenStream2
     quote! { { let mut __n = 0u64; let __c = __u; #body __n } }
 }
 
+/// The walk of a constraint's instances: one per containment path of the
+/// instance type, `emit` the loops of a path around a body, the outermost
+/// one over the slot range given or the whole container.
+struct InstanceWalk {
+    paths: Vec<Vec<AccessSegment>>,
+    #[allow(clippy::type_complexity)]
+    emit: std::rc::Rc<dyn Fn(&[AccessSegment], &TokenStream2, Option<&TokenStream2>) -> TokenStream2>,
+}
+
+impl InstanceWalk {
+    /// Every instance, in walk order.
+    fn whole(&self, body: &TokenStream2) -> TokenStream2 {
+        let walks = self.paths.iter().map(|path| (self.emit)(path, body, None));
+        quote! { #(#walks)* }
+    }
+
+    /// The device head's walks, a path each.
+    fn device_walks(&self) -> Vec<crate::device::DevWalk> {
+        self.paths.iter().map(|path| device_walk(path, {
+            let (path, emit) = (path.clone(), self.emit.clone());
+            Box::new(move |body| emit(&path, body, Some(&quote! { __r })))
+        })).collect()
+    }
+}
+
+/// A walk of the device head along `path`, over the slots `__r` of its
+/// outermost container ([`crate::device::DevWalk`]); `walk` emits its loops.
+fn device_walk(path: &[AccessSegment], walk: Box<dyn Fn(&TokenStream2) -> TokenStream2>) -> crate::device::DevWalk {
+    let loops = |s: &AccessSegment| s.collection || s.optional;
+    let Some(outer) = path.iter().position(loops) else {
+        // one instance, reached through no container
+        return crate::device::DevWalk { units: quote! { 1u32 }, under: quote! { 1u64 }, walk };
+    };
+    let field = |s: &AccessSegment| syn::Ident::new(&s.field, proc_macro2::Span::call_site());
+    let to_outer: Vec<syn::Ident> = path[..=outer].iter().map(field).collect();
+    let units = quote! { arael::store::Leaves::count(&self #(.#to_outer)*) as u32 };
+    let last = path.iter().rposition(loops).expect("the outermost level is one");
+    let under = if last == outer {
+        quote! { (#units).min(__r.1).saturating_sub(__r.0) as u64 }
+    } else {
+        let f = field(&path[last]);
+        let mut body = quote! { __n += arael::store::Leaves::count(&__c.#f) as u64; };
+        for seg in path[outer + 1..last].iter().rev() {
+            let f = field(seg);
+            body = if loops(seg) {
+                quote! { for __c in arael::store::Leaves::range_iter(&__c.#f, 0, u32::MAX) { #body } }
+            } else {
+                quote! { { let __c = &__c.#f; #body } }
+            };
+        }
+        quote! {{
+            let mut __n = 0u64;
+            for __c in arael::store::Leaves::range_iter(&self #(.#to_outer)*, __r.0, __r.1) { #body }
+            __n
+        }}
+    };
+    crate::device::DevWalk { units, under, walk }
+}
+
 /// How many slots the entities along one containment path take, as an
 /// expression over `self`: the count of the last level, summed over every
 /// instance of the levels above it. A single-instance level counts one.
@@ -4843,8 +4902,7 @@ pub fn generate_root_methods(
     // walk: the walk, and per constraint its guard and the cross blocks it
     // writes, each by its store array's name and its place in the walk.
     type KeepMarks = Vec<(TokenStream2, Vec<(String, TokenStream2)>)>;
-    type KeepWalk = Box<dyn Fn(&TokenStream2) -> TokenStream2>;
-    let mut keep_groups: std::collections::BTreeMap<String, (KeepWalk, KeepMarks)> = std::collections::BTreeMap::new();
+    let mut keep_groups: std::collections::BTreeMap<String, (InstanceWalk, KeepMarks)> = std::collections::BTreeMap::new();
     // Per cross array, by name: one entry per constraint writing it,
     // whether that constraint marks the blocks it keeps.
     let mut cross_writers: std::collections::HashMap<String, Vec<bool>> = std::collections::HashMap::new();
@@ -7922,7 +7980,6 @@ pub fn generate_root_methods(
         // equal for two constraints walking the same instances under the
         // same names, so their bodies can share one walk. `Err` names a
         // placing that has no such walk.
-        type InstanceWalk = Box<dyn Fn(&TokenStream2) -> TokenStream2>;
         let instance_walk = || -> Result<(String, InstanceWalk), String> {
             let on_root = is_self_block && sc.struct_name == root_name.to_string();
             let paths = if on_root {
@@ -7953,41 +8010,38 @@ pub fn generate_root_methods(
             // the parent under its name, first, so the instance's own
             // names override it
             let parent = syn::Ident::new(&parent_name, proc_macro2::Span::call_site());
-            let walk = move |body: &TokenStream2| -> TokenStream2 {
-                let walks = paths.iter().map(|path| {
-                    let n = path.len();
-                    if n == 0 {
-                        return quote! {
-                            {
-                                let __frine = &*self;
-                                let __item = __frine;
-                                #(#names)*
-                                let #root_var = &*self;
-                                #body
-                            }
-                        };
-                    }
-                    let seg = |k: usize| syn::Ident::new(&format!("__seg{k}"), proc_macro2::Span::call_site());
-                    let frine = seg(n - 1);
-                    let item = if item_is_parent { seg(n - 2) } else { frine.clone() };
-                    let parent_alias = (n >= 2).then(|| {
-                        let p = seg(n - 2);
-                        quote! { let #parent = #p; }
-                    });
-                    wrap_in_prefix_scoped(path, false, quote! {
+            let emit = move |path: &[AccessSegment], body: &TokenStream2, range: Option<&TokenStream2>| -> TokenStream2 {
+                let n = path.len();
+                if n == 0 {
+                    return quote! {
                         {
-                            #parent_alias
-                            let __frine = #frine;
-                            let __item = #item;
+                            let __frine = &*self;
+                            let __item = __frine;
                             #(#names)*
                             let #root_var = &*self;
                             #body
                         }
-                    }, None, false)
+                    };
+                }
+                let seg = |k: usize| syn::Ident::new(&format!("__seg{k}"), proc_macro2::Span::call_site());
+                let frine = seg(n - 1);
+                let item = if item_is_parent { seg(n - 2) } else { frine.clone() };
+                let parent_alias = (n >= 2).then(|| {
+                    let p = seg(n - 2);
+                    quote! { let #parent = #p; }
                 });
-                quote! { #(#walks)* }
+                wrap_in_prefix_ranged(path, false, quote! {
+                    {
+                        #parent_alias
+                        let __frine = #frine;
+                        let __item = #item;
+                        #(#names)*
+                        let #root_var = &*self;
+                        #body
+                    }
+                }, None, false, range)
             };
-            Ok((key, Box::new(walk)))
+            Ok((key, InstanceWalk { paths, emit: std::rc::Rc::new(emit) }))
         };
 
         // The keep walk of a guarded constraint: its kept instances mark
@@ -8086,7 +8140,7 @@ pub fn generate_root_methods(
                 dc.filter = guard_expr.as_ref().map(|g| quote! { #g });
                 dc.site = (sc.attr_file.clone(), sc.attr_line);
                 dc.source = crate::device::attribute_text(&sc.attr_file, sc.attr_line).unwrap_or_else(|| sc.attr_tokens.clone());
-                Ok((dc, key, crate::device::DevGroup { walk }))
+                Ok((dc, key, crate::device::DevGroup { walks: walk.device_walks() }))
             })();
             match built {
                 Ok((dc, key, group)) => {
@@ -9900,7 +9954,7 @@ pub fn generate_root_methods(
             }).collect();
             (!ms.is_empty()).then(|| quote! { if #guard { #(#ms)* } })
         }).collect();
-        (!bodies.is_empty()).then(|| walk(&quote! { #(#bodies)* }))
+        (!bodies.is_empty()).then(|| walk.whole(&quote! { #(#bodies)* }))
     }).collect();
     // The model's shape: the count of every block array, self arrays
     // then cross arrays. A build is recorded under it, and a direct call
@@ -10804,22 +10858,21 @@ pub fn generate_root_methods(
             // every entity of a type in slot order: the order the block
             // markers are numbered in, over every path to the type; the
             // root is the one entity of its type
-            let entity_walk = |ty: &str, body: TokenStream2| -> TokenStream2 {
-                if ty == root_str {
-                    return quote! { { let __ent = &*self; #body } };
-                }
-                let walks: Vec<TokenStream2> = containment_paths(root_fields, &root_str, ty)
-                    .iter()
-                    .filter_map(|path| {
-                        let last = path.len().checked_sub(1)?;
+            let entity_walks = |ty: &str| -> Vec<crate::device::DevWalk> {
+                let paths = if ty == root_str { vec![Vec::new()] } else { containment_paths(root_fields, &root_str, ty) };
+                paths.into_iter().filter(|path| ty == root_str || !path.is_empty()).map(|path| device_walk(&path, {
+                    let path = path.clone();
+                    Box::new(move |body| {
+                        let Some(last) = path.len().checked_sub(1) else {
+                            return quote! { { let __ent = &*self; #body } };
+                        };
                         let item = syn::Ident::new(&format!("__seg{}", last), proc_macro2::Span::call_site());
-                        Some(wrap_in_prefix_scoped(path, false, quote! { { let __ent = &*#item; #body } }, None, false))
+                        wrap_in_prefix_ranged(&path, false, quote! { { let __ent = &*#item; #body } }, None, false, Some(&quote! { __r }))
                     })
-                    .collect();
-                quote! { #(#walks)* }
+                })).collect()
             };
             let idx_fill = |ty: &str, acc: &TokenStream2, out: &syn::Ident| store_idx_stmts(ty, acc, out).1;
-            let (items, cpp) = crate::device::device_root(root_name, precision, cost_f64, &device_constraints, &groups, &entity_walk, &idx_fill);
+            let (items, cpp) = crate::device::device_root(root_name, precision, (cost_f64, par), &device_constraints, &groups, &entity_walks, &idx_fill);
             crate::device::dump_kernels(&root_str, Ok(&cpp)).map_err(|e| syn::Error::new(root_name.span(), e))?;
             (items, quote! { None }, quote! {
                 ::arael::__gpu_items! {

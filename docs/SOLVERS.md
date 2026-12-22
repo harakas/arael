@@ -977,7 +977,8 @@ to the pattern runs a store on each thread, and sorts the tiles on the
 threads. The rest is sequential.
 
 In a solve on a GPU the threads run what stays on the host: the
-analysis, and the assembly when it does not run on the GPU.
+analysis, the reading of the model for the GPU (on one thread for a `seq`
+root), and the assembly when it does not run on the GPU.
 
 Threading has overhead. Whether it helps depends on the model and its
 number of parameters: measure.
