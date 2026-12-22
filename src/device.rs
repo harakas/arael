@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use arael_gpu::{Arg, Device, ENTRY_CHUNK, FIXED, GpuError, Launch, Scope, Section, TILE_STORE, Values, WIDE, Wide};
 
@@ -526,9 +527,11 @@ unsafe fn close_up<V: Copy>(v: &mut Vec<V>, at: core::ops::Range<usize>, to: cor
 /// with neither live), a cell already in the list, so that every pair of
 /// every instance takes one place and the list is written on up to
 /// `threads` threads of the worker pool, by ranges of at least `min`
-/// instances. The blocks of an instance a guard drops, and a cross block
-/// no constraint writes, are not among the cells: the device writes none
-/// of them.
+/// instances. Two sides with no more combinations of slots than the
+/// constraint has instances (the points and the few camera models of a
+/// bundle adjustment) list each combination that occurs once instead. The
+/// blocks of an instance a guard drops, and a cross block no constraint
+/// writes, are not among the cells: the device writes none of them.
 pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<(u32, u32)>, (threads, min): (usize, usize)) {
     use crate::store::tile_extent;
     // per entity table, per slot: its first live index, u32::MAX without one
@@ -546,6 +549,25 @@ pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<
         // no live entity, no cell
         return;
     };
+    // per constraint and pair of sides with few combinations of slots, a
+    // flag for each, set where an instance has it
+    let few: Vec<Vec<Option<Vec<AtomicBool>>>> = shape
+        .constraints
+        .iter()
+        .zip(&st.rows)
+        .map(|(k, rows)| {
+            let n = if k.pairs.is_empty() { 0 } else { rows.len() / k.words() };
+            let combinations = |i: usize, j: usize| first[k.sides[i]].len().saturating_mul(first[k.sides[j]].len());
+            k.pairs
+                .iter()
+                .map(|&(i, j, _)| {
+                    let slots = combinations(i, j);
+                    (slots > 0 && slots <= n).then(|| unset_flags(slots))
+                })
+                .collect()
+        })
+        .collect();
+    let listed = |c: usize| few[c].iter().filter(|f| f.is_none()).count();
     // ranges of instances of one constraint: (constraint, rows)
     let mut runs: Vec<(usize, core::ops::Range<usize>)> = Vec::new();
     let mut total = 0usize;
@@ -559,7 +581,7 @@ pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<
         for r in 0..parts {
             let rows = r * step..((r + 1) * step).min(n);
             if !rows.is_empty() {
-                total += rows.len() * k.pairs.len();
+                total += rows.len() * listed(c);
                 runs.push((c, rows));
             }
         }
@@ -567,14 +589,22 @@ pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<
     // the cells' pages are first touched by the threads that fill them
     type Cells<'a> = &'a mut [core::mem::MaybeUninit<(u32, u32)>];
     let at = out.len();
-    out.reserve(total);
+    // the flags' cells at most: places not written take no memory
+    out.reserve(total + few.iter().flatten().flatten().map(|f| f.len()).sum::<usize>());
     let mut tasks: Vec<((usize, core::ops::Range<usize>), Cells<'_>)> = Vec::with_capacity(runs.len());
     let mut rest = &mut out.spare_capacity_mut()[..total];
     for run in runs {
-        let (head, tail) = core::mem::take(&mut rest).split_at_mut(run.1.len() * shape.constraints[run.0].pairs.len());
+        let (head, tail) = core::mem::take(&mut rest).split_at_mut(run.1.len() * listed(run.0));
         tasks.push((run, head));
         rest = tail;
     }
+    // two sides' cell, from their first live indices
+    let cell_of = |a: u32, b: u32| match (a != u32::MAX, b != u32::MAX) {
+        (true, true) => (a.min(b), a.max(b)),
+        (true, false) => (a, a),
+        (false, true) => (b, b),
+        (false, false) => fill,
+    };
     // the range's cells pair by pair, so the instances that share a cross
     // block (a parent's, say) list it in a run, which the pattern's run
     // compression shrinks to one key
@@ -582,16 +612,22 @@ pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<
         let k = &shape.constraints[*c];
         let w = k.words();
         let recs = &st.rows[*c][rows.start * w..rows.end * w];
-        for (pc, &(i, j, _)) in cells.chunks_mut(rows.len()).zip(&k.pairs) {
+        let mut lists = cells.chunks_mut(rows.len());
+        for (&(i, j, _), few) in k.pairs.iter().zip(&few[*c]) {
             let (fa, fb) = (&first[k.sides[i]], &first[k.sides[j]]);
-            for (cell, rec) in pc.iter_mut().zip(recs.chunks_exact(w)) {
-                let (a, b) = (fa[rec[i] as usize], fb[rec[j] as usize]);
-                cell.write(match (a != u32::MAX, b != u32::MAX) {
-                    (true, true) => (a.min(b), a.max(b)),
-                    (true, false) => (a, a),
-                    (false, true) => (b, b),
-                    (false, false) => fill,
-                });
+            if let Some(flags) = few {
+                for rec in recs.chunks_exact(w) {
+                    let f = &flags[rec[i] as usize * fb.len() + rec[j] as usize];
+                    // read first: threads share the flags' cache lines
+                    if !f.load(Relaxed) {
+                        f.store(true, Relaxed);
+                    }
+                }
+                continue;
+            }
+            let list = lists.next().expect("a place for every listed pair");
+            for (cell, rec) in list.iter_mut().zip(recs.chunks_exact(w)) {
+                cell.write(cell_of(fa[rec[i] as usize], fb[rec[j] as usize]));
             }
         }
     };
@@ -601,8 +637,48 @@ pub(crate) fn cells_of(shape: &DeviceShape, st: &DeviceStructure, out: &mut Vec<
         arael_faer::pool::run_over(&mut tasks, write);
     }
     // SAFETY: the runs take `total` places back to back, and each writes a
-    // cell for every pair of every instance of its own.
+    // cell for every listed pair of every instance of its own.
     unsafe { out.set_len(at + total) };
+    for (k, few) in shape.constraints.iter().zip(&few) {
+        for (&(i, j, _), flags) in k.pairs.iter().zip(few) {
+            let Some(flags) = flags else { continue };
+            // the first side's slots in ranges of at least `min` flags
+            let (fa, fb) = (&first[k.sides[i]], &first[k.sides[j]]);
+            let parts = threads.min(flags.len() / min.max(1)).max(1);
+            let step = fa.len().div_ceil(parts);
+            let slots = |p: usize| (p * step).min(fa.len())..((p + 1) * step).min(fa.len());
+            let mut cuts = vec![0usize; parts + 1];
+            arael_faer::pool::run_over(&mut cuts[1..], |p, n| {
+                let a = slots(p);
+                *n = flags[a.start * fb.len()..a.end * fb.len()].iter().filter(|f| f.load(Relaxed)).count();
+            });
+            for p in 0..parts {
+                cuts[p + 1] += cuts[p];
+            }
+            let (at, n) = (out.len(), cuts[parts]);
+            let mut lists = arael_faer::cut_slices(&mut out.spare_capacity_mut()[..n], &cuts);
+            arael_faer::pool::run_over(&mut lists, |p, list| {
+                let mut list = list.iter_mut();
+                for a in slots(p) {
+                    for (&b, f) in fb.iter().zip(&flags[a * fb.len()..]) {
+                        if f.load(Relaxed) {
+                            list.next().expect("a place for every flag set").write(cell_of(fa[a], b));
+                        }
+                    }
+                }
+                assert!(list.next().is_none(), "a flag for every place");
+            });
+            // SAFETY: every range wrote as many cells as it has places.
+            unsafe { out.set_len(at + n) };
+        }
+    }
+}
+
+/// `n` flags, none set, their pages first touched by who sets them.
+fn unset_flags(n: usize) -> Vec<AtomicBool> {
+    let mut flags = std::mem::ManuallyDrop::new(vec![false; n]);
+    // SAFETY: an AtomicBool has the size, alignment and values of a bool.
+    unsafe { Vec::from_raw_parts(flags.as_mut_ptr().cast(), n, flags.capacity()) }
 }
 
 /// Word `q` of every instance of `rows`, `w` words each.
@@ -4303,6 +4379,50 @@ mod tests {
         root.threaded = false;
         let st = structure_of(&root, (8, 1));
         assert_eq!((st.parts.threads, st.parts.parts.len()), (1, 4));
+    }
+
+    /// Two sides with few combinations of slots list each once in H's
+    /// cells, the others once an instance: poses, points and two camera
+    /// models, a point and a model fixed. The cells are those of every pair
+    /// of every instance, on any number of threads.
+    #[test]
+    fn sides_with_few_combinations_list_each_cell_once() {
+        let (poses, points, models, n) = (40usize, 90usize, 2usize, 600usize);
+        let mut idx: Vec<Vec<u32>> = vec![(0..6 * poses as u32).collect(), (240..240 + 3 * points as u32).collect(), (510..510 + 2 * models as u32).collect()];
+        idx[1][21..24].fill(FIXED);
+        idx[2][2..4].fill(FIXED);
+        let shape = DeviceShape {
+            entities: vec![6, 3, 2],
+            references: Vec::new(),
+            crosses: 3,
+            constraints: vec![DeviceConstraint { data: 0, rows: 2, sides: vec![0, 1, 2], pairs: vec![(0, 1, 0), (0, 2, 1), (1, 2, 2)] }],
+            entity_data: vec![0; 3],
+            root_data: 0,
+        };
+        let rec = |k: usize| [k * 7 % poses, (k * k + 3 * k) % points, (k / 5) % models];
+        let w = shape.constraints[0].words();
+        let rows: Vec<u32> = (0..n).flat_map(|k| rec(k).map(|s| s as u32).into_iter().chain((3..w).map(move |_| k as u32))).collect();
+        let st = DeviceStructure { idx: idx.clone(), rows: vec![rows], keep: vec![vec![true; n]], ..Default::default() };
+        let first = |t: usize, s: usize| Some(idx[t][s * shape.entities[t]]).filter(|&i| i != FIXED);
+        let mut want: Vec<(u32, u32)> = (0..3).flat_map(|t| (0..[poses, points, models][t]).filter_map(move |s| first(t, s).map(|i| (i, i)))).collect();
+        let live = want.len();
+        assert_eq!(live, poses + points + models - 2);
+        for k in 0..n {
+            let r = rec(k);
+            want.extend([(0, 1), (0, 2), (1, 2)].into_iter().filter_map(|(i, j)| Some((first(i, r[i])?, first(j, r[j])?))));
+        }
+        want.sort_unstable();
+        want.dedup();
+        let few: std::collections::HashSet<(usize, usize, usize)> = (0..n).flat_map(|k| [(0, rec(k)[0], rec(k)[2]), (1, rec(k)[1], rec(k)[2])]).collect();
+        for par in [(1, usize::MAX), (3, 50), (8, 1)] {
+            let mut got = vec![(9, 9)];
+            cells_of(&shape, &st, &mut got, par);
+            assert_eq!(got.remove(0), (9, 9), "what the list held stays");
+            assert_eq!(got.len(), live + n + few.len(), "{par:?}: the poses' and points' pair an instance, the others once each");
+            got.sort_unstable();
+            got.dedup();
+            assert!(got == want, "{par:?}");
+        }
     }
 
     #[test]
