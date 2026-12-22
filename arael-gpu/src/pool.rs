@@ -166,7 +166,8 @@ impl<R> Pool<R> {
         self.peak.store(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// The rounded capacity must fit a Rust allocation or byte slice.
+    /// The size of a fresh block for a request of `bytes`; `None` when it
+    /// is above `isize::MAX`, the most a Rust allocation or slice holds.
     fn capacity(&self, bytes: usize) -> Option<usize> {
         let cap = if bytes >= self.large { bytes.checked_next_multiple_of(GRANULE)? } else { class_size(bytes)? };
         (cap <= isize::MAX as usize).then_some(cap)
@@ -184,7 +185,7 @@ impl<R> Pool<R> {
         } else if bytes >= self.large {
             cap - bytes <= bytes / 8 || cap - bytes < GRANULE
         } else {
-            self.large == usize::MAX || class_size(LARGE - 1).is_some_and(|max| cap <= max)
+            self.large == usize::MAX || class_size(self.large - 1).is_none_or(|max| cap <= max)
         }
     }
 
@@ -241,7 +242,7 @@ impl<R> Pool<R> {
 /// The size of a fresh block for a request of `bytes` that is not large: a
 /// quarter more, rounded up to a size class (four per power of two, 256
 /// bytes at least), so a later request up to about 1.25 times as large
-/// fits it.
+/// fits it. `None` when the size overflows `usize`.
 ///
 /// ```ignore
 /// assert_eq!(class_size(1000), Some(1280));
@@ -325,6 +326,16 @@ mod tests {
         let last = (isize::MAX as usize / GRANULE) * GRANULE;
         assert_eq!(driver.alloc(&pool, last).unwrap().cap, last);
         assert!(matches!(driver.alloc(&pool, last + 1), Err(GpuError::Limit(_))));
+    }
+
+    #[test]
+    fn a_small_request_takes_no_large_block_at_any_limit() {
+        for large in [MIB, LARGE] {
+            let pool = Pool::with_large(large);
+            let driver = Driver::default();
+            driver.cycle(&pool, 2 * large.max(GRANULE));
+            assert!(driver.alloc(&pool, 1000).unwrap().fresh, "{large}");
+        }
     }
 
     #[test]
