@@ -626,6 +626,7 @@ void fit_gpu_flush(void);
 void fit_arael_version(AraelVersion*);
 uint64_t fit_gpu_available(GpuInfo*, uint64_t);
 bool fit_gpu_detect(GpuInfo*);
+bool fit_gpu_runtime(uint32_t);
 void fit_sparse_options(SparseOptions*);
 int32_t fit_solve_dense(Fit*, const LmConfig*, LmResultT<double>*);
 int32_t fit_solve_sparse(Fit*, const LmConfig*, const SparseOptions*, LmResultT<double>*);
@@ -710,6 +711,16 @@ inline AraelVersion arael_version() {
 /// keep their kernels. Leaves the disk cache intact.
 inline void flush_gpu_kernels() {
     ffi::fit_gpu_flush();
+}
+
+/// Whether the interface was built with a GPU runtime (ARAEL_GPU). It does
+/// not say whether the machine has such a GPU: available_gpus() does. A
+/// solve given a runtime the interface lacks fails.
+///
+///     if (has_gpu_runtime(GpuBackend::Cuda))
+///         opts.gpu = GpuBackend::Cuda;
+inline bool has_gpu_runtime(GpuBackend backend) {
+    return ffi::fit_gpu_runtime(static_cast<uint32_t>(backend));
 }
 
 /// The machine's GPUs among the runtimes the interface was built with
