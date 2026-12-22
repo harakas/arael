@@ -538,8 +538,14 @@ struct SmallOut {
 };
 
 // The columns of k_small_factor's rows the plain loops below load first:
-// 8 in f32, 4 in f64, whose rows take twice the registers.
+// 8 in f32, 4 in f64, whose rows take twice the registers. 6 in f32 on AMD:
+// with 8 the kernel takes over 128 registers, and half as many blocks fit a
+// compute unit.
+#if ARAEL_HIP
+CONSTANT constexpr u32 SMALL_KU = sizeof(F) == 4 ? 6 : 4;
+#else
 CONSTANT constexpr u32 SMALL_KU = sizeof(F) == 4 ? 8 : 4;
+#endif
 
 // small_take's products, the loop over the row's nb columns W wide; L[r][k]
 // comes through a ring of SMALL_KU loads ahead (`lk`, loaded).

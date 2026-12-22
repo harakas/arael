@@ -1707,6 +1707,12 @@ mod tests {
                 let held = name == "syrk" && F::CPP == "double" && diag_warps == 1 && GpuSupernodalParams::default().potf2_unroll_on(dev.arch());
                 let allowed = if held && cfg!(feature = "cuda") { 256 } else { 0 };
                 assert!(local <= allowed, "k_{name} in {}, {diag_warps} diagonal warps: {} registers, {local} bytes of local memory", F::CPP, kernel.registers().unwrap());
+                // on AMD's 64 lanes two blocks fit a compute unit up to 128
+                // registers
+                if matches!(name, "small_factor" | "chain") && F::CPP == "float" && cfg!(feature = "hip") && dev.arch().warp == 64 {
+                    let registers = kernel.registers().unwrap();
+                    assert!(registers <= 128, "k_{name} in float: {registers} registers");
+                }
             }
         }
         for diag_warps in [1, 4] {
