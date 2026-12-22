@@ -272,6 +272,7 @@ const PARTS_PER_THREAD: usize = 4;
 pub(crate) const WALK_MIN: usize = 4096;
 
 /// A stretch of a column of the structure that one part of a walk fills.
+#[derive(Default)]
 struct Fill<'a, V> {
     to: &'a mut [core::mem::MaybeUninit<V>],
     n: usize,
@@ -288,17 +289,26 @@ impl<V: Copy> Fill<'_, V> {
     }
 }
 
+/// The columns reserved for one constraint in a part of an instance walk.
+struct InstanceFill<'a> {
+    flags: Fill<'a, bool>,
+    rows: Fill<'a, u32>,
+    width: usize,
+    kept: usize,
+}
+
 /// Where one part of the structure walk writes
 /// ([`DeviceRoot::device_structure`]).
 pub struct StructurePart<'a> {
     /// The entities' indices.
     idx: Fill<'a, u32>,
+    entity_width: Option<usize>,
     /// The slot of the part's first entity, and its entities so far.
     first: usize,
     entities: usize,
     /// Per constraint its keep flags and its kept instances' words, empty
     /// for one the walk does not go over.
-    instances: Vec<(Fill<'a, bool>, Fill<'a, u32>)>,
+    instances: Vec<Option<InstanceFill<'a>>>,
 }
 
 impl StructurePart<'_> {
@@ -308,6 +318,7 @@ impl StructurePart<'_> {
     #[inline]
     #[must_use]
     pub fn entity<const N: usize>(&mut self, slot: u32, idx: [u32; N]) -> bool {
+        assert_eq!(self.entity_width, Some(N), "wrong number of indices per entity");
         if self.entities == 0 {
             self.first = slot as usize;
         }
@@ -319,14 +330,18 @@ impl StructurePart<'_> {
     /// Whether constraint `c` keeps its next instance: `keep`, noted.
     #[inline(always)]
     pub fn keep(&mut self, c: usize, keep: bool) -> bool {
-        self.instances[c].0.push([keep]);
+        let part = self.instances[c].as_mut().expect("a constraint of the walk");
+        part.flags.push([keep]);
+        part.kept += keep as usize;
         keep
     }
 
     /// The words of the instance constraint `c` just kept.
     #[inline(always)]
     pub fn row<const N: usize>(&mut self, c: usize, words: [u32; N]) {
-        self.instances[c].1.push(words);
+        let part = self.instances[c].as_mut().expect("a constraint of the walk");
+        assert_eq!(part.width, N, "constraint {c}: wrong number of words per row");
+        part.rows.push(words);
     }
 }
 
@@ -385,12 +400,16 @@ fn cut_walks<T>(root: &dyn DeviceRoot<T>, walks: &[DeviceWalk], (threads, min): 
 /// part are counted first. The count is of the most a part may hold (an
 /// arena's free slots, the instances a guard drops), so the columns are
 /// closed up after, where it was more.
-pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, usize)) -> DeviceStructure {
-    let shape = root.device_shape();
-    let walks = root.device_walks();
-    let (cuts, threads) = cut_walks(root, &walks, (threads, min));
+pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, par: (usize, usize)) -> DeviceStructure {
+    walk_structure(root, &root.device_shape(), &root.device_walks(), par)
+}
+
+fn walk_structure<T>(root: &dyn DeviceRoot<T>, shape: &DeviceShape, walks: &[DeviceWalk], par: (usize, usize)) -> DeviceStructure {
+    let (cuts, threads) = cut_walks(root, walks, par);
     let mut under: Vec<((usize, (u32, u32)), usize)> = cuts.into_iter().map(|cut| (cut, 0)).collect();
-    over_root(root, threads, &mut under, |root, ((walk, units), n)| *n = root.device_under(*walk, *units) as usize);
+    over_root(root, threads, &mut under, |root, ((walk, units), n)| {
+        *n = usize::try_from(root.device_under(*walk, *units)).expect("device walk count fits usize");
+    });
 
     let mut idx: Vec<Vec<u32>> = shape.entities.iter().map(|_| Vec::new()).collect();
     let mut rows: Vec<Vec<u32>> = shape.constraints.iter().map(|_| Vec::new()).collect();
@@ -399,15 +418,19 @@ pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, 
     let (mut entities, mut instances) = (vec![0usize; idx.len()], vec![0usize; rows.len()]);
     for &((walk, _), n) in &under {
         match walks[walk].over {
-            WalkOver::Entities(e) => entities[e] += n,
-            WalkOver::Instances(cs) => cs.iter().for_each(|&c| instances[c] += n),
+            WalkOver::Entities(e) => entities[e] = entities[e].checked_add(n).expect("entity count overflow"),
+            WalkOver::Instances(cs) => {
+                for &c in cs {
+                    instances[c] = instances[c].checked_add(n).expect("instance count overflow");
+                }
+            }
         }
     }
     for (e, v) in idx.iter_mut().enumerate() {
-        v.reserve_exact(entities[e] * shape.entities[e]);
+        v.reserve_exact(entities[e].checked_mul(shape.entities[e]).expect("entity index count overflow"));
     }
     for (c, k) in shape.constraints.iter().enumerate() {
-        rows[c].reserve_exact(instances[c] * k.words());
+        rows[c].reserve_exact(instances[c].checked_mul(k.words()).expect("instance word count overflow"));
         keep[c].reserve_exact(instances[c]);
     }
     // the parts' stretches of the columns, in walk order
@@ -417,17 +440,24 @@ pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, 
         let mut rows: Vec<_> = rows.iter_mut().map(|v| v.spare_capacity_mut()).collect();
         let mut keep: Vec<_> = keep.iter_mut().map(|v| v.spare_capacity_mut()).collect();
         for &((walk, _), n) in &under {
-            let mut part = StructurePart {
-                idx: take_fill(&mut &mut [][..], 0),
-                first: 0,
-                entities: 0,
-                instances: shape.constraints.iter().map(|_| (take_fill(&mut &mut [][..], 0), take_fill(&mut &mut [][..], 0))).collect(),
-            };
+            let mut part = StructurePart { idx: Fill::default(), entity_width: None, first: 0, entities: 0, instances: Vec::new() };
             match walks[walk].over {
-                WalkOver::Entities(e) => part.idx = take_fill(&mut idx[e], n * shape.entities[e]),
+                WalkOver::Entities(e) => {
+                    part.entity_width = Some(shape.entities[e]);
+                    part.idx = take_fill(&mut idx[e], n * shape.entities[e]);
+                }
                 WalkOver::Instances(cs) => {
+                    part.instances.resize_with(shape.constraints.len(), || None);
                     for &c in cs {
-                        part.instances[c] = (take_fill(&mut keep[c], n), take_fill(&mut rows[c], n * shape.constraints[c].words()));
+                        // Replacing a fill would leave its first reservation unwritten.
+                        assert!(part.instances[c].is_none(), "constraint {c} occurs twice in one device walk");
+                        let width = shape.constraints[c].words();
+                        part.instances[c] = Some(InstanceFill {
+                            flags: take_fill(&mut keep[c], n),
+                            rows: take_fill(&mut rows[c], n * width),
+                            width,
+                            kept: 0,
+                        });
                     }
                 }
             }
@@ -448,6 +478,7 @@ pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, 
         let over = walks[*walk].over;
         let (s, k) = match over {
             WalkOver::Entities(e) => {
+                assert_eq!(part.idx.n, part.entities * shape.entities[e], "entity table {e}: incomplete indices");
                 let slots = next(&mut entities[e], part.entities);
                 assert!(
                     part.entities == 0 || part.first == slots.start,
@@ -459,8 +490,9 @@ pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, 
             WalkOver::Instances(cs) => cs
                 .iter()
                 .map(|&c| {
-                    let (flags, words) = &part.instances[c];
-                    (next(&mut seen[c], flags.n), next(&mut kept[c], words.n / shape.constraints[c].words()))
+                    let fill = part.instances[c].as_ref().expect("a constraint of the walk");
+                    assert_eq!(fill.rows.n, fill.kept * fill.width, "constraint {c}: expected one row per kept instance");
+                    (next(&mut seen[c], fill.flags.n), next(&mut kept[c], fill.kept))
                 })
                 .unzip(),
         };
@@ -473,8 +505,8 @@ pub(crate) fn structure_of<T>(root: &dyn DeviceRoot<T>, (threads, min): (usize, 
         match walks[walk].over {
             WalkOver::Entities(e) => {
                 let (at, w) = (next(&mut placed.0[e], n), shape.entities[e]);
-                // SAFETY: the part wrote its entities' indices from the
-                // first of its places on, counted by its `Fill`.
+                // SAFETY: the initialized prefix counted by Fill matches
+                // the part's slot count times the table width, checked above.
                 unsafe { close_up(&mut idx[e], times(&at, w), times(&part.seen[0], w)) };
             }
             WalkOver::Instances(cs) => {
@@ -741,7 +773,7 @@ struct ValueColumns {
     fixed: Vec<(usize, usize, usize)>,
     /// Per entity table: the data records' offset and record bytes.
     data: Vec<(usize, usize)>,
-    /// Per referenced field: the references' offset, values per slot, slots
+    /// Per referenced field: offset, values per slot, owning entity table
     /// and scalar ([`ReferenceKind::scalar`]).
     refr: Vec<(usize, usize, usize, Values)>,
     /// The root's record: offset and bytes.
@@ -777,19 +809,28 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     ///
     /// # Safety
     ///
-    /// The buffer is borrowed for `'a`, and only by writers of distinct
-    /// parts of one structure at a time.
+    /// The buffer is borrowed for `'a` with the disjoint columns in `cols`.
+    /// Each part has at most one writer and owns its rows in those columns.
     unsafe fn new(bytes: arael_faer::pool::SharedMut<u8>, len: usize, cols: &'a ValueColumns, keep: &'a [Vec<bool>], part: Option<&'a WalkPart>) -> Self {
-        let (mut slots, mut rows) = (0..0, vec![0..0; cols.inst.len()]);
+        let (mut slots, mut rows) = (0..0, Vec::new());
         match part.map(|p| (p.over, p)) {
-            Some((WalkOver::Entities(_), p)) => slots = p.seen[0].clone(),
-            Some((WalkOver::Instances(cs), p)) => cs.iter().zip(&p.kept).for_each(|(&c, k)| rows[c] = k.clone()),
+            Some((WalkOver::Entities(e), p)) => {
+                slots = p.seen[0].clone();
+                assert!(slots.end <= cols.fixed[e].2, "entity table {e}: slots {slots:?} exceed the table");
+            }
+            Some((WalkOver::Instances(cs), p)) => {
+                rows.resize(cols.inst.len(), 0..0);
+                for (&c, k) in cs.iter().zip(&p.kept) {
+                    rows[c] = k.clone();
+                }
+            }
             None => {}
         }
         DeviceWriter { bytes, len, cols, keep, part, slots, rows, bits: 53, _t: core::marker::PhantomData }
     }
 
     /// The part's slots of entity table `e`.
+    #[inline]
     pub fn slots(&self, e: usize) -> core::ops::Range<usize> {
         assert!(matches!(self.part, Some(WalkPart { over: WalkOver::Entities(o), .. }) if *o == e), "a part of entity table {e}");
         self.slots.clone()
@@ -813,22 +854,24 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
 
     /// The values `v` from byte `at` on, back to back.
     #[inline]
-    fn run<V: Copy>(&mut self, at: usize, v: &[V]) {
+    fn run<V: arael_gpu::bytemuck::NoUninit>(&mut self, at: usize, v: &[V]) {
         let n = core::mem::size_of_val(v);
-        assert!(at + n <= self.len, "a write past the staging buffer's {} bytes", self.len);
+        assert!(at <= self.len && n <= self.len - at, "a write past the staging buffer's {} bytes", self.len);
         // SAFETY: within the buffer (checked above), in the part's own rows
-        // (checked by the callers), which no other writer touches; `V` is a
-        // plain value (a model scalar, a `u64`, a `Pod` record), copied as
-        // bytes.
+        // (checked by the callers), which no other writer touches.
+        // NoUninit guarantees that all bytes of the source are initialized.
         unsafe { core::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, self.bytes.ptr().add(at), n) }
     }
 
     /// The parameters of the entity at `slot` of entity table `e`: their
     /// values where they are fixed (a live one is read from the parameters).
     #[inline]
-    pub fn fixed<const N: usize>(&mut self, e: usize, slot: usize, v: [T; N]) {
-        let (at, n, slots) = self.cols.fixed[e];
-        assert!(self.slots.contains(&slot) && slot < slots && n == N, "entity table {e}: {N} parameters at slot {slot}, {n} each over {slots} slots, the part's {:?}", self.slots);
+    pub fn fixed<const N: usize>(&mut self, e: usize, slot: usize, v: [T; N])
+    where
+        T: arael_gpu::bytemuck::NoUninit,
+    {
+        let (at, n, _) = self.cols.fixed[e];
+        assert!(self.slots(e).contains(&slot) && n == N, "entity table {e}: {N} parameters at slot {slot}, expected {n} in {:?}", self.slots);
         self.run(at + slot * N * core::mem::size_of::<T>(), &v);
     }
 
@@ -836,8 +879,8 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     /// its kind's scalar ([`ReferenceKind::scalar`]).
     #[inline]
     pub fn reference<const K: usize>(&mut self, r: usize, slot: usize, v: [f64; K]) {
-        let (at, len, slots, scalar) = self.cols.refr[r];
-        assert!(self.slots.contains(&slot) && slot < slots && len == K, "referenced field {r}: {K} values at slot {slot}, {len} each over {slots} slots, the part's {:?}", self.slots);
+        let (at, len, e, scalar) = self.cols.refr[r];
+        assert!(self.slots(e).contains(&slot) && len == K, "referenced field {r}: {K} values at slot {slot}, expected {len} in {:?}", self.slots);
         if scalar.is_f32() {
             self.run(at + slot * K * 4, &v.map(|x| x as f32));
         } else {
@@ -850,10 +893,9 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     #[inline]
     pub fn entity_data<R: arael_gpu::bytemuck::Pod>(&mut self, e: usize, slot: usize, rec: R) {
         let (at, bytes) = self.cols.data[e];
-        let (_, _, slots) = self.cols.fixed[e];
         assert!(
-            self.slots.contains(&slot) && slot < slots && core::mem::size_of::<R>() == bytes,
-            "entity table {e}: a record of {} bytes at slot {slot}, {bytes} over {slots} slots, the part's {:?}", core::mem::size_of::<R>(), self.slots
+            self.slots(e).contains(&slot) && core::mem::size_of::<R>() == bytes,
+            "entity table {e}: a record of {} bytes at slot {slot}, expected {bytes} in {:?}", core::mem::size_of::<R>(), self.slots
         );
         self.run(at + slot * bytes, core::slice::from_ref(&rec));
     }
@@ -867,7 +909,10 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
 
     /// The instance data of constraint `c` at `row`, one value per column.
     #[inline]
-    pub fn instance<const N: usize>(&mut self, c: usize, row: usize, v: [T; N]) {
+    pub fn instance<const N: usize>(&mut self, c: usize, row: usize, v: [T; N])
+    where
+        T: arael_gpu::bytemuck::NoUninit,
+    {
         let (cols, rows) = &self.cols.inst[c];
         assert!(self.rows[c].contains(&row) && row < *rows && cols.len() == N, "constraint {c}: {N} columns at row {row}, {} over {rows} rows, the part's {:?}", cols.len(), self.rows[c]);
         let (base, size) = (self.bytes.ptr(), core::mem::size_of::<T>());
@@ -1239,13 +1284,15 @@ struct Layout {
 
 impl Layout {
     fn new((columns, structure, values, scratch): (Vec<Column>, usize, usize, usize)) -> Self {
-        let align = |b: usize| b.div_ceil(256) * 256;
         let mut at = 0;
         let mut offsets = vec![0; columns.len()];
         let mut place = |k: usize, at: &mut usize| {
             let c = &columns[k];
             offsets[k] = *at;
-            *at += align((c.elem * c.len).max(1));
+            *at = c.elem.checked_mul(c.len)
+                .and_then(|n| n.max(1).checked_next_multiple_of(256))
+                .and_then(|n| at.checked_add(n))
+                .unwrap_or_else(|| panic!("device column {} exceeds the address space", c.name));
         };
         let (mut structure_bytes, mut host_bytes) = (at, at);
         for k in 0..scratch {
@@ -2853,7 +2900,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             assert!(n % w == 0 && (w..=THREADS).contains(&n), "an entity block takes a multiple of {w} threads up to {THREADS}, not {n}");
         }
         let shape = root.device_shape();
-        let st = structure.unwrap_or_else(|| structure_of(root, (threads, WALK_MIN)));
+        let st = structure.unwrap_or_else(|| walk_structure(root, &shape, &root.device_walks(), (threads, WALK_MIN)));
         let slots: Vec<usize> = shape.entities.iter().zip(&st.idx).map(|(&n, ix)| ix.len() / n.max(1)).collect();
         let counts: Vec<usize> = shape.constraints.iter().zip(&st.rows).map(|(k, r)| r.len() / k.words()).collect();
         let mut cross_slots = vec![0usize; shape.crosses];
@@ -3032,7 +3079,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .references
                 .iter()
                 .enumerate()
-                .map(|(r, rf)| (at(&format!("R{r}_REFR")), rf.kind.reference_len(), self.slots[rf.entity], rf.kind.scalar(self.route)))
+                .map(|(r, rf)| (at(&format!("R{r}_REFR")), rf.kind.reference_len(), rf.entity, rf.kind.scalar(self.route)))
                 .collect(),
             root: (at("ROOT"), self.shape.root_data),
             inst: self
@@ -3043,8 +3090,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .map(|(c, k)| ((0..k.data).map(|j| at(&format!("C{c}_D{j}"))).collect(), self.counts[c]))
                 .collect(),
         };
-        let bytes = self.staged.bytes_mut(&*self.dev)?;
-        let (len, bytes) = (bytes.len(), arael_faer::pool::SharedMut(bytes.as_mut_ptr()));
+        let len = self.layout.host_bytes - base;
+        let bytes = arael_faer::pool::SharedMut(self.staged.bytes_mut(&*self.dev)?[..len].as_mut_ptr());
         // SAFETY: the buffer is borrowed by `bytes` until the walks are
         // done; the root's data goes first, alone, then every part of the
         // structure to one writer.
@@ -3058,7 +3105,6 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             *bits = w.bits;
         });
         self.leaf_bits = parts.iter().map(|&(_, bits)| bits).fold(w.bits, u32::min);
-        let len = self.layout.host_bytes - base;
         self.staged.upload(&*self.dev, &mut self.block, base, len)
     }
 
@@ -3933,6 +3979,13 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "device column ROOT exceeds the address space")]
+    fn staging_columns_cannot_wrap_during_alignment() {
+        let columns = vec![Column { name: "ROOT".into(), elem: usize::MAX, len: 1 }];
+        Layout::new((columns, 0, 1, 1));
+    }
+
+    #[test]
     fn schur_w_extends_only_the_record_area() {
         let columns = vec![
             Column { name: "C0_REC".into(), elem: 4, len: 95 },
@@ -4212,6 +4265,7 @@ mod tests {
         arena: Vec<Option<Vec<(u32, bool)>>>,
         vector: Vec<Vec<(u32, bool)>>,
         threaded: bool,
+        omit_rows: bool,
     }
 
     impl Nested {
@@ -4271,7 +4325,7 @@ mod tests {
                     if s.keep(0, on) {
                         s.row(0, [slot as u32, w]);
                     }
-                    if s.keep(1, true) {
+                    if s.keep(1, true) && !self.omit_rows {
                         s.row(1, [w]);
                     }
                 }
@@ -4328,7 +4382,105 @@ mod tests {
                 arena.push(None);
             }
         }
-        Nested { arena, vector: (0..200).map(|k| entity(k % 3)).collect(), threaded: true }
+        Nested { arena, vector: (0..200).map(|k| entity(k % 3)).collect(), threaded: true, omit_rows: false }
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong number of indices per entity")]
+    fn a_short_entity_record_is_rejected_before_compaction() {
+        let root = nested(4);
+        let mut shape = root.device_shape();
+        shape.entities[0] = 3; // Nested writes two indices per entity.
+        walk_structure(&root, &shape, &root.device_walks(), (1, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong number of words per row")]
+    fn a_short_instance_record_is_rejected_before_compaction() {
+        let root = nested(4);
+        let mut shape = root.device_shape();
+        shape.constraints[0].sides.push(0);
+        walk_structure(&root, &shape, &root.device_walks(), (1, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "expected one row per kept instance")]
+    fn a_kept_instance_requires_a_row() {
+        let mut root = nested(4);
+        root.omit_rows = true;
+        structure_of(&root, (4, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "entity index count overflow")]
+    fn an_oversized_table_is_rejected_before_reserving_indices() {
+        let root = nested(4);
+        let mut shape = root.device_shape();
+        shape.entities[0] = usize::MAX;
+        walk_structure(&root, &shape, &root.device_walks(), (1, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "constraint 0 occurs twice in one device walk")]
+    fn a_walk_cannot_reserve_the_same_constraint_twice() {
+        let root = nested(0);
+        let mut walks = root.device_walks();
+        walks[2].over = WalkOver::Instances(&[0, 0, 1]);
+        walk_structure(&root, &root.device_shape(), &walks, (1, 1));
+    }
+
+    fn entity_part(e: usize) -> WalkPart {
+        WalkPart { walk: e, units: (0, 1), over: WalkOver::Entities(e), seen: vec![0..1], kept: vec![0..1] }
+    }
+
+    fn two_tables() -> ValueColumns {
+        ValueColumns {
+            fixed: vec![(0, 1, 1), (8, 1, 1)],
+            data: vec![(16, 16), (32, 16)],
+            refr: vec![(48, 4, 0, Wide::F64.into()), (80, 4, 1, Wide::F64.into())],
+            root: (0, 0),
+            inst: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_writer_cannot_use_another_tables_slot() {
+        let cols = two_tables();
+        let part = entity_part(0);
+        for field in 0..3 {
+            let mut out = [0u8; 112];
+            let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr());
+            // SAFETY: one writer with a live buffer covering both tables.
+            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, out.len(), &cols, &[], Some(&part)) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match field {
+                0 => w.fixed(1, 0, [1.0]),
+                1 => w.entity_data(1, 0, [1u32; 4]),
+                _ => w.reference(1, 0, [1.0; 4]),
+            }));
+            assert!(result.is_err(), "field {field} accepted another table's slot");
+            assert_eq!(out, [0; 112]);
+        }
+    }
+
+    #[test]
+    fn two_tables_write_their_own_slot_zero_in_parallel() {
+        let cols = two_tables();
+        let mut out = [0u64; 14];
+        let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr().cast::<u8>());
+        let len = core::mem::size_of_val(&out);
+        let mut parts = [entity_part(0), entity_part(1)];
+        arael_faer::pool::run_over(&mut parts, |e, part| {
+            // SAFETY: the two parts own distinct columns in the live buffer.
+            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, len, &cols, &[], Some(part)) };
+            let x = e as f64 + 1.0;
+            w.fixed(e, 0, [x]);
+            w.entity_data(e, 0, [10 + e as u64; 2]);
+            w.reference(e, 0, [x + 2.0; 4]);
+        });
+        assert_eq!(&out[..2], &[1.0f64.to_bits(), 2.0f64.to_bits()]);
+        assert_eq!(&out[2..6], &[10, 10, 11, 11]);
+        assert_eq!(&out[6..10], &[3.0f64.to_bits(); 4]);
+        assert_eq!(&out[10..], &[4.0f64.to_bits(); 4]);
     }
 
     /// The structure and the values written part by part on several threads
