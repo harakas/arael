@@ -272,10 +272,10 @@ pub fn value_index(p: usize) -> ValueIndex {
 }
 
 /// Sort `keys` by their bits `bits`, keeping the order of the keys that
-/// are equal in them: counting sort, lowest digit first. The digit is as
-/// wide as the key count asks for, 8 to 16 bits, so the histogram holds
-/// about one counter per key; the passes stop at the highest bit any key
-/// sets in the range, and a digit every key shares costs its count and
+/// are equal in them: counting sort, lowest digit first. The digit is at
+/// most as wide as the key count asks for, 8 to 16 bits, so the histogram
+/// holds at most about one counter per key; the digits cover the bits some
+/// key sets ([`digits`]), and a digit every key shares costs its count and
 /// no placement. Inner API, shared with arael.
 ///
 /// # Panics
@@ -293,15 +293,10 @@ pub fn sort_keys(keys: &mut Vec<u64>, bits: core::ops::Range<u32>) {
     if set == 0 {
         return;
     }
-    let end = 64 - set.leading_zeros();
     let width_max = (u32::BITS - n.leading_zeros()).clamp(8, 16);
     let mut counts = vec![0u32; (1usize << width_max) + 1];
     let mut tmp: Vec<u64> = Vec::new();
-    let mut next = bits.start;
-    while next < end {
-        let shift = next;
-        let width = (end - shift).min(width_max);
-        next += width;
+    for (shift, width) in digits(set, width_max) {
         let mask = (1u64 << width) - 1;
         let digit = |k: u64| ((k >> shift) & mask) as usize;
         // Per digit, where its first key goes.
@@ -325,6 +320,47 @@ pub fn sort_keys(keys: &mut Vec<u64>, bits: core::ops::Range<u32>) {
         core::mem::swap(keys, &mut tmp);
     }
 }
+
+/// The digits, lowest first as (first bit, width), a counting sort takes
+/// keys by that set the bits `set` and no others: each field of `set`, bits
+/// with at least [`FIELD_GAP`] unset ones after them, in digits of about
+/// equal width, `width_max` at most. Even widths keep every pass's
+/// counters few: a field of 22 bits takes two passes of 2,048 values, not
+/// one of 65,536 and one of 64.
+///
+/// ```ignore
+/// // a block column over a block row, 22 bits each
+/// let set = 0x3f_ffff << 32 | 0x3f_ffff;
+/// assert_eq!(digits(set, 16), [(0, 11), (11, 11), (32, 11), (43, 11)]);
+/// ```
+fn digits(set: u64, width_max: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut at = set.trailing_zeros();
+    while at < 64 {
+        // the field's end: the first unset bit with a gap after it
+        let mut end = at;
+        loop {
+            end += (!(set >> end)).trailing_zeros().min(64 - end);
+            let gap = if end < 64 { (set >> end).trailing_zeros().min(64 - end) } else { 0 };
+            if end + gap >= 64 || gap >= FIELD_GAP {
+                break;
+            }
+            end += gap;
+        }
+        let mut passes = (end - at).div_ceil(width_max);
+        while passes > 0 {
+            let width = (end - at).div_ceil(passes);
+            out.push((at, width));
+            at += width;
+            passes -= 1;
+        }
+        at = if end < 64 { end + (set >> end).trailing_zeros().min(64 - end) } else { 64 };
+    }
+    out
+}
+
+/// The unset bits that end a field of [`digits`].
+const FIELD_GAP: u32 = 4;
 
 /// `v` cut at the ascending positions `cuts` (relative to `cuts[0]`, the
 /// first being `v`'s start) into `cuts.len() - 1` slices, for the tasks of
@@ -383,23 +419,18 @@ pub fn sort_keys_threaded(keys: &mut Vec<u64>, bits: core::ops::Range<u32>, thre
     if set == 0 {
         return;
     }
-    let end = 64 - set.leading_zeros();
     let width_max = (u32::BITS - (n as u32).leading_zeros()).clamp(8, 16);
     // per range, per digit: its count, then where its next key goes
     let mut counts: Vec<Vec<u32>> = vec![vec![0u32; 1usize << width_max]; parts];
     let mut tmp: Vec<u64> = vec![0u64; n];
-    let mut next = bits.start;
-    while next < end {
-        let shift = next;
-        let width = (end - shift).min(width_max);
-        next += width;
+    for (shift, width) in digits(set, width_max) {
         let mask = (1u64 << width) - 1;
-        let digits = 1usize << width;
+        let values = 1usize << width;
         let digit = |k: u64| ((k >> shift) & mask) as usize;
         {
             let keys = &keys[..];
             pool::run_over(&mut counts, |p, c| {
-                c[..digits].fill(0);
+                c[..values].fill(0);
                 for &k in &keys[range(p)] {
                     c[digit(k)] += 1;
                 }
@@ -409,7 +440,7 @@ pub fn sort_keys_threaded(keys: &mut Vec<u64>, bits: core::ops::Range<u32>, thre
         // the digit goes
         let mut at = 0u32;
         let mut shared = false;
-        for d in 0..digits {
+        for d in 0..values {
             let start = at;
             for c in counts.iter_mut() {
                 let k = c[d];
@@ -459,6 +490,29 @@ mod sort_keys_tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             if bits == 64 { x } else { (x >> 11) & ((1u64 << bits) - 1) }
         }).collect()
+    }
+
+    /// The digits cover every bit set once, in order, none wider than
+    /// asked, a field's widths one apart at most.
+    #[test]
+    fn digits_cover_the_bits_set() {
+        assert_eq!(digits(0x3f_ffff << 32 | 0x3f_ffff, 16), [(0, 11), (11, 11), (32, 11), (43, 11)]);
+        assert_eq!(digits(u64::MAX, 16), [(0, 16), (16, 16), (32, 16), (48, 16)]);
+        assert_eq!(digits(1 << 63, 8), [(63, 1)]);
+        assert_eq!(digits(0b1011, 16), [(0, 4)], "a short gap stays in the field");
+        assert_eq!(digits(0, 16), []);
+        let sets = keys(300, 64).into_iter().zip(keys(300, 6)).map(|(k, s)| k & (k >> 7) & (u64::MAX >> s));
+        for set in sets.chain([1, 0xffff, 0x1_ffff, 0xf0f0 << 40]) {
+            for width_max in [8, 11, 16] {
+                let (mut covered, mut at) = (0u64, 0);
+                for (shift, width) in digits(set, width_max) {
+                    assert!(shift >= at && (1..=width_max).contains(&width) && shift + width <= 64, "{set:#x}");
+                    at = shift + width;
+                    covered |= (u64::MAX >> (64 - width)) << shift;
+                }
+                assert_eq!(set & !covered, 0, "{set:#x}, {width_max} bits at most");
+            }
+        }
     }
 
     /// Over every bit it is the plain sort, whatever the keys' range,
