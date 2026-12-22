@@ -746,10 +746,10 @@ KERNEL_THREADS(THREADS) void k_schur_kobs(GLOBAL const u32* RESTRICT plan, TABLE
 }
 
 // Whether k_schur_rhs loads a coupling tile's row, and k_schur_backsub a
-// whole KWX x EWX tile, in one step. AMD's compiler otherwise waits for each
-// value before it loads the next. Tiles of over 32 values would take too many
-// registers. Not measured on CUDA and Metal, off there.
-#if KWX * EWX <= 32 && (ARAEL_HIP || ARAEL_CPU)
+// whole KWX x EWX tile, in one step. The compilers otherwise load the values
+// one at a time, and AMD's waits for each before the next. Tiles of over 32
+// values would take too many registers.
+#if KWX * EWX <= 32
 #define TILE_LOADS 1
 
 // Values next to each other in memory, one load: a coupling tile, a kept
@@ -780,7 +780,11 @@ DEVICE_INLINE R add_coupling_row(R acc, GLOBAL const V* c, u32 trans, u32 wo, u3
 
 // t -= C^T x, C the KWX x EWX coupling tile at `c`, row-major if `trans`.
 DEVICE_INLINE void sub_coupling_transposed(THREAD R* t, GLOBAL const V* c, u32 trans, GLOBAL const V* x) {
-    KeptPart xv = *(GLOBAL const KeptPart*)x;
+    KeptPart xk = *(GLOBAL const KeptPart*)x;
+    // narrowed once: kept in V they spill on CUDA with an f64 V and an f32 R
+    R xv[KWX];
+#pragma unroll
+    for (u32 i = 0; i < KWX; i++) xv[i] = to_r(xk.v[i]);
     R sum[EWX];
 #pragma unroll
     for (u32 k = 0; k < EWX; k++) sum[k] = 0.0f;
@@ -789,7 +793,7 @@ DEVICE_INLINE void sub_coupling_transposed(THREAD R* t, GLOBAL const V* c, u32 t
 #pragma unroll
         for (u32 i = 0; i < KWX; i++) {
 #pragma unroll
-            for (u32 k = 0; k < EWX; k++) sum[k] = r_fma(sum[k], to_r(cv.v[i * EWX + k]), to_r(xv.v[i]));
+            for (u32 k = 0; k < EWX; k++) sum[k] = r_fma(sum[k], to_r(cv.v[i * EWX + k]), xv[i]);
         }
     } else {
         // a column at a time: fewer registers than the whole tile
@@ -797,7 +801,7 @@ DEVICE_INLINE void sub_coupling_transposed(THREAD R* t, GLOBAL const V* c, u32 t
         for (u32 k = 0; k < EWX; k++) {
             KeptPart cv = *(GLOBAL const KeptPart*)(c + k * KWX);
 #pragma unroll
-            for (u32 i = 0; i < KWX; i++) sum[k] = r_fma(sum[k], to_r(cv.v[i]), to_r(xv.v[i]));
+            for (u32 i = 0; i < KWX; i++) sum[k] = r_fma(sum[k], to_r(cv.v[i]), xv[i]);
         }
     }
 #pragma unroll
