@@ -109,7 +109,7 @@ impl<R> Pool<R> {
             self.used(bytes);
             return Ok(Taken { cap, mem, fresh: false });
         }
-        let cap = self.capacity(bytes);
+        let cap = self.capacity(bytes).ok_or_else(|| GpuError::Limit(format!("block for {bytes} bytes exceeds the addressable size")))?;
         if bytes >= self.large {
             let left = self.drain(|free| free >= self.large);
             if !left.is_empty() {
@@ -166,9 +166,10 @@ impl<R> Pool<R> {
         self.peak.store(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// The size of a fresh block for a request of `bytes`.
-    fn capacity(&self, bytes: usize) -> usize {
-        if bytes >= self.large { bytes.next_multiple_of(GRANULE) } else { class_size(bytes) }
+    /// The rounded capacity must fit a Rust allocation or byte slice.
+    fn capacity(&self, bytes: usize) -> Option<usize> {
+        let cap = if bytes >= self.large { bytes.checked_next_multiple_of(GRANULE)? } else { class_size(bytes)? };
+        (cap <= isize::MAX as usize).then_some(cap)
     }
 
     /// Whether a free block of `cap` bytes serves a request of `bytes`. A
@@ -183,7 +184,7 @@ impl<R> Pool<R> {
         } else if bytes >= self.large {
             cap - bytes <= bytes / 8 || cap - bytes < GRANULE
         } else {
-            self.large == usize::MAX || cap <= class_size(self.large - 1)
+            self.large == usize::MAX || class_size(LARGE - 1).is_some_and(|max| cap <= max)
         }
     }
 
@@ -243,13 +244,13 @@ impl<R> Pool<R> {
 /// fits it.
 ///
 /// ```ignore
-/// assert_eq!(class_size(1000), 1280);
-/// assert_eq!(class_size(1 << 20), 1310720);
+/// assert_eq!(class_size(1000), Some(1280));
+/// assert_eq!(class_size(1 << 20), Some(1310720));
 /// ```
-fn class_size(bytes: usize) -> usize {
-    let want = bytes.saturating_add(bytes / 4).max(256);
+fn class_size(bytes: usize) -> Option<usize> {
+    let want = bytes.checked_add(bytes / 4)?.max(256);
     let step = (1usize << (usize::BITS - 1 - want.leading_zeros())) / 4;
-    want.next_multiple_of(step)
+    want.checked_next_multiple_of(step)
 }
 
 #[cfg(test)]
@@ -300,33 +301,60 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_request_leaves_the_pool_and_driver_untouched() {
+        for pool in [Pool::new(), Pool::pinned()] {
+            let driver = Driver::default();
+            driver.cycle(&pool, LARGE);
+            let reserved = pool.reserved_bytes();
+            // Overflow in headroom, granule rounding, class rounding, or slice length.
+            for bytes in [usize::MAX - 1, usize::MAX, usize::MAX / 4 * 3, isize::MAX as usize] {
+                assert!(matches!(driver.alloc(&pool, bytes), Err(GpuError::Limit(_))), "{bytes}");
+            }
+            assert_eq!(driver.made.borrow().as_slice(), &[reserved]);
+            assert!(driver.released().is_empty());
+            assert_eq!((pool.live_bytes(), pool.peak_bytes()), (0, LARGE));
+            assert_eq!((pool.allocations(), pool.reserved_bytes()), (1, reserved));
+            assert!(!driver.alloc(&pool, LARGE).unwrap().fresh);
+        }
+    }
+
+    #[test]
+    fn the_last_addressable_granule_fits() {
+        let pool = Pool::new();
+        let driver = Driver::default();
+        let last = (isize::MAX as usize / GRANULE) * GRANULE;
+        assert_eq!(driver.alloc(&pool, last).unwrap().cap, last);
+        assert!(matches!(driver.alloc(&pool, last + 1), Err(GpuError::Limit(_))));
+    }
+
+    #[test]
     fn a_class_holds_a_quarter_more_than_asked() {
         for bytes in [0, 1, 255, 256, 1000, 4096, 100_000, 1 << 20, 12_345_678] {
-            let cap = class_size(bytes);
+            let cap = class_size(bytes).unwrap();
             assert!(cap >= bytes + bytes / 4 && cap >= 256, "{bytes}: {cap}");
             // a class wastes at most a quarter of its power of two
             assert!(cap <= (bytes + bytes / 4).max(256) * 5 / 4 + 1, "{bytes}: {cap}");
         }
-        assert_eq!(class_size(1000), 1280);
-        assert_eq!(class_size(1 << 20), 1310720);
+        assert_eq!(class_size(1000), Some(1280));
+        assert_eq!(class_size(1 << 20), Some(1310720));
         let pool = Pool::<usize>::new();
-        assert_eq!(pool.capacity(1000), 1280);
-        assert_eq!(pool.capacity(LARGE - 1), 80 * MIB);
+        assert_eq!(pool.capacity(1000), Some(1280));
+        assert_eq!(pool.capacity(LARGE - 1), Some(80 * MIB));
     }
 
     /// The 10.5 GB of a large reduction's pair list took a 15.0 GB block.
     #[test]
     fn a_large_block_has_the_size_asked() {
         let pool = Pool::<usize>::new();
-        assert_eq!(pool.capacity(LARGE), 64 * MIB);
-        assert_eq!(pool.capacity(LARGE + 1), 80 * MIB);
+        assert_eq!(pool.capacity(LARGE), Some(64 * MIB));
+        assert_eq!(pool.capacity(LARGE + 1), Some(80 * MIB));
         let pairs = 10_519_000_000;
-        let cap = pool.capacity(pairs);
+        let cap = pool.capacity(pairs).unwrap();
         assert!(cap >= pairs && cap - pairs < GRANULE, "{cap}");
         assert_eq!(cap % GRANULE, 0);
         // pinned host memory keeps its classes
         assert_eq!(Pool::<usize>::pinned().capacity(pairs), class_size(pairs));
-        assert!(class_size(pairs) > 15_000_000_000);
+        assert!(class_size(pairs).unwrap() > 15_000_000_000);
     }
 
     #[test]
@@ -407,7 +435,7 @@ mod tests {
         pool.give(near.cap, 9_216 * MIB, near.mem);
         // a request that is not large takes no large block
         let small = driver.alloc(&pool, MIB).unwrap();
-        assert!(small.fresh && small.cap == class_size(MIB));
+        assert!(small.fresh && small.cap == class_size(MIB).unwrap());
         assert!(driver.released().is_empty());
         let far = driver.alloc(&pool, 4_096 * MIB).unwrap();
         assert!(far.fresh && far.cap == 4_096 * MIB);
@@ -423,7 +451,7 @@ mod tests {
             driver.cycle(&pool, gib * 1024 * MIB);
         }
         assert_eq!(driver.released(), [1024 * MIB, 4096 * MIB]);
-        assert_eq!(pool.reserved_bytes(), 10_240 * MIB + class_size(MIB));
+        assert_eq!(pool.reserved_bytes(), 10_240 * MIB + class_size(MIB).unwrap());
         assert_eq!(pool.allocations(), 4);
         // a block in use stays
         let held = driver.alloc(&pool, 10_240 * MIB).unwrap();
@@ -431,7 +459,7 @@ mod tests {
         driver.cycle(&pool, 12_288 * MIB);
         assert_eq!(driver.released(), [1024 * MIB, 4096 * MIB]);
         pool.give(held.cap, 10_240 * MIB, held.mem);
-        assert_eq!(pool.reserved_bytes(), 10_240 * MIB + 12_288 * MIB + class_size(MIB));
+        assert_eq!(pool.reserved_bytes(), 10_240 * MIB + 12_288 * MIB + class_size(MIB).unwrap());
     }
 
     #[test]
@@ -443,8 +471,8 @@ mod tests {
         // not large: the free large block stays until the driver refuses
         let t = driver.alloc(&pool, 32 * MIB).unwrap();
         assert!(t.fresh);
-        assert_eq!(driver.released(), [class_size(MIB), 2048 * MIB]);
-        assert_eq!(pool.reserved_bytes(), class_size(32 * MIB));
+        assert_eq!(driver.released(), [class_size(MIB).unwrap(), 2048 * MIB]);
+        assert_eq!(pool.reserved_bytes(), class_size(32 * MIB).unwrap());
 
         // refused again with nothing to give back: the error says what was asked
         driver.refuse.set(2);
@@ -490,10 +518,10 @@ mod tests {
         driver.cycle(&pool, 4096 * MIB);
         // a far larger block serves a small request
         let t = driver.alloc(&pool, MIB).unwrap();
-        assert!(!t.fresh && t.cap == class_size(1024 * MIB));
+        assert!(!t.fresh && t.cap == class_size(1024 * MIB).unwrap());
         driver.refuse.set(1);
         assert!(driver.alloc(&pool, 8192 * MIB).is_err());
         assert!(driver.released().is_empty());
-        assert_eq!(pool.reserved_bytes(), class_size(1024 * MIB) + class_size(4096 * MIB));
+        assert_eq!(pool.reserved_bytes(), class_size(1024 * MIB).unwrap() + class_size(4096 * MIB).unwrap());
     }
 }
