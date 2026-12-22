@@ -22,8 +22,9 @@ pub type SparseIndex = u32;
 pub(crate) const PAIR_NI: usize = 128;
 pub(crate) const PAIR_NJ: usize = 64;
 pub(crate) const PAIR_EPT: usize = 4;
-/// The descendant's columns staged per pass of the small-update kernel.
-pub(crate) const PAIR_KC: usize = 16;
+/// The most columns of the descendant staged per pass of the small-update
+/// kernel ([`GpuSupernodalParams::pair_slab`]).
+pub(crate) const PAIR_KC_MAX: usize = 16;
 /// Rows and columns of a tile of the big descendant update and of the
 /// panel's trailing update.
 pub(crate) const TB: usize = 64;
@@ -289,6 +290,32 @@ pub struct GpuSupernodalParams {
     /// update. `None` (the default) takes the device's value
     /// ([`Self::wide_syrk_tile_on`]).
     pub wide_syrk_tile: Option<u32>,
+    /// Whether the tiles of 64 (the trailing update's with
+    /// [`syrk_tile`](Self::syrk_tile) 64, and the pair tiles) are computed a
+    /// row a thread straight from the factor (`true`), or from columns
+    /// staged in shared memory (`false`). With `true` 64 threads take the
+    /// same 16 values of a column, which an AMD GPU loads once for all of
+    /// them. Without effect on Metal. `None` (the default) takes the
+    /// device's value ([`Self::row_tiles_on`]).
+    pub row_tiles: Option<bool>,
+    /// Columns of a small update staged in shared memory per pass: 1 to 16.
+    /// Fewer take less shared memory, so a multiprocessor runs more blocks
+    /// at once. `None` (the default) takes the device's value
+    /// ([`Self::pair_slab_on`]).
+    pub pair_slab: Option<u32>,
+    /// The fewest blocks of a panel step's trailing update from which the
+    /// next step's diagonal tile gets a launch of its own. In an update of
+    /// fewer, the block that writes that tile factors it too: no extra
+    /// launch, but every block of the update holds the registers the
+    /// factoring needs. `u32::MAX`: never a launch of its own. `None` (the
+    /// default) takes the device's value ([`Self::diag_apart_on`]).
+    pub diag_apart: Option<u32>,
+    /// The side, in tiles, of the squares in which the trailing update's
+    /// blocks take a panel's tiles, one square after another; 1 takes them
+    /// row by row. The tiles of a square read the same rows and columns, and
+    /// find them in the cache. `None` (the default) takes the device's value
+    /// ([`Self::syrk_square_on`]).
+    pub syrk_square: Option<u32>,
 }
 
 impl GpuSupernodalParams {
@@ -464,6 +491,38 @@ impl GpuSupernodalParams {
         let f32_tile = if arch.vendor == crate::Vendor::Apple { 64 } else { 128 };
         self.wide_syrk_tile.unwrap_or(if fs == 4 { f32_tile } else { 32 })
     }
+
+    /// The [`row_tiles`](Self::row_tiles) used on the device `arch`: the
+    /// value set, else `true` on an integrated AMD GPU and `false` on the
+    /// others, where it is not measured.
+    pub fn row_tiles_on(&self, arch: &crate::Arch) -> bool {
+        self.row_tiles.unwrap_or(integrated_amd(arch))
+    }
+
+    /// The [`pair_slab`](Self::pair_slab) used on the device `arch`: the
+    /// value set, else 8 on an integrated AMD GPU and 16 on the others,
+    /// where 8 is not measured.
+    pub fn pair_slab_on(&self, arch: &crate::Arch) -> u32 {
+        self.pair_slab.unwrap_or(if integrated_amd(arch) { 8 } else { PAIR_KC_MAX as u32 })
+    }
+
+    /// The [`diag_apart`](Self::diag_apart) used on the device `arch`: the
+    /// value set, else 128 on an integrated AMD GPU and `u32::MAX` (never)
+    /// on the others, where it is not measured.
+    pub fn diag_apart_on(&self, arch: &crate::Arch) -> u32 {
+        self.diag_apart.unwrap_or(if integrated_amd(arch) { 128 } else { u32::MAX })
+    }
+
+    /// The [`syrk_square`](Self::syrk_square) used on the device `arch`: the
+    /// value set, else 4 on an integrated AMD GPU and 1 on the others, where
+    /// squares are not measured.
+    pub fn syrk_square_on(&self, arch: &crate::Arch) -> u32 {
+        self.syrk_square.unwrap_or(if integrated_amd(arch) { 4 } else { 1 })
+    }
+}
+
+fn integrated_amd(arch: &crate::Arch) -> bool {
+    arch.vendor == crate::Vendor::Amd && arch.integrated
 }
 
 impl Default for GpuSupernodalParams {
@@ -495,6 +554,10 @@ impl Default for GpuSupernodalParams {
             wide_syrk_bytes: None,
             wide_syrk_block: None,
             wide_syrk_tile: None,
+            row_tiles: None,
+            pair_slab: None,
+            diag_apart: None,
+            syrk_square: None,
         }
     }
 }
@@ -1554,6 +1617,10 @@ mod tests {
             wide_syrk_bytes: None,
             wide_syrk_block: None,
             wide_syrk_tile: None,
+            row_tiles: None,
+            pair_slab: None,
+            diag_apart: None,
+            syrk_square: None,
         }
     }
 
@@ -2001,6 +2068,28 @@ mod tests {
         assert_eq!((unset.syrk_tile_on(&discrete(128), 8), unset.syrk_tile_on(&discrete(128), 4)), (32, 32));
         let set = GpuSupernodalParams { syrk_tile: Some(64), ..unset };
         assert_eq!((set.syrk_tile_on(&arch(2, 32, true), 8), set.syrk_tile_on(&discrete(128), 4)), (64, 64));
+    }
+
+    /// Unset, the settings measured on an integrated AMD GPU hold on one and
+    /// on no other device; set, they hold on every device.
+    #[test]
+    fn the_integrated_amd_settings_are_its_own_unless_set() {
+        let unset = GpuSupernodalParams::default();
+        let all = |p: &GpuSupernodalParams, d: &crate::Arch| (p.row_tiles_on(d), p.pair_slab_on(d), p.diag_apart_on(d), p.syrk_square_on(d));
+        let amd = arch(6, 64, true);
+        let others = [
+            discrete(128),
+            crate::Arch { integrated: false, ..amd.clone() },
+            crate::Arch { vendor: crate::Vendor::Apple, ..amd.clone() },
+            crate::Arch { vendor: crate::Vendor::Cpu, ..amd.clone() },
+        ];
+        assert_eq!(all(&unset, &amd), (true, 8, 128, 4));
+        let set = GpuSupernodalParams { row_tiles: Some(true), pair_slab: Some(5), diag_apart: Some(7), syrk_square: Some(3), ..unset };
+        assert_eq!(all(&set, &amd), (true, 5, 7, 3));
+        for d in &others {
+            assert_eq!(all(&unset, d), (false, 16, u32::MAX, 1), "{d:?}");
+            assert_eq!(all(&set, d), (true, 5, 7, 3), "{d:?}");
+        }
     }
 
     /// Unset, the solve's GEMV takes blocks of 16384 multiply-adds on an

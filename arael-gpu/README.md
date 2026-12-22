@@ -119,6 +119,10 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `lookahead` | whether a column group's trailing update overlaps the next group's steps, on the side stream | off |
 | `wide_syrk_bytes` | a level whose panel-step supernodes hold at least this many bytes takes the wide update (`wide_syrk_block`, `wide_syrk_tile`) | the L2 cache discrete, none integrated or with no cache size reported |
 | `wide_syrk_block`, `wide_syrk_tile` | the column group and tile of the wide update | 512 and 128 in f32 (256 and 64 on Apple), 256 and 32 in f64 |
+| `row_tiles` | whether tiles of 64 are computed a row a thread straight from the factor, or from columns staged in shared memory; without effect on Metal | on integrated AMD, else off |
+| `pair_slab` | columns of a small update staged in shared memory per pass, 1 to 16 | 8 integrated AMD, else 16 |
+| `diag_apart` | the fewest blocks of a trailing update from which the next diagonal tile is factored in a launch of its own | 128 integrated AMD, else never |
+| `syrk_square` | the side, in tiles, of the squares in which the trailing update takes its tiles; 1 is row by row | 4 integrated AMD, else 1 |
 
 `GpuSchurParams` (the reduction):
 

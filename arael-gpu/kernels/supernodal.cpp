@@ -30,6 +30,9 @@ struct FactorHeader {
 
 typedef SCALAR F;
 
+// SYRK_ONLY: this source compiled for k_syrk alone, in other sizes than the
+// other kernels' (supernodal.rs), without the parts it does not use.
+#if !SYRK_ONLY
 // n values of buf zeroed, 4 a thread as k_zero_values (assembly.cpp), over
 // ceil(n / 4) threads.
 KERNEL_THREADS(THREADS) void k_zero(GLOBAL F* RESTRICT buf, u32 n) {
@@ -288,6 +291,8 @@ KERNEL_THREADS(THREADS) void k_big_update(GLOBAL const u32* RESTRICT items, GLOB
     }
 }
 
+#endif  // !SYRK_ONLY
+
 #if NB != WARP
 #error "supernodal.cpp: a panel step's diagonal rows are one warp"
 #endif
@@ -512,6 +517,7 @@ DEVICE_INLINE void potf2_block(GLOBAL F* factor, u32 tile, u32 h, u32 nb, u32 t,
     if (t < NB) potf2_warp(factor, tile, h, nb, t, fail, s, col);
 }
 
+#if !SYRK_ONLY
 // k_small_factor's diagonal warp output: the panel, and for the diagonal
 // block's rows the shared copies, `l` (the diagonal block, column-major, q
 // rows) and `l11` (the step's tile, NB rows).
@@ -723,18 +729,21 @@ KERNEL_THREADS_REGS(THREADS) void k_chain(GLOBAL const u32* RESTRICT levels, u32
     }
 }
 
-// Panel step, part one, for a level's first step: the NB x NB diagonal
-// tile at (0, 0) of every big panel of the level, a block of DIAG_WARPS
-// warps per panel (potf2_block). The later steps' diagonal tiles are
-// factored by the step before them, at the end of k_syrk. The panel steps
+// Panel step, part one: the NB x NB diagonal tile at (j, j) of every big
+// panel of the level that has a column j, a block of DIAG_WARPS warps per
+// panel (potf2_block). Launched for a level's first step (j = 0) and after
+// a k_syrk compiled with SYRK_APART; otherwise a later step's diagonal tile
+// is factored by the step before it, at the end of k_syrk. The panel steps
 // take the level's big panels as records (PANEL_REC words: supernode, q, h,
 // panel offset), so a block finds its panel without reading a head.
-KERNEL_THREADS_REGS(DIAG_WARPS * NB) void k_potf2(GLOBAL const u32* RESTRICT panels, GLOBAL F* RESTRICT factor, GLOBAL u32* RESTRICT fail) {
+KERNEL_THREADS_REGS(DIAG_WARPS * NB) void k_potf2(GLOBAL const u32* RESTRICT panels, u32 j, GLOBAL F* RESTRICT factor, GLOBAL u32* RESTRICT fail) {
     SHARED F col[2 * NB];
     // the panel's record: supernode, q, h, panel offset
     GLOBAL const u32* r = panels + PANEL_REC * block_x();
     u32 q = r[PANEL_Q];
-    potf2_block(factor, r[PANEL_OFF], r[PANEL_H], min(q, NB), thread_x(), fail, r[PANEL_S], col);
+    if (j >= q) return;
+    u32 h = r[PANEL_H];
+    potf2_block(factor, r[PANEL_OFF] + j * h + j, h, min(q - j, NB), thread_x(), fail, r[PANEL_S], col);
 }
 
 #if NB * NB % TRSM_ROWS != 0 || TRSM_ROWS < NB
@@ -808,6 +817,8 @@ KERNEL_THREADS(TRSM_ROWS) void k_trsm(GLOBAL const u32* RESTRICT panels, u32 npa
         UNROLL_32(c, if (c < nb) factor[panel + (j + c) * h + i] = v[c];)
     }
 }
+
+#endif  // !SYRK_ONLY
 
 #if SYRK_BLOCK % NB != 0 || SYRK_BLOCK < NB
 #error "supernodal.cpp: SYRK_BLOCK is a multiple of NB"
@@ -997,6 +1008,112 @@ template <u32 T> DEVICE_INLINE void mma_store(THREAD simdgroup_float8x8 (&c)[MMA
 }
 #endif
 
+// ROW_TILES: the tiles of 64 (k_syrk's with SYRK_TB 64, k_big_pair's) a row
+// a thread, straight from the factor (row_tile), not from slabs in shared
+// memory. Metal's f32 tiles stay TILE_MMA's.
+#if ROW_TILES && !TILE_MMA
+#if TB != 64 || THREADS != 256
+#error "supernodal.cpp: a row tile is 64 x 64 over 256 threads"
+#endif
+#define ROW_PAIRS 1
+#if SYRK_TB == 64
+#define ROW_SYRK 1
+#else
+#define ROW_SYRK 0
+#endif
+
+// 16 consecutive values, the same for every lane that loads them. On HIP
+// one load into the registers a wavefront's lanes share: `p` is the same in
+// its lanes, and nothing writes the values during the launch.
+#if ARAEL_HIP
+#if SCALAR_BYTES == 4
+#define COLS_N 1
+#else
+#define COLS_N 2
+#endif
+#define COLS_W (16 / COLS_N)
+typedef F ColsV __attribute__((ext_vector_type(COLS_W), aligned(SCALAR_BYTES)));
+struct Cols16 {
+    ColsV v[COLS_N];
+};
+DEVICE_INLINE Cols16 load_cols16(GLOBAL const F* p) {
+    Cols16 y;
+#pragma unroll
+    for (u32 c = 0; c < COLS_N; c++) y.v[c] = *(const __attribute__((address_space(4))) ColsV*)(p + c * COLS_W);
+    return y;
+}
+DEVICE_INLINE F col_of(THREAD const Cols16& y, u32 c) { return y.v[c / COLS_W][c % COLS_W]; }
+#else
+struct Cols16 {
+    F v[16];
+};
+DEVICE_INLINE Cols16 load_cols16(GLOBAL const F* p) {
+    Cols16 y;
+#pragma unroll
+    for (u32 c = 0; c < 16; c++) y.v[c] = p[c];
+    return y;
+}
+DEVICE_INLINE F col_of(THREAD const Cols16& y, u32 c) { return y.v[c]; }
+#endif
+
+// The products of a tile of na x nb values (at most 64 x 64) over the
+// columns [k0, k1) of the panel at `col` (column stride ld), rows ra + i
+// against rows rb + j. Thread t takes row t % 64 and a window of 16 columns
+// into acc: from 16 (t / 64) on, moved down where they would pass nb, so
+// the window's columns below its own are computed twice and written once
+// (row_tile_col). On a diagonal tile a row above the window's own columns
+// takes no part.
+DEVICE_INLINE void row_tile(THREAD F (&acc)[16], GLOBAL const F* factor, u32 col, u32 ld, u32 ra, u32 rb, u32 k0, u32 k1, u32 na, u32 nb, bool diag, u32 t) {
+    u32 lane = t % 64;
+    u32 cg = warp_uniform(t / 64) * 16;
+    if (lane >= na || cg >= nb || (diag && lane < cg)) return;
+    GLOBAL const F* a = factor + col + ra + lane;
+    // the panel row of the window's first column
+    i32 row = (i32)rb + (i32)min(cg + 16, nb) - 16;
+    if (row >= 0) {
+        GLOBAL const F* b = factor + col + (u32)row;
+        u32 k = k0;
+        // two columns a pass, their loads in flight together
+        for (; k + 2 <= k1; k += 2) {
+            F x0 = a[k * ld];
+            F x1 = a[(k + 1) * ld];
+            Cols16 y0 = load_cols16(b + k * ld);
+            Cols16 y1 = load_cols16(b + (k + 1) * ld);
+#pragma unroll
+            for (u32 c = 0; c < 16; c++) acc[c] += x0 * col_of(y0, c);
+#pragma unroll
+            for (u32 c = 0; c < 16; c++) acc[c] += x1 * col_of(y1, c);
+        }
+        if (k < k1) {
+            F x = a[k * ld];
+            Cols16 y = load_cols16(b + k * ld);
+#pragma unroll
+            for (u32 c = 0; c < 16; c++) acc[c] += x * col_of(y, c);
+        }
+        return;
+    }
+    // fewer than 16 rows above the window's end (nb < 16, so the tile's one
+    // window): the columns it has, value by value
+#pragma unroll
+    for (u32 c = 0; c < 16; c++) {
+        i32 r = row + (i32)c;
+        if (r >= (i32)rb) {
+            for (u32 k = k0; k < k1; k++) acc[c] += a[k * ld] * factor[col + k * ld + (u32)r];
+        }
+    }
+}
+
+// The tile column of thread t's acc[c], nb where another thread has it.
+DEVICE_INLINE u32 row_tile_col(u32 nb, u32 t, u32 c) {
+    u32 cg = t / 64 * 16;
+    i32 j = (i32)min(cg + 16, nb) - 16 + (i32)c;
+    return j >= (i32)cg ? (u32)j : nb;
+}
+#else
+#define ROW_PAIRS 0
+#define ROW_SYRK 0
+#endif
+
 // Panel step, part three: the update of the trailing lower trapezoid by
 // the solved columns [k0, k1), k1 = min(k0 + kn, q), over rows [k1, h) and
 // columns [k1, c1), c1 = min(cend, q), in SYRK_TB x SYRK_TB tiles
@@ -1015,10 +1132,15 @@ template <u32 T> DEVICE_INLINE void mma_store(THREAD simdgroup_float8x8 (&c)[MMA
 // write neighbouring rows; in tiles of 128 the slabs are staged in the
 // quads layout (quad_pos) and the next slab is loaded during the products;
 // with TILE_MMA the SIMD groups take the tile's
-// 8 x 8 blocks, and its products reach the threads through shared memory.
-// The block index walks the panels' tile counts.
+// 8 x 8 blocks, and its products reach the threads through shared memory;
+// with ROW_SYRK a tile takes no slab (row_tile).
+// The block index walks the panels' tile counts, a panel's tiles row by row
+// or, SYRK_SQUARE > 1, in squares of that many tiles a side, one square
+// after another: a square's tiles read the same rows and columns, so they
+// find them in the cache.
 // The block of a panel's tile (0, 0), which alone writes the next diagonal
-// tile (at k1, SYRK_TB >= NB), then factors it (potf2_block). In f64 with
+// tile (at k1, SYRK_TB >= NB), then factors it (potf2_block), but with
+// SYRK_APART, where a k_potf2 launch follows. In f64 with
 // POTF2_UNROLL and one warp factoring, the kernel is held to two blocks a
 // multiprocessor: potf2_full would take it to 168 registers, one block;
 // held, it spills a little in the tail, which measured faster on bundle
@@ -1038,6 +1160,11 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     SHARED F sm[2 * NB * SYRK_TB];
     SHARED_PTR F* sa = sm;
     SHARED_PTR F* sb = sm + NB * SYRK_TB;
+#elif ROW_SYRK
+#if !SYRK_APART
+    // potf2_block's column
+    SHARED F sa[2 * NB];
+#endif
 #else
     alignas(16) SHARED F sa[NB * SYRK_TB];
     alignas(16) SHARED F sb[NB * SYRK_TB];
@@ -1068,8 +1195,22 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     // the first row and column updated
     u32 cs = max(k1, cbeg);
     u32 nct = (c1 - cs + SYRK_TB - 1) / SYRK_TB;
+#if SYRK_SQUARE > 1
+    // bands of SYRK_SQUARE tile rows, each cut into squares from the left
+    // (the last band and a band's last square narrower)
+    u32 nrt = (h - cs + SYRK_TB - 1) / SYRK_TB;
+    u32 band = idx / (SYRK_SQUARE * nct);
+    u32 in_band = idx - band * SYRK_SQUARE * nct;
+    u32 rows = min(nrt - band * SYRK_SQUARE, SYRK_SQUARE);
+    u32 sq = in_band / (rows * SYRK_SQUARE);
+    u32 in_sq = in_band - sq * rows * SYRK_SQUARE;
+    u32 cols = min(nct - sq * SYRK_SQUARE, SYRK_SQUARE);
+    u32 ti = band * SYRK_SQUARE + in_sq / cols;
+    u32 tj = sq * SYRK_SQUARE + in_sq % cols;
+#else
     u32 ti = idx / nct;
     u32 tj = idx - ti * nct;
+#endif
     if (ti < tj) return;
     u32 row0 = cs + ti * SYRK_TB;
     u32 col0 = cs + tj * SYRK_TB;
@@ -1105,8 +1246,10 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         }
     }
 #else
+#if !ROW_SYRK
     u32 tx = t % 16;
     u32 ty = t / 16;
+#endif
     F acc[SYRK_R * SYRK_R];
 #pragma unroll
     for (u32 z = 0; z < SYRK_R * SYRK_R; z++) acc[z] = F(0);
@@ -1125,7 +1268,9 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         }
     }
 #endif
-#if SYRK_R == 8
+#if ROW_SYRK
+    row_tile(acc, factor, panel, h, row0, col0, k0, k1, nrows, ncols, ti == tj, t);
+#elif SYRK_R == 8
     // tiles of 128: the slabs in the quads layout, the next one's loads in
     // flight while one is multiplied
     u32 nsl = min((k1 - k0 + NB - 1) / NB, SYRK_BLOCK / NB);
@@ -1191,8 +1336,13 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
     for (u32 r = 0; r < SYRK_R; r++) {
 #pragma unroll
         for (u32 c = 0; c < SYRK_R; c++) {
+#if ROW_SYRK
+            u32 i = t % 64;
+            u32 jj = row_tile_col(ncols, t, r * SYRK_R + c);
+#else
             u32 i = tx + 16 * r;
             u32 jj = ty + 16 * c;
+#endif
 #if SYRK_R == 2 && SCALAR_BYTES == 4
             if (i < nrows && jj < ncols && row0 + i >= col0 + jj) factor[panel + (col0 + jj) * h + row0 + i] = cv[r * SYRK_R + c] - acc[r * SYRK_R + c];
 #else
@@ -1201,6 +1351,7 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         }
     }
 #endif
+#if !SYRK_APART
     // the uniform branch: tile (0, 0) at k1 is the next diagonal tile
     if (ti == 0 && tj == 0 && cs == k1) {
         // the block's writes seen by its factoring warps, and its reads of
@@ -1208,8 +1359,10 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
         BARRIER();
         potf2_block(factor, panel + k1 * h + k1, h, min(q - k1, NB), t, fail, s, sa);
     }
+#endif
 }
 
+#if !SYRK_ONLY
 #if TB % 16 != 0
 #error "supernodal.cpp: TB is a multiple of 16"
 #endif
@@ -1220,7 +1373,8 @@ SYRK_ENTRY void k_syrk(GLOBAL const u32* RESTRICT panels, u32 npanels, u32 k0, u
 // pair's m x kw block, its rows and columns, and the k range [k0, k1), k1
 // 0: every k). The tile's products over the k range stream through shared
 // memory TK columns at a time (tile_slab: rows tx + 16 r, columns
-// ty + 16 c, the last slab to the k range's end); then each element at or
+// ty + 16 c, the last slab to the k range's end), or with ROW_PAIRS come
+// straight from the factor (row_tile); then each element at or
 // below the pair's diagonal (pair row i >= column j) is subtracted from
 // the target through the pair's maps, atomically, as other items reach
 // the same element. A warp's atomics take 16 consecutive pair rows (with
@@ -1239,7 +1393,7 @@ KERNEL_THREADS(THREADS) void k_big_pair(GLOBAL const u32* RESTRICT items, GLOBAL
     SHARED F sm[TB * TB];
     SHARED_PTR F* sa = sm;
     SHARED_PTR F* sb = sm + PAIR_KS * TB;
-#else
+#elif !ROW_PAIRS
     SHARED F sa[TK * TB];
     SHARED F sb[TK * TB];
 #endif
@@ -1283,6 +1437,13 @@ KERNEL_THREADS(THREADS) void k_big_pair(GLOBAL const u32* RESTRICT items, GLOBAL
             mma_slab<TB, false>(acc, sa, sb, nk, sg);
         }
     }
+#elif ROW_PAIRS
+    F acc[16];
+#pragma unroll
+    for (u32 z = 0; z < 16; z++) acc[z] = F(0);
+    // from the descendant's panel, so a row of the tile is a row of it
+    u32 pr0 = plan[H.w[H_PR_R0] + pi];
+    row_tile(acc, factor, dp - pr0, dh, pr0 + i0, pr0 + j0, kb, k_end, nr, nc, i0 == j0, t);
 #else
     u32 tx = t % 16;
     u32 ty = t / 16;
@@ -1331,8 +1492,13 @@ KERNEL_THREADS(THREADS) void k_big_pair(GLOBAL const u32* RESTRICT items, GLOBAL
     for (u32 r = 0; r < TB / 16; r++) {
 #pragma unroll
         for (u32 c = 0; c < TB / 16; c++) {
+#if ROW_PAIRS
+            u32 i = t % 64;
+            u32 j = row_tile_col(nc, t, r * (TB / 16) + c);
+#else
             u32 i = tx + 16 * r;
             u32 j = ty + 16 * c;
+#endif
             if (i < nr && j < nc && i0 + i >= j0 + j) atomic_add(&factor[panel + plan[cm + j] * h + plan[rm + i]], -acc[r * (TB / 16) + c]);
         }
     }
@@ -1897,3 +2063,4 @@ KERNEL_THREADS(THREADS) void k_perm_out(GLOBAL const u32* RESTRICT gate, GLOBAL 
 KERNEL_THREADS(THREADS) void k_perm_out_f32(GLOBAL const u32* RESTRICT gate, GLOBAL const u32* RESTRICT plan, TABLE_PARAM(FactorHeader) H, GLOBAL const F* RESTRICT xb, GLOBAL float* RESTRICT x, u32 nb) {
     perm_out(gate, plan, H.w[H_ORDER], H.w[H_SC_START], H.w[H_PART], xb, x, nb, global_x());
 }
+#endif  // !SYRK_ONLY

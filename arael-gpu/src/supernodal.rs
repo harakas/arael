@@ -94,9 +94,14 @@ struct Kernels<K> {
     potf2: K,
     trsm: K,
     syrk: K,
+    /// `k_syrk` without the next diagonal tile, where a step's update
+    /// leaves it to `k_potf2` ([`GpuSupernodalParams::diag_apart`]).
+    syrk_apart: Option<K>,
     /// `k_syrk` in the wide sizes, where a level takes the wide update
     /// ([`GpuSupernodalParams::wide_syrk_bytes`]).
     syrk_wide: Option<K>,
+    /// `syrk_apart` in the wide sizes.
+    syrk_wide_apart: Option<K>,
     fwd_gather: K,
     fwd_trsv: K,
     bwd_gemv: K,
@@ -252,6 +257,9 @@ pub struct GpuSupernodal<F: Scalar, D: Device> {
     big_update_targets: (usize, usize),
     /// Rows per block of `k_trsm` ([`GpuSupernodalParams::trsm_rows`]).
     trsm_rows: u32,
+    /// The fewest blocks of a `k_syrk` launch that leaves the next diagonal
+    /// tile to `k_potf2` ([`GpuSupernodalParams::diag_apart`]).
+    diag_apart: u32,
     /// Threads per block of `k_potf2`: its warps
     /// ([`GpuSupernodalParams::diag_warps`]).
     potf2_threads: u32,
@@ -336,10 +344,31 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         assert!(tile_ok(wide_tile), "wide_syrk_tile {wide_tile} is 32, 64 or 128 (128 in f32, not on Metal)");
         let diag_warps = params.diag_warps_on(dev.arch());
         assert!(diag_warps == 1 || diag_warps == 4, "diag_warps {diag_warps} is 1 or 4");
-        let sizes = DeviceSizes { syrk_block, syrk_tile, trsm_rows, potf2_unroll: params.potf2_unroll_on(dev.arch()), diag_warps, trsv_block: params.trsv_block_on(dev.arch()) };
+        let pair_slab = params.pair_slab_on(dev.arch());
+        assert!((1..=plan::PAIR_KC_MAX as u32).contains(&pair_slab), "pair_slab {pair_slab} is 1 to {}", plan::PAIR_KC_MAX);
+        let syrk_square = params.syrk_square_on(dev.arch());
+        assert!(syrk_square > 0, "syrk_square is at least 1");
+        let diag_apart = params.diag_apart_on(dev.arch());
+        let sizes = DeviceSizes {
+            syrk_block,
+            syrk_tile,
+            trsm_rows,
+            potf2_unroll: params.potf2_unroll_on(dev.arch()),
+            diag_warps,
+            trsv_block: params.trsv_block_on(dev.arch()),
+            row_tiles: params.row_tiles_on(dev.arch()),
+            pair_slab,
+            syrk_square,
+            syrk_apart: false,
+            syrk_only: false,
+        };
         let plan = Plan::new(sn, asym);
         let lw = build_levels(&plan, params, dev.arch(), dev.l2_cache_bytes(), fs);
         let any_wide = lw.iter().any(|w| w.wide);
+        // whether a level of the wide sizes, or of the narrow ones, has an
+        // update that leaves the next diagonal tile to k_potf2
+        let any_apart = |wide: bool| lw.iter().filter(|w| w.wide == wide).any(|w| w.syrk_grid.iter().chain(&w.syrk_near_grid).any(|&g| g > 0 && g >= diag_apart));
+        let (narrow_apart, wide_apart) = (any_apart(false), any_apart(true));
         let big_update_targets = {
             let count = |items: &[u32], words: usize| items.chunks(words).map(|it| it[0]).collect::<std::collections::BTreeSet<u32>>().len();
             lw.iter().fold((0, 0), |(p, t), w| (p + count(&w.pair_tiles, plan::PAIR_TILE), t + count(&w.big_items, plan::BIG_ITEM)))
@@ -497,20 +526,25 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         });
         // the seed's threads per stored tile: the device's lockstep width
         let seed_lanes = dev.arch().warp;
-        // and k_syrk's in the wide sizes, for a factor with a wide level
-        let wide_defines = any_wide.then(|| format!("{}{}", wide.defines(), defines(F::CPP, fs, lu, seed_lanes, DeviceSizes { syrk_block: wide_block, syrk_tile: wide_tile, ..sizes })));
-        let defines = format!("{}{}", wide.defines(), defines(F::CPP, fs, lu, seed_lanes, sizes));
+        let defines = |sizes: DeviceSizes| format!("{}{}", wide.defines(), defines(F::CPP, fs, lu, seed_lanes, sizes));
+        let wide_sizes = DeviceSizes { syrk_block: wide_block, syrk_tile: wide_tile, ..sizes };
         let sources = [WIDE, SOURCE];
         let entries = ["k_zero", "k_zero_u32", "k_seed_f32", "k_seed_wide", "k_pair_update", "k_big_update", "k_small_factor", "k_chain", "k_potf2", "k_trsm", "k_syrk", "k_fwd_gather", "k_fwd_trsv", "k_bwd_gemv", "k_bwd_trsv", "k_fwd_chain", "k_bwd_chain", "k_perm_in", "k_perm_out", "k_perm_in_f32", "k_perm_out_f32", "k_tile_inv", "k_fwd_trsv_wide", "k_bwd_trsv_wide", "k_big_pair"];
-        let kernels = dev.compile_static(&sources, &defines, &entries)?;
-        let seed_f64 = if dev.arch().has_f64 { Some(dev.compile_static(&sources, &defines, &["k_seed_f64"])?.remove(0)) } else { None };
-        let syrk_wide = match &wide_defines {
-            Some(d) => Some(dev.compile_static(&sources, d, &["k_syrk"])?.remove(0)),
-            None => None,
+        let kernels = dev.compile_static(&sources, &defines(sizes), &entries)?;
+        let seed_f64 = if dev.arch().has_f64 { Some(dev.compile_static(&sources, &defines(sizes), &["k_seed_f64"])?.remove(0)) } else { None };
+        // k_syrk once more in the sizes a factor's levels need besides
+        let syrk_in = |needed: bool, sizes: DeviceSizes| -> Result<Option<D::Kernel>, GpuError> {
+            if !needed {
+                return Ok(None);
+            }
+            Ok(Some(dev.compile_static(&sources, &defines(DeviceSizes { syrk_only: true, ..sizes }), &["k_syrk"])?.remove(0)))
         };
+        let syrk_apart = syrk_in(narrow_apart, DeviceSizes { syrk_apart: true, ..sizes })?;
+        let syrk_wide = syrk_in(any_wide, wide_sizes)?;
+        let syrk_wide_apart = syrk_in(wide_apart, DeviceSizes { syrk_apart: true, ..wide_sizes })?;
         let [zero, zero_u32, seed_f32, seed_wide, pair_update, big_update, small_factor, chain, potf2, trsm, syrk, fwd_gather, fwd_trsv, bwd_gemv, bwd_trsv, fwd_chain, bwd_chain, perm_in, perm_out, perm_in_f32, perm_out_f32, tile_inv, fwd_trsv_wide, bwd_trsv_wide, big_pair]: [D::Kernel; 25] =
             kernels.try_into().ok().expect("a kernel per entry point");
-        let k = Kernels { zero, zero_u32, seed_f32, seed_f64, seed_wide, pair_update, big_update, small_factor, chain, potf2, trsm, syrk, syrk_wide, fwd_gather, fwd_trsv, bwd_gemv, bwd_trsv, fwd_chain, bwd_chain, perm_in, perm_out, perm_in_f32, perm_out_f32, tile_inv, fwd_trsv_wide, bwd_trsv_wide, big_pair };
+        let k = Kernels { zero, zero_u32, seed_f32, seed_f64, seed_wide, pair_update, big_update, small_factor, chain, potf2, trsm, syrk, syrk_apart, syrk_wide, syrk_wide_apart, fwd_gather, fwd_trsv, bwd_gemv, bwd_trsv, fwd_chain, bwd_chain, perm_in, perm_out, perm_in_f32, perm_out_f32, tile_inv, fwd_trsv_wide, bwd_trsv_wide, big_pair };
         Ok(GpuSupernodal {
             dev: dev.clone(),
             k,
@@ -525,6 +559,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             wide_tile,
             big_update_targets,
             trsm_rows,
+            diag_apart,
             potf2_threads: diag_warps * NB as u32,
             n_inv: n_inv as u32,
             levels,
@@ -651,10 +686,12 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             if l.n_small > 0 {
                 self.run(&self.k.small_factor, l.n_small, l.small_threads, l.small_shared, &[list(l.small), plan, hd, factor, fail])?;
             }
-            // the first step's diagonal tiles; each later one is factored by
-            // the syrk of the step before it
+            // the diagonal tiles at column j. The first step's here; a later
+            // one's is factored by the syrk of the step before it, or, when
+            // that has at least `diag_apart` blocks, here after it
+            let potf2 = |lane: Lane, j: u32| self.run_on(lane, &self.k.potf2, l.n_big, self.potf2_threads, 0, &[list(l.big), Arg::U32(j), factor, fail]);
             if !l.trsm_grid.is_empty() {
-                self.run(&self.k.potf2, l.n_big, self.potf2_threads, 0, &[list(l.big), factor, fail])?;
+                potf2(Lane::Main, 0)?;
             }
             // With a lookahead, a block's last step updates the next block's
             // columns, forks, and updates the rest on the main stream while
@@ -665,9 +702,9 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             // the side's.
             let mut lane = Lane::Main;
             // the level's k_syrk and its block: the wide update's or the narrow one's
-            let (syrk_k, block) = match &self.k.syrk_wide {
-                Some(k) if l.wide => (k, self.wide_block),
-                _ => (&self.k.syrk, self.syrk_block),
+            let (syrk_k, syrk_apart, block) = match &self.k.syrk_wide {
+                Some(k) if l.wide => (k, &self.k.syrk_wide_apart, self.wide_block),
+                _ => (&self.k.syrk, &self.k.syrk_apart, self.syrk_block),
             };
             let stepped = (|| -> Result<(), GpuError> {
                 for (step, (&tg, &sg)) in l.trsm_grid.iter().zip(&l.syrk_grid).enumerate() {
@@ -683,7 +720,14 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
                             return Ok(());
                         }
                         let args = [list(l.big), Arg::U32(l.n_big), Arg::U32(k0), Arg::U32(kn), Arg::U32(cend), Arg::U32(cbeg), factor, fail];
-                        self.run_on(lane, syrk_k, grid, THREADS, 0, &args)
+                        // the update from k1 on (cbeg 0) writes the next diagonal tiles
+                        match syrk_apart {
+                            Some(k) if cbeg == 0 && grid >= self.diag_apart => {
+                                self.run_on(lane, k, grid, THREADS, 0, &args)?;
+                                potf2(lane, k0 + kn)
+                            }
+                            _ => self.run_on(lane, syrk_k, grid, THREADS, 0, &args),
+                        }
                     };
                     if cend == u32::MAX {
                         if lane == Lane::Side {
@@ -1015,6 +1059,13 @@ struct DeviceSizes {
     potf2_unroll: bool,
     diag_warps: u32,
     trsv_block: u32,
+    row_tiles: bool,
+    pair_slab: u32,
+    syrk_square: u32,
+    /// Whether `k_syrk` leaves the next diagonal tile to `k_potf2`.
+    syrk_apart: bool,
+    /// Whether `k_syrk` is the one kernel compiled.
+    syrk_only: bool,
 }
 
 /// The `#define`s of `supernodal.cpp`: the scalar, the lane unroll, the
@@ -1022,12 +1073,12 @@ struct DeviceSizes {
 /// slots of [`crate::plan`].
 fn defines(scalar: &str, scalar_bytes: usize, lu: usize, seed_lanes: u32, sizes: DeviceSizes) -> String {
     use plan::*;
-    let DeviceSizes { syrk_block, syrk_tile, trsm_rows, potf2_unroll, diag_warps, trsv_block } = sizes;
+    let DeviceSizes { syrk_block, syrk_tile, trsm_rows, potf2_unroll, diag_warps, trsv_block, row_tiles, pair_slab, syrk_square, syrk_apart, syrk_only } = sizes;
     let mut s = format!(
         "#define SCALAR {scalar}\n#define SCALAR_BYTES {scalar_bytes}u\n#define LU {lu}u\n#define THREADS {THREADS}u\n#define SEED_LANES {seed_lanes}u\n\
          #define SYRK_BLOCK {syrk_block}u\n#define SYRK_TB {syrk_tile}u\n#define TRSM_ROWS {trsm_rows}u\n#define POTF2_UNROLL {}\n#define DIAG_WARPS {diag_warps}u\n\
-         #define TRSV_BLOCK {trsv_block}u\n",
-        potf2_unroll as u32
+         #define TRSV_BLOCK {trsv_block}u\n#define ROW_TILES {}\n#define PAIR_KC {pair_slab}u\n#define SYRK_SQUARE {syrk_square}u\n#define SYRK_APART {}\n#define SYRK_ONLY {}\n",
+        potf2_unroll as u32, row_tiles as u32, syrk_apart as u32, syrk_only as u32
     );
     let consts = [
         ("NB", NB),
@@ -1039,7 +1090,6 @@ fn defines(scalar: &str, scalar_bytes: usize, lu: usize, seed_lanes: u32, sizes:
         ("PAIR_NI", PAIR_NI),
         ("PAIR_NJ", PAIR_NJ),
         ("PAIR_EPT", PAIR_EPT),
-        ("PAIR_KC", PAIR_KC),
         ("XR_CH", XR_CH),
         ("FACTOR_HEADER", HEADER),
         ("H_SC_START", H_SC_START),
@@ -1120,6 +1170,10 @@ mod tests {
             wide_syrk_bytes: None,
             wide_syrk_block: None,
             wide_syrk_tile: None,
+            row_tiles: None,
+            pair_slab: None,
+            diag_apart: None,
+            syrk_square: None,
         }
     }
 
@@ -1145,6 +1199,15 @@ mod tests {
     /// `cut_updates`: both on every device, whichever it takes by default.
     fn both_big_updates() -> [GpuSupernodalParams; 2] {
         [false, true].map(|p| GpuSupernodalParams { pair_tiles: Some(p), ..cut_updates() })
+    }
+
+    /// The tiles of 64 a row a thread and from staged slabs, each with the
+    /// other settings an integrated AMD GPU and the other devices take with
+    /// it, on updates cut as `cut_updates`: both on every device, whichever
+    /// it takes by default.
+    fn both_tile_forms() -> [GpuSupernodalParams; 2] {
+        let rows = GpuSupernodalParams { pair_tiles: Some(true), syrk_tile: Some(64), row_tiles: Some(true), pair_slab: Some(8), diag_apart: Some(1), syrk_square: Some(4), ..cut_updates() };
+        [rows, GpuSupernodalParams { row_tiles: Some(false), pair_slab: Some(16), diag_apart: Some(u32::MAX), syrk_square: Some(1), ..rows }]
     }
 
     /// The big updates of `sn` split between the two by target: half the
@@ -1222,7 +1285,7 @@ mod tests {
         let mixed = mixed_big_updates(&sn, a.symbolic(), dev.arch());
         let lw = plan::build_levels(&Plan::new(&sn, a.symbolic()), &mixed, dev.arch(), dev.l2_cache_bytes(), 8);
         assert!(lw.iter().any(|w| !w.big_items.is_empty()) && lw.iter().any(|w| !w.pair_tiles.is_empty()), "targets in target tiles and in pair tiles");
-        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()) {
+        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()).chain(both_tile_forms()) {
             let mut g = GpuSupernodal::<f64, _>::new(&dev, &sn, a.symbolic(), &params, Wide::F64).unwrap();
             assert!(sn.n_supernodes() > 20, "a tree with levels");
             if params.chain_flops_f64 == f64::INFINITY {
@@ -1259,15 +1322,23 @@ mod tests {
         supernodal_factorize(&sn, &a, &mut cpu, &mut SupernodalContext::new(), 1).unwrap();
         let dev = device();
         // the pair tiles run: diagonal ones, others, and some cut along k
-        let pairs = plan::build_levels(&Plan::new(&sn, a.symbolic()), &both_big_updates()[1], dev.arch(), dev.l2_cache_bytes(), 4);
+        let plan = Plan::new(&sn, a.symbolic());
+        let pairs = plan::build_levels(&plan, &both_big_updates()[1], dev.arch(), dev.l2_cache_bytes(), 4);
         let tiles: Vec<&[u32]> = pairs.iter().flat_map(|w| w.pair_tiles.chunks(plan::PAIR_TILE)).collect();
         assert!(tiles.iter().any(|it| it[2] == it[3]) && tiles.iter().any(|it| it[2] != it[3]), "diagonal and other pair tiles");
         assert!(tiles.iter().any(|it| it[7] != 0), "a pair tile cut along k");
+        // row_tile's windows of 16 columns: whole, moved down at the tile's
+        // end, and starting above the panel's first row
+        assert!(tiles.iter().any(|it| it[5] % 16 == 0) && tiles.iter().any(|it| it[5] > 16 && it[5] % 16 != 0), "tiles of whole windows and of a moved one");
+        assert!(tiles.iter().any(|it| plan.pairs[it[1] as usize].r0 + it[3] + it[5] < 16), "a window above the panel");
         let mixed = mixed_big_updates(&sn, a.symbolic(), dev.arch());
-        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()) {
+        for params in [GpuSupernodalParams::default(), every_kernel_busy(), cut_updates(), small_kernel_only(), chains_everywhere(), mixed].into_iter().chain(both_syrks()).chain(both_big_updates()).chain(both_tile_forms()) {
             let mut g = GpuSupernodal::<f32, _>::new(&dev, &sn, a.symbolic(), &params, wide(&*dev)).unwrap();
             if params.chain_flops_f32 == f64::INFINITY {
                 assert!(g.chained_levels() > 0 && g.chained_levels() == g.path_levels(), "the levels of one small supernode in chains");
+            }
+            if let Some(apart) = params.diag_apart {
+                assert_eq!(g.k.syrk_apart.is_some(), apart == 1, "a k_syrk that leaves the diagonal tiles, {params:?}");
             }
             g.factorize(a.vals()).unwrap();
             let err = factor_err(&sn, &widen(&g.factor_values().unwrap()), &cpu);
@@ -1345,11 +1416,12 @@ mod tests {
     }
 
     /// The kernels' SYRK_BLOCK, SYRK_TB, TRSM_ROWS, POTF2_UNROLL,
-    /// DIAG_WARPS and TRSV_BLOCK are the sizes asked for (`defines` brings `plan`'s names into scope, which
-    /// once shadowed its flag).
+    /// DIAG_WARPS, TRSV_BLOCK, ROW_TILES, PAIR_KC, SYRK_SQUARE,
+    /// SYRK_APART and SYRK_ONLY are the sizes asked for (`defines` brings
+    /// `plan`'s names into scope, which once shadowed its flag).
     #[test]
     fn the_defines_carry_the_device_sizes() {
-        let base = DeviceSizes { syrk_block: 32, syrk_tile: 64, trsm_rows: 64, potf2_unroll: false, diag_warps: 1, trsv_block: 128 };
+        let base = DeviceSizes { syrk_block: 32, syrk_tile: 64, trsm_rows: 64, potf2_unroll: false, diag_warps: 1, trsv_block: 128, row_tiles: false, pair_slab: 16, syrk_square: 1, syrk_apart: false, syrk_only: false };
         let d = |sizes| defines("float", 4, 1, 32, sizes);
         assert!(d(base).contains("#define SYRK_BLOCK 32u\n"));
         assert!(d(DeviceSizes { syrk_block: 256, ..base }).contains("#define SYRK_BLOCK 256u\n"));
@@ -1362,6 +1434,13 @@ mod tests {
         assert!(d(base).contains("#define DIAG_WARPS 1u\n"));
         assert!(d(DeviceSizes { diag_warps: 4, ..base }).contains("#define DIAG_WARPS 4u\n"));
         assert!(d(DeviceSizes { trsv_block: 256, ..base }).contains("#define TRSV_BLOCK 256u\n"));
+        for line in ["#define ROW_TILES 0\n", "#define PAIR_KC 16u\n", "#define SYRK_SQUARE 1u\n", "#define SYRK_APART 0\n", "#define SYRK_ONLY 0\n"] {
+            assert!(d(base).contains(line), "{line}");
+        }
+        let amd = d(DeviceSizes { row_tiles: true, pair_slab: 8, syrk_square: 4, syrk_apart: true, syrk_only: true, ..base });
+        for line in ["#define ROW_TILES 1\n", "#define PAIR_KC 8u\n", "#define SYRK_SQUARE 4u\n", "#define SYRK_APART 1\n", "#define SYRK_ONLY 1\n"] {
+            assert!(amd.contains(line), "{line}");
+        }
     }
 
     /// The trsvs over many blocks (every supernode wider than 32 columns,
@@ -1413,9 +1492,12 @@ mod tests {
     /// and widths no multiple of NB: the factor of `k_syrk` in tiles of 32,
     /// 64 and 128 (f32, not on Metal), each in blocks of NB, 64, 128 and 256 columns
     /// (`plan::syrk_update`), with the lookahead and without, of
-    /// `k_trsm` in blocks of 32, 64 and 128 rows, and with the wide update
-    /// on every level or on the largest only (`wide_syrk_bytes`) is the
-    /// CPU's, in f64, and an f32 factor solves to single precision.
+    /// `k_trsm` in blocks of 32, 64 and 128 rows, with the wide update
+    /// on every level or on the largest only (`wide_syrk_bytes`), and with
+    /// tiles a row a thread or staged, in squares of 2, 3 and 4 tiles, the
+    /// diagonal tiles in launches of their own after every update or the
+    /// large ones only, is the CPU's, in f64, and an f32 factor solves to
+    /// single precision.
     #[test]
     fn wide_supernodes_with_rows_below_factor_as_on_the_cpu() {
         let (a, dense, rhs) = grid_spd(24, &[3, 6], 11);
@@ -1452,9 +1534,26 @@ mod tests {
             wide_syrk_tile: Some(t),
             ..GpuSupernodalParams::default()
         });
+        // the settings of an integrated AMD GPU: row tiles, launches for the
+        // diagonal tiles from this many blocks on, squares, the lookahead
+        let forms = [(true, 1, 4, false), (true, 20, 3, true), (false, 1, 2, true)].map(|(row, apart, square, la)| GpuSupernodalParams {
+            syrk_block: Some(128),
+            syrk_tile: Some(64),
+            row_tiles: Some(row),
+            diag_apart: Some(apart),
+            syrk_square: Some(square),
+            lookahead: Some(la),
+            ..GpuSupernodalParams::default()
+        });
+        let wide_form = GpuSupernodalParams { syrk_block: Some(NB as u32), wide_syrk_bytes: Some(largest), wide_syrk_block: Some(256), wide_syrk_tile: Some(64), ..forms[0] };
         let f64s = has_f64(&*dev, "the f64 factor");
-        for params in blocks.chain(rows).chain(unrolls).chain(both_syrks()).chain(wides) {
-            let sizes = (params.syrk_block, params.syrk_tile, params.trsm_rows, params.potf2_unroll, params.diag_warps, params.lookahead, params.wide_syrk_bytes, params.wide_syrk_block, params.wide_syrk_tile);
+        for params in blocks.chain(rows).chain(unrolls).chain(both_syrks()).chain(wides).chain(forms).chain([wide_form]) {
+            if params.diag_apart.is_some() {
+                let g = GpuSupernodal::<f32, _>::new(&dev, &sn, a.symbolic(), &params, wide(&*dev)).unwrap();
+                assert!(g.k.syrk_apart.is_some() && g.k.syrk_wide_apart.is_some() == params.wide_syrk_bytes.is_some(), "a k_syrk that leaves the diagonal tiles, {params:?}");
+                assert!(g.levels.iter().any(|l| l.syrk_grid.iter().any(|&n| n >= params.diag_apart.unwrap())), "an update of {:?} blocks", params.diag_apart);
+            }
+            let sizes = (params.syrk_block, params.syrk_tile, params.trsm_rows, params.potf2_unroll, params.diag_warps, params.lookahead, params.wide_syrk_bytes, params.wide_syrk_block, params.wide_syrk_tile, (params.row_tiles, params.diag_apart, params.syrk_square));
             if let Some(bytes) = params.wide_syrk_bytes {
                 // every stepped level wide at 0; at the largest's size some
                 // level wide and some narrow, in f32
@@ -1583,7 +1682,7 @@ mod tests {
         let (a, _, _, sn) = setup(10);
         let dev = device();
         fn check<F: Scalar>(dev: &Arc<TestDevice>, sn: &SupernodalSymbolic, a: &Matrix, diag_warps: u32) {
-            let params = GpuSupernodalParams { diag_warps: Some(diag_warps), ..GpuSupernodalParams::default() };
+            let params = GpuSupernodalParams { diag_warps: Some(diag_warps), diag_apart: Some(1), ..panel_steps_only() };
             let g = GpuSupernodal::<F, _>::new(dev, sn, a.symbolic(), &params, Wide::F64).unwrap();
             let k = &g.k;
             let kernels = [
@@ -1593,6 +1692,7 @@ mod tests {
                 ("potf2", &k.potf2),
                 ("trsm", &k.trsm),
                 ("syrk", &k.syrk),
+                ("syrk without the diagonal tile", k.syrk_apart.as_ref().unwrap()),
                 ("fwd_trsv", &k.fwd_trsv),
                 ("bwd_trsv", &k.bwd_trsv),
                 ("fwd_chain", &k.fwd_chain),
@@ -1654,9 +1754,9 @@ mod tests {
     /// root's panel steps (every supernode on them), the diagonal tiles
     /// factored on one warp or on four: in the first step's tile
     /// (`k_potf2`), in a later full tile and in the last, narrower one (the
-    /// end of `k_syrk`). The first and the last diagonal entry of every
-    /// block of the root in turn is made negative (the root's last column
-    /// lies in the narrower tile).
+    /// end of `k_syrk`, or `k_potf2` after it). The first and the last
+    /// diagonal entry of every block of the root in turn is made negative
+    /// (the root's last column lies in the narrower tile).
     #[test]
     fn a_pivot_that_is_not_positive_is_reported_from_any_diagonal_tile() {
         let (mut a, _, _, sn) = setup(10);
@@ -1674,14 +1774,14 @@ mod tests {
         };
         let dev = device();
         fn check<F: Scalar>(dev: &Arc<TestDevice>, sn: &SupernodalSymbolic, a: &mut Matrix, at: &[usize]) {
-            for warps in [1, 4] {
-                let params = GpuSupernodalParams { diag_warps: Some(warps), ..panel_steps_only() };
+            for (warps, apart) in [(1, u32::MAX), (4, u32::MAX), (4, 1)] {
+                let params = GpuSupernodalParams { diag_warps: Some(warps), diag_apart: Some(apart), ..panel_steps_only() };
                 let mut g = GpuSupernodal::<F, _>::new(dev, sn, a.symbolic(), &params, wide(&**dev)).unwrap();
                 assert!(g.levels.last().is_some_and(|l| !l.trsm_grid.is_empty()), "the root on the panel steps");
                 for &base in at {
                     let good = a.vals()[base];
                     a.vals_mut()[base] = -1.0;
-                    assert!(matches!(g.factorize(a.vals()), Err(FactorizeError::NotPositiveDefinite)), "{warps} warps, a negative entry at {base}");
+                    assert!(matches!(g.factorize(a.vals()), Err(FactorizeError::NotPositiveDefinite)), "{warps} warps, diag_apart {apart}, a negative entry at {base}");
                     a.vals_mut()[base] = good;
                     g.factorize(a.vals()).unwrap();
                 }
