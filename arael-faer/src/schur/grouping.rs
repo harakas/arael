@@ -262,7 +262,7 @@ impl SchurGrouping {
             let cost = bounds(&part, eliminated, &groups, keys.len());
             report.width = cost.width;
             accept(cost)?;
-            grouped(&part, eliminated, &groups, &keys)
+            grouped(&part, eliminated, &groups, &keys, crate::bsc::cell_parts(keys.len(), threads))
         });
         match result {
             Ok((pattern, layout)) => {
@@ -415,11 +415,16 @@ fn bounds(part: &[SparseIndex], eliminated: &[usize], groups: &Groups, cells: us
     }
 }
 
+/// The grouped pattern and its layout from the sorted unique `keys` of the
+/// ordinary pattern's cells (block column over block row), or the first
+/// rule the graph breaks. By `parts` ranges of the keys, then of the
+/// groups, a thread each; the result is the same for any number.
 fn grouped(
     part: &[SparseIndex],
     eliminated: &[usize],
     groups: &Groups,
     keys: &[u64],
+    parts: usize,
 ) -> Result<(Pattern, GroupedLayout), Status> {
     let ng = groups.len();
     let kept = groups.members.len();
@@ -460,88 +465,157 @@ fn grouped(
         let b = label[(key >> 32) as usize] as usize;
         (a.min(b), a.max(b))
     };
+    let step = keys.len().div_ceil(parts);
+    let range = |p: usize| &keys[(p * step).min(keys.len())..((p + 1) * step).min(keys.len())];
 
     // The keys are unique. Counting the only permitted diagonal and
     // kept-kept edges therefore also proves none are missing. Per kept
     // member, how many eliminated blocks it couples to.
-    let mut diag = 0;
-    let mut internal = 0;
-    let mut offsets = vec![0usize; kept + 1];
-    for &key in keys {
-        let (a, b) = endpoints(key);
-        if a == b {
-            diag += 1;
-        } else if a >= ne {
-            if group[a - ne] != group[b - ne] {
-                return Err(Status::ExtraEdge);
+    let mut seen: Vec<Seen> = (0..parts).map(|_| Seen::default()).collect();
+    crate::pool::run_over(&mut seen, |p, seen| {
+        seen.at = vec![0; kept];
+        for &key in range(p) {
+            let (a, b) = endpoints(key);
+            if a == b {
+                seen.diag += 1;
+            } else if a >= ne {
+                if group[a - ne] != group[b - ne] {
+                    seen.broken = Some(Status::ExtraEdge);
+                    return;
+                }
+                seen.internal += 1;
+            } else if b >= ne {
+                seen.at[b - ne] += 1;
+            } else {
+                seen.broken = Some(Status::InvalidStructure);
+                return;
             }
-            internal += 1;
-        } else if b >= ne {
-            offsets[b - ne + 1] += 1;
-        } else {
-            return Err(Status::InvalidStructure);
         }
+    });
+    if let Some(status) = seen.iter().find_map(|s| s.broken) {
+        return Err(status);
     }
-    if diag != n {
+    if seen.iter().map(|s| s.diag).sum::<usize>() != n {
         return Err(Status::InvalidStructure);
     }
-    if internal != groups.pairs {
+    if seen.iter().map(|s| s.internal).sum::<usize>() != groups.pairs {
         return Err(Status::MissingEdge);
     }
-    let mut len = 0;
-    for offset in &mut offsets[1..] {
-        len += *offset;
-        *offset = len;
-    }
 
-    // Each member's eliminated neighbors, sorted: a group column's rows.
-    // A group's members must have the same nonempty list. Keep the
-    // original keys intact until even the last coupling is verified.
-    let mut neighbors = vec![0u32; len];
-    let mut fill = offsets.clone();
-    for &key in keys {
-        let (a, b) = endpoints(key);
-        if a < ne && b >= ne {
-            let at = &mut fill[b - ne];
-            neighbors[*at] = a as u32;
-            *at += 1;
+    // Each member's eliminated neighbors: a group column's rows. A range's
+    // go after the earlier ranges'.
+    let mut offsets = vec![0usize; kept + 1];
+    let mut len = 0;
+    for m in 0..kept {
+        for s in &mut seen {
+            len += core::mem::replace(&mut s.at[m], len);
         }
+        offsets[m + 1] = len;
     }
-    drop(fill);
+    let mut neighbors = vec![0u32; len];
+    let out = crate::pool::SharedMut(neighbors.as_mut_ptr());
+    crate::pool::run_over(&mut seen, |p, seen| {
+        for &key in range(p) {
+            let (a, b) = endpoints(key);
+            if a < ne && b >= ne {
+                let at = &mut seen.at[b - ne];
+                // SAFETY: the places of distinct (range, member) pairs are
+                // disjoint by the counts above, which this walk repeats:
+                // no two writes meet, and every one is below `len`.
+                unsafe { *out.ptr().add(*at) = a as u32 };
+                *at += 1;
+            }
+        }
+    });
+    drop(seen);
     drop(label);
     drop(group);
     let member = |m: usize| offsets[m]..offsets[m + 1];
-    for m in 0..kept {
-        neighbors[member(m)].sort_unstable();
-    }
+    // Sorted as they are: a block's cells come as its own column first,
+    // whose rows are the blocks before it, then as a row of the columns
+    // after it, and the eliminated blocks are labelled in ascending order.
+    debug_assert!((0..kept).all(|m| neighbors[member(m)].is_sorted()));
+
+    // The groups' columns, by ranges of about equal neighbors. A group's
+    // members must have the same nonempty list.
+    let rows_of = |g: usize| &neighbors[member(groups.starts[g])];
+    let mut row_at = Vec::with_capacity(ng + 1);
+    row_at.push(ne);
     for g in 0..ng {
-        let first = &neighbors[member(groups.starts[g])];
-        if (groups.starts[g] + 1..groups.starts[g + 1]).any(|m| neighbors[member(m)] != *first) {
-            return Err(Status::DifferentNeighbors);
-        }
-        if first.is_empty() {
-            return Err(Status::NoNeighbors);
-        }
+        row_at.push(row_at[g] + rows_of(g).len() + 1);
     }
-    let cols = cuts.len() - 1;
-    let couplings: usize = (0..ng).map(|g| member(groups.starts[g]).len()).sum();
-    let mut ptr = Vec::with_capacity(cols + 1);
-    let mut rows = Vec::with_capacity(cols + couplings);
-    let mut values = Vec::with_capacity(cols + couplings + 1);
-    ptr.push(0);
-    values.push(0);
-    for col in 0..cols {
-        let width = cuts[col + 1] - cuts[col];
-        if col >= ne {
-            for &e in &neighbors[member(groups.starts[col - ne])] {
-                let e = e as usize;
-                rows.push(e as SparseIndex);
-                push_offset(&mut values, cuts[e + 1] - cuts[e], width).ok_or(Status::IndexOverflow)?;
+    let nblocks = row_at[ng];
+    let group_cuts: Vec<usize> =
+        (0..=parts).map(|p| row_at.partition_point(|&r| r - ne < ((nblocks - ne) * p).div_ceil(parts)).min(ng)).collect();
+    let width = |col: usize| (cuts[col + 1] - cuts[col]) as usize;
+    let mut value_at = vec![0usize; ng + 1];
+    let mut broken: Vec<Option<Status>> = vec![None; parts];
+    let mut tasks: Vec<(&mut [usize], &mut Option<Status>)> =
+        crate::cut_slices(&mut value_at[1..], &group_cuts).into_iter().zip(&mut broken).collect();
+    crate::pool::run_over(&mut tasks, |p, (values, broken)| {
+        for (g, values) in (group_cuts[p]..).zip(values.iter_mut()) {
+            let first = rows_of(g);
+            if (groups.starts[g] + 1..groups.starts[g + 1]).any(|m| neighbors[member(m)] != *first) {
+                **broken = Some(Status::DifferentNeighbors);
+                return;
             }
+            if first.is_empty() {
+                **broken = Some(Status::NoNeighbors);
+                return;
+            }
+            let rows: usize = first.iter().map(|&e| width(e as usize)).sum();
+            *values = (rows + width(ne + g)).saturating_mul(width(ne + g));
         }
-        rows.push(col as SparseIndex);
-        push_offset(&mut values, width, width).ok_or(Status::IndexOverflow)?;
-        ptr.push(SparseIndex::try_from(rows.len()).map_err(|_| Status::IndexOverflow)?);
+    });
+    drop(tasks);
+    if let Some(status) = broken.into_iter().flatten().next() {
+        return Err(status);
+    }
+    value_at[0] = (0..ne).map(|e| width(e) * width(e)).fold(0, usize::saturating_add);
+    for g in 0..ng {
+        value_at[g + 1] = value_at[g].saturating_add(value_at[g + 1]);
+    }
+    // every index and offset below is at most one of these two
+    index_of(nblocks)?;
+    index_of(value_at[ng])?;
+
+    let cols = ne + ng;
+    let mut ptr = Vec::with_capacity(cols + 1);
+    ptr.extend(0..=ne as SparseIndex);
+    ptr.extend(row_at[1..].iter().map(|&r| r as SparseIndex));
+    let mut rows = Vec::with_capacity(nblocks);
+    let mut values = Vec::with_capacity(nblocks + 1);
+    values.push(0);
+    let mut at = 0;
+    for e in 0..ne {
+        at += width(e) * width(e);
+        rows.push(e as SparseIndex);
+        values.push(at as SparseIndex);
+    }
+    let row_cuts: Vec<usize> = group_cuts.iter().map(|&g| row_at[g]).collect();
+    type Out<'a> = &'a mut [core::mem::MaybeUninit<SparseIndex>];
+    let mut tasks: Vec<(Out<'_>, Out<'_>)> = crate::cut_slices(&mut rows.spare_capacity_mut()[..nblocks - ne], &row_cuts)
+        .into_iter()
+        .zip(crate::cut_slices(&mut values.spare_capacity_mut()[..nblocks - ne], &row_cuts))
+        .collect();
+    crate::pool::run_over(&mut tasks, |p, (rows, values)| {
+        let mut out = rows.iter_mut().zip(values.iter_mut());
+        for g in group_cuts[p]..group_cuts[p + 1] {
+            let (col, mut at) = (ne + g, value_at[g]);
+            for row in rows_of(g).iter().map(|&e| e as usize).chain([col]) {
+                at += width(row) * width(col);
+                let (r, v) = out.next().expect("a place for every block of the range");
+                r.write(row as SparseIndex);
+                v.write(at as SparseIndex);
+            }
+            debug_assert_eq!(at, value_at[g + 1]);
+        }
+        assert!(out.next().is_none(), "a block for every place of the range");
+    });
+    // SAFETY: the tasks wrote every place of their ranges, which cover all.
+    unsafe {
+        rows.set_len(nblocks);
+        values.set_len(nblocks + 1);
     }
     drop(neighbors);
     let pattern = Pattern::new_built(cuts.clone(), cuts, ptr, rows, values);
@@ -564,11 +638,24 @@ fn grouped(
     ))
 }
 
-fn push_offset(values: &mut Vec<SparseIndex>, rows: SparseIndex, cols: SparseIndex) -> Option<()> {
-    let end = values.last()?.checked_add(rows.checked_mul(cols)?)?;
-    ValueIndex::try_from(end).ok()?;
-    values.push(end);
-    Some(())
+/// What a range of keys holds for [`grouped`].
+#[derive(Default)]
+struct Seen {
+    diag: usize,
+    /// Edges between two members of one group.
+    internal: usize,
+    /// Per kept member its couplings to eliminated blocks in the range,
+    /// then the place of the range's next one.
+    at: Vec<usize>,
+    /// The first rule a key of the range breaks.
+    broken: Option<Status>,
+}
+
+/// `n` as an index of the grouped pattern and an offset into its values.
+fn index_of(n: usize) -> Result<SparseIndex, Status> {
+    let i = SparseIndex::try_from(n).map_err(|_| Status::IndexOverflow)?;
+    ValueIndex::try_from(i).map_err(|_| Status::IndexOverflow)?;
+    Ok(i)
 }
 
 #[cfg(test)]
@@ -856,11 +943,81 @@ mod tests {
     }
 
     #[test]
-    fn tile_offsets_never_wrap() {
-        let mut offsets = vec![0, u32::MAX - 3];
-        assert!(push_offset(&mut offsets, 2, 2).is_none());
-        assert!(push_offset(&mut offsets, 65536, 65536).is_none());
-        assert_eq!(push_offset(&mut offsets, 3, 1), Some(()));
-        assert_eq!(offsets.last(), Some(&u32::MAX));
+    fn an_index_past_the_types_range_is_refused() {
+        assert_eq!(index_of(u32::MAX as usize), Ok(u32::MAX));
+        assert_eq!(index_of(u32::MAX as usize + 1), Err(Status::IndexOverflow));
+        assert_eq!(index_of(usize::MAX), Err(Status::IndexOverflow));
+    }
+
+    /// Points on both sides of 40 cameras of two blocks each, every camera
+    /// seeing a stretch of them: the pattern and layout of one range on 2
+    /// to 9, and the first broken rule, wherever in the keys it is.
+    #[test]
+    fn grouping_by_ranges_is_the_grouping_of_one() {
+        let (points, cameras) = (300, 40);
+        // blocks: points 0..100, camera halves 100..180, points 180..380
+        let point = |p: usize| if p < 100 { p } else { p + 2 * cameras };
+        let half = |c: usize, h: usize| 100 + 2 * c + h;
+        let n = points + 2 * cameras;
+        let eliminated: Vec<usize> = (0..points).map(point).collect();
+        let mut part = vec![0u32];
+        for b in 0..n {
+            let width = if eliminated.binary_search(&b).is_ok() { 1 + b % 3 } else { 4 + b % 2 * 2 };
+            part.push(part[b] + width as u32);
+        }
+        let key = |a: usize, b: usize| (a.max(b) as u64) << 32 | a.min(b) as u64;
+        let mut keys: Vec<u64> = (0..n).map(|b| key(b, b)).collect();
+        for c in 0..cameras {
+            keys.push(key(half(c, 0), half(c, 1)));
+            for p in (0..points).filter(|p| (p + 7 * c) % 40 < 5 + c % 11) {
+                keys.extend([key(point(p), half(c, 0)), key(point(p), half(c, 1))]);
+            }
+        }
+        keys.sort_unstable();
+        let links: Vec<(usize, usize)> = (0..cameras).map(|c| (half(c, 0), half(c, 1))).collect();
+        let groups = Groups::new(n, &eliminated, &links).unwrap();
+        let run = |keys: &[u64], parts: usize| {
+            grouped(&part, &eliminated, &groups, keys, parts).map(|(h, l)| (h, l.to_solver, l.to_public, l.groups, l.pairs))
+        };
+        let same = |keys: &[u64]| {
+            let one = run(keys, 1);
+            for parts in 2..10 {
+                match (&one, run(keys, parts)) {
+                    (Ok(a), Ok(b)) => {
+                        assert_eq!(a.0.parts(), b.0.parts(), "{parts} ranges");
+                        assert_eq!((&a.1, &a.2, a.3, &a.4), (&b.1, &b.2, b.3, &b.4), "{parts} ranges");
+                    }
+                    (Err(a), Err(b)) => assert_eq!(*a, b, "{parts} ranges"),
+                    (a, b) => panic!("{parts} ranges: {:?} against {:?}", a.as_ref().err(), b.err()),
+                }
+            }
+            one.err()
+        };
+        assert_eq!(same(&keys), None);
+        let (h, ..) = run(&keys, 4).unwrap();
+        assert_eq!((h.nblk_cols(), h.parts().3.len()), (points + cameras, (keys.len() - cameras - 2 * cameras - points) / 2 + points + cameras));
+        let with = |extra: u64| {
+            let mut all = keys.clone();
+            all.push(extra);
+            all.sort_unstable();
+            all
+        };
+        let without = |gone: u64| keys.iter().copied().filter(|&k| k != gone).collect::<Vec<_>>();
+        assert_eq!(same(&with(key(half(0, 0), half(cameras - 1, 1)))), Some(Status::ExtraEdge));
+        assert_eq!(same(&with(key(point(1), point(points - 1)))), Some(Status::InvalidStructure));
+        assert_eq!(same(&without(key(n - 1, n - 1))), Some(Status::InvalidStructure));
+        assert_eq!(same(&without(key(half(39, 0), half(39, 1)))), Some(Status::MissingEdge));
+        let last = *keys.iter().rev().find(|&&k| k as u32 as usize == half(39, 1)).unwrap();
+        assert_eq!(same(&without(last)), Some(Status::DifferentNeighbors));
+        let blind: Vec<u64> = keys
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let (a, b) = (k as u32 as usize, (k >> 32) as usize);
+                let of = |x: usize| x == half(20, 0) || x == half(20, 1);
+                of(a) == of(b)
+            })
+            .collect();
+        assert_eq!(same(&blind), Some(Status::NoNeighbors));
     }
 }

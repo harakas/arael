@@ -1236,7 +1236,7 @@ fn block_tables<I: Index>(row_part: &[I], col_part: &[I], threads: usize) -> Blo
 const CELLS_MIN: usize = 64 * 1024;
 
 /// The ranges `n` cells are cut into on up to `threads` threads.
-fn cell_parts(n: usize, threads: usize) -> usize {
+pub(crate) fn cell_parts(n: usize, threads: usize) -> usize {
     threads.min(n / CELLS_MIN).max(1)
 }
 
