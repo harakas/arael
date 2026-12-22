@@ -241,7 +241,7 @@ where
     }
 
     fn serialize_size(&self) -> u32 {
-        if self.optimize { Model::serialize_size(&self.d) } else { 0 }
+        if self.optimize { Self::PARAM_COUNT } else { 0 }
     }
     // The tangent delta is the slot; it folds into the entity's span.
     fn fold_param_span(&self, min: &mut u32, count: &mut u32) {

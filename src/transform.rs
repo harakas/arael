@@ -322,6 +322,11 @@ where
     }
 }
 
+// The step parameters can still hold the previous serialization's flags.
+fn pose_size(optimize_rotation: bool, optimize_translation: bool) -> u32 {
+    3 * (optimize_rotation as u32 + optimize_translation as u32)
+}
+
 // The hand-written twin of what a `#[arael(component)]` expansion emits:
 // lifecycle hooks around the param recursion, and the advance shuttle
 // (pull the accepted step, re-center, push the reset values back).
@@ -358,7 +363,7 @@ where
     }
 
     fn serialize_size(&self) -> u32 {
-        Model::serialize_size(&self.w) + Model::serialize_size(&self.d)
+        pose_size(self.optimize_rotation, self.optimize_translation)
     }
     // Both halves of the step fold into the entity's span; either may be
     // frozen on its own, and then only the live one counts.
@@ -936,9 +941,7 @@ where
     }
 
     fn serialize_size(&self) -> u32 {
-        Model::serialize_size(&self.w)
-            + Model::serialize_size(&self.d)
-            + Model::serialize_size(&self.log_s)
+        pose_size(self.optimize_rotation, self.optimize_translation) + self.optimize_scale as u32
     }
     // All three slots fold into the entity's span; any of them may be
     // frozen on its own, and then only the live ones count.

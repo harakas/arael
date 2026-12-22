@@ -245,8 +245,8 @@ pub trait Model {
 
     /// Scalar count of the type's parameters: the dimension of its blocks.
     const PARAM_COUNT: u32 = 0;
-    /// Scalars this instance serializes: its parameters with `optimize`
-    /// set, sub-models included.
+    /// Number of scalars [`serialize_params`](Self::serialize_params) would
+    /// append with the current optimization flags, including sub-models.
     fn serialize_size(&self) -> u32 { 0 }
     /// Append the parameter names under `base`, one per scalar, in
     /// serialization order.

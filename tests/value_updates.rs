@@ -117,6 +117,49 @@ struct Motion {
     hb: SelfBlock<Motion>,
 }
 
+#[track_caller]
+fn check_size(m: &mut impl Model, expected: u32) {
+    let before = m.serialize_size();
+    let mut params = vec![0.0f64];
+    m.serialize_params(&mut params);
+    assert_eq!(params.len() - 1, expected as usize);
+    assert_eq!(before, expected);
+    assert_eq!(m.serialize_size(), expected);
+}
+
+#[test]
+fn serialize_size_tracks_pose_flags_before_serialization() {
+    let mut pose = TransformParam::fixed(vect3d::default(), quaternd::identity());
+    check_size(&mut pose, 0);
+    for (rotation, translation, size) in [(true, false, 3), (true, true, 6), (false, true, 3), (false, false, 0)] {
+        pose.optimize_rotation = rotation;
+        pose.optimize_translation = translation;
+        check_size(&mut pose, size);
+    }
+}
+
+#[test]
+fn serialize_size_tracks_scale_independently_of_pose_flags() {
+    let mut sim = ScaledTransformParam::<f32>::default();
+    for (rotation, translation, size) in [(false, false, 0), (true, false, 3), (false, true, 3), (true, true, 6)] {
+        sim.optimize_rotation = rotation;
+        sim.optimize_translation = translation;
+        sim.optimize_scale = false;
+        check_size(&mut sim, size);
+        sim.optimize_scale = true;
+        check_size(&mut sim, size + 1);
+    }
+}
+
+#[test]
+fn serialize_size_counts_a_reenabled_direction() {
+    let mut dir = UnitVecParam::<f64>::default();
+    dir.optimize = false;
+    check_size(&mut dir, 0);
+    dir.optimize = true;
+    check_size(&mut dir, 2);
+}
+
 #[test]
 fn value_sweeps_preserve_scale_and_partial_freezes() {
     let point = vect3d::new(0.4, -0.5, 0.6);
@@ -136,8 +179,10 @@ fn value_sweeps_preserve_scale_and_partial_freezes() {
         m.sim.optimize_translation = translation;
         m.sim.optimize_scale = rotation;
         m.dir.optimize = translation;
+        let size = m.serialize_size();
         let mut x = Vec::new();
         m.serialize(&mut x);
+        assert_eq!(size as usize, x.len());
         take_device_check(&mut m, &x);
         for v in &mut x { *v += 0.1; }
         m.pose.rotation_matrix_dw[0][0][0] = f64::NAN;
