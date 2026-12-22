@@ -271,7 +271,7 @@ impl SchurGrouping {
             }
             Err(reason) => {
                 report.status = reason;
-                (Pattern::from_sorted_keys(part.clone(), part, &keys), None, report)
+                (Pattern::from_sorted_keys(part.clone(), part, &keys, threads), None, report)
             }
         }
     }

@@ -297,8 +297,9 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
     /// [`covering`](Self::covering) on up to `threads` threads of the
     /// worker pool ([`crate::pool`]), each taking at least [`COVER_MIN`]
     /// coordinates: the cells' keys are formed by ranges of coordinates and
-    /// sorted by [`sort_keys_threaded`](crate::sort_keys_threaded). The
-    /// structure is the one `covering` builds.
+    /// sorted by [`sort_keys_threaded`](crate::sort_keys_threaded), and the
+    /// blocks are built by ranges of cells. The structure is the one
+    /// `covering` builds.
     pub fn covering_threaded(
         row_part: Vec<I>,
         col_part: Vec<I>,
@@ -307,7 +308,7 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         threads: usize,
     ) -> Self {
         let keys = Self::sorted_cell_keys(&row_part, &col_part, n_coords, coord, threads);
-        Self::from_sorted_keys(row_part, col_part, &keys)
+        Self::from_sorted_keys(row_part, col_part, &keys, threads)
     }
 
     /// Unique block cells, in column order. A Schur layout can inspect
@@ -320,16 +321,17 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         threads: usize,
     ) -> Vec<u64> {
         let parts = threads.min(n_coords / COVER_MIN).max(1);
-        let tables = block_tables(row_part, col_part);
+        let threads = if parts == 1 { 1 } else { threads };
+        let tables = block_tables(row_part, col_part, threads);
         let mut keys = if parts == 1 {
             cell_keys(0..n_coords, &coord, &tables)
         } else {
             Self::parallel_keys(n_coords, &coord, &tables, parts)
         };
         drop(tables);
-        crate::sort_keys_threaded(&mut keys, 0..64, if parts == 1 { 1 } else { threads });
-        keys.dedup();
-        keys
+        crate::sort_keys_threaded(&mut keys, 0..64, threads);
+        let parts = cell_parts(keys.len(), threads);
+        dedup_sorted(keys, parts)
     }
 
     fn parallel_keys(
@@ -375,49 +377,103 @@ impl<I: Index> SymbolicSparseBlockColMat<I> {
         n_coords: usize,
         coord: &impl Fn(usize) -> (usize, usize),
     ) -> (Self, Vec<u64>, BlockTables) {
-        let tables = block_tables(&row_part, &col_part);
+        let tables = block_tables(&row_part, &col_part, 1);
         let mut cells = cell_keys(0..n_coords, coord, &tables);
         crate::sort_keys_threaded(&mut cells, 0..64, 1);
         cells.dedup();
-        let this = Self::from_sorted_keys(row_part, col_part, &cells);
+        let this = Self::from_sorted_keys(row_part, col_part, &cells, 1);
         (this, cells, tables)
     }
 
-    /// Build from the unique cells in block storage order.
-    pub(crate) fn from_sorted_keys(row_part: Vec<I>, col_part: Vec<I>, cells: &[u64]) -> Self {
-        let nblk_cols = col_part.len() - 1;
-        let nblocks = cells.len();
-        let mut blk_col_ptr = Vec::with_capacity(nblk_cols + 1);
-        let mut blk_row_idx = Vec::with_capacity(nblocks);
-        let mut val_ptr = Vec::with_capacity(nblocks + 1);
+    /// Build from the unique cells in block storage order, on up to
+    /// `threads` threads of the worker pool, each taking at least
+    /// [`CELLS_MIN`] cells.
+    pub(crate) fn from_sorted_keys(row_part: Vec<I>, col_part: Vec<I>, cells: &[u64], threads: usize) -> Self {
+        Self::from_sorted_keys_in(row_part, col_part, cells, cell_parts(cells.len(), threads))
+    }
+
+    /// [`from_sorted_keys`](Self::from_sorted_keys) by `parts` ranges of
+    /// cells, a thread each.
+    fn from_sorted_keys_in(row_part: Vec<I>, col_part: Vec<I>, cells: &[u64], parts: usize) -> Self {
+        let (nblk_cols, nblocks) = (col_part.len() - 1, cells.len());
+        let step = nblocks.div_ceil(parts);
+        let cuts: Vec<usize> = (0..=parts).map(|p| (p * step).min(nblocks)).collect();
+        let values = |cell: u64| {
+            let (bc, br) = ((cell >> 32) as usize, cell as u32 as usize);
+            (row_part[br + 1].zx() - row_part[br].zx()) * (col_part[bc + 1].zx() - col_part[bc].zx())
+        };
+        // each range's first value; one range starts at 0 and counts none
+        let mut first = vec![0usize; parts];
+        if parts > 1 {
+            crate::pool::run_over(&mut first, |p, n| *n = cells[cuts[p]..cuts[p + 1]].iter().map(|&c| values(c)).sum());
+            let mut at = 0;
+            for n in &mut first {
+                at += core::mem::replace(n, at);
+            }
+        }
+        // a range sets the starts of the columns after the last one of the
+        // cells before it, up to its own last; the columns after the last
+        // cell start at the end
+        let mut col_cuts = vec![1usize; parts + 1];
+        for p in 0..parts {
+            col_cuts[p + 1] = if cuts[p + 1] == 0 { 1 } else { (cells[cuts[p + 1] - 1] >> 32) as usize + 1 };
+        }
+
+        let mut blk_col_ptr: Vec<I> = Vec::with_capacity(nblk_cols + 1);
+        let mut blk_row_idx: Vec<I> = Vec::with_capacity(nblocks);
+        let mut val_ptr: Vec<I> = Vec::with_capacity(nblocks + 1);
         blk_col_ptr.push(I::truncate(0));
         val_ptr.push(I::truncate(0));
-        let mut val_total = 0usize;
-        let mut col = 0usize;
-        for &cell in cells {
-            let (bc, br) = ((cell >> 32) as usize, cell as u32 as usize);
-            while col < bc {
-                blk_col_ptr.push(I::truncate(blk_row_idx.len()));
-                col += 1;
-            }
-            blk_row_idx.push(I::truncate(br));
-            let row_w = row_part[br + 1].zx() - row_part[br].zx();
-            let col_w = col_part[bc + 1].zx() - col_part[bc].zx();
-            val_total += row_w * col_w;
-            // `I::truncate` wraps silently, so the one count everything else
-            // is derived from is checked here: every offset the structure and
-            // the Schur analysis keep is bounded by it.
-            assert!(
-                val_total <= I::MAX.zx(),
-                "matrix holds {} values; the index type addresses at most {}",
-                val_total,
-                I::MAX.zx(),
-            );
-            val_ptr.push(I::truncate(val_total));
+        /// A range's cells, the value it is at, and its slices of the three
+        /// arrays.
+        struct Part<'a, I> {
+            cells: &'a [u64],
+            at: usize,
+            starts: &'a mut [core::mem::MaybeUninit<I>],
+            rows: &'a mut [core::mem::MaybeUninit<I>],
+            ends: &'a mut [core::mem::MaybeUninit<I>],
         }
-        while col < nblk_cols {
-            blk_col_ptr.push(I::truncate(blk_row_idx.len()));
-            col += 1;
+        let (starts, tail) = blk_col_ptr.spare_capacity_mut()[..nblk_cols].split_at_mut(col_cuts[parts] - 1);
+        let mut tasks: Vec<Part<'_, I>> = crate::cut_slices(starts, &col_cuts)
+            .into_iter()
+            .zip(crate::cut_slices(&mut blk_row_idx.spare_capacity_mut()[..nblocks], &cuts))
+            .zip(crate::cut_slices(&mut val_ptr.spare_capacity_mut()[..nblocks], &cuts))
+            .enumerate()
+            .map(|(p, ((starts, rows), ends))| Part { cells: &cells[cuts[p]..cuts[p + 1]], at: first[p], starts, rows, ends })
+            .collect();
+        crate::pool::run_over(&mut tasks, |p, t| {
+            let mut col = 0;
+            for (k, &cell) in t.cells.iter().enumerate() {
+                let upto = (cell >> 32) as usize + 1 - col_cuts[p];
+                while col < upto {
+                    t.starts[col].write(I::truncate(cuts[p] + k));
+                    col += 1;
+                }
+                t.rows[k].write(I::truncate(cell as u32 as usize));
+                t.at += values(cell);
+                t.ends[k].write(I::truncate(t.at));
+            }
+            debug_assert_eq!(col, t.starts.len());
+        });
+        // `I::truncate` wraps silently, so the one count everything else is
+        // derived from is checked here: every offset the structure and the
+        // Schur analysis keep is bounded by it.
+        let val_total = tasks[parts - 1].at;
+        assert!(
+            val_total <= I::MAX.zx(),
+            "matrix holds {} values; the index type addresses at most {}",
+            val_total,
+            I::MAX.zx(),
+        );
+        drop(tasks);
+        for s in tail {
+            s.write(I::truncate(nblocks));
+        }
+        // the tasks and the tail wrote every one of them
+        unsafe {
+            blk_col_ptr.set_len(nblk_cols + 1);
+            blk_row_idx.set_len(nblocks);
+            val_ptr.set_len(nblocks + 1);
         }
 
         Self::new_built(
@@ -1142,23 +1198,92 @@ impl BlockTables {
     }
 }
 
-/// [`BlockTables`] of the partitions `row_part` and `col_part`.
-fn block_tables<I: Index>(row_part: &[I], col_part: &[I]) -> BlockTables {
+/// [`BlockTables`] of the partitions `row_part` and `col_part`, on up to
+/// `threads` threads, each taking at least [`CELLS_MIN`] blocks.
+fn block_tables<I: Index>(row_part: &[I], col_part: &[I], threads: usize) -> BlockTables {
     // the partitions are the caller's; the rest is built to hold
     // new_checked's rules
     monotone_from_zero(row_part);
-    monotone_from_zero(col_part);
+    let same = row_part == col_part;
+    if !same {
+        monotone_from_zero(col_part);
+    }
     let of = |part: &[I]| {
         let nblk = part.len() - 1;
-        let mut of = vec![0u32; part[nblk].zx()];
-        for b in 0..nblk {
-            for i in part[b].zx()..part[b + 1].zx() {
-                of[i] = b as u32;
+        let parts = cell_parts(nblk, threads);
+        let step = nblk.div_ceil(parts);
+        let blocks = |p: usize| (p * step).min(nblk)..((p + 1) * step).min(nblk);
+        let cuts: Vec<usize> = (0..=parts).map(|p| part[(p * step).min(nblk)].zx()).collect();
+        let n = cuts[parts];
+        let mut of: Vec<u32> = Vec::with_capacity(n);
+        let mut tasks = crate::cut_slices(&mut of.spare_capacity_mut()[..n], &cuts);
+        crate::pool::run_over(&mut tasks, |p, of| {
+            for b in blocks(p) {
+                for s in &mut of[part[b].zx() - cuts[p]..part[b + 1].zx() - cuts[p]] {
+                    s.write(b as u32);
+                }
             }
-        }
+        });
+        // the partition's blocks cover 0..n
+        unsafe { of.set_len(n) };
         of
     };
-    BlockTables { row: of(row_part), col: (row_part != col_part).then(|| of(col_part)) }
+    BlockTables { row: of(row_part), col: (!same).then(|| of(col_part)) }
+}
+
+/// Block cells (and blocks of a partition) a thread takes at least when
+/// a structure is built.
+const CELLS_MIN: usize = 64 * 1024;
+
+/// The ranges `n` cells are cut into on up to `threads` threads.
+fn cell_parts(n: usize, threads: usize) -> usize {
+    threads.min(n / CELLS_MIN).max(1)
+}
+
+/// `Vec::dedup` of the sorted `keys` by `parts` ranges, a thread each. A
+/// key belongs to the range its first copy is in.
+fn dedup_sorted(mut keys: Vec<u64>, parts: usize) -> Vec<u64> {
+    if parts == 1 {
+        keys.dedup();
+        return keys;
+    }
+    let step = keys.len().div_ceil(parts);
+    let cut = |p: usize| (p * step).min(keys.len());
+    // the range's keys, and the key before it
+    let range = |p: usize| (&keys[cut(p)..cut(p + 1)], cut(p).checked_sub(1).map(|k| keys[k]));
+    let mut counts = vec![0usize; parts];
+    crate::pool::run_over(&mut counts, |p, n| {
+        let (keys, mut last) = range(p);
+        for &k in keys {
+            *n += (last != Some(k)) as usize;
+            last = Some(k);
+        }
+    });
+    let mut cuts = vec![0usize; parts + 1];
+    for p in 0..parts {
+        cuts[p + 1] = cuts[p] + counts[p];
+    }
+    let total = cuts[parts];
+    if total == keys.len() {
+        return keys;
+    }
+    let mut unique: Vec<u64> = Vec::with_capacity(total);
+    let mut tasks = crate::cut_slices(&mut unique.spare_capacity_mut()[..total], &cuts);
+    crate::pool::run_over(&mut tasks, |p, out| {
+        let (keys, mut last) = range(p);
+        let mut at = 0;
+        for &k in keys {
+            if last != Some(k) {
+                out[at].write(k);
+                at += 1;
+                last = Some(k);
+            }
+        }
+        assert_eq!(at, out.len());
+    });
+    // the tasks wrote every one of the first `total` keys
+    unsafe { unique.set_len(total) };
+    unique
 }
 
 /// The cells the coordinates `range` touch, as (block column, block row)
@@ -1226,6 +1351,81 @@ mod tests {
             let many = SymbolicSparseBlockColMat::covering_threaded(part.clone(), part.clone(), coords.len(), |k| coords[k], threads);
             let parts = |s: &SymbolicSparseBlockColMat<usize>| (s.row_part.clone(), s.col_part.clone(), s.blk_col_ptr.clone(), s.blk_row_idx.clone(), s.val_ptr.clone());
             assert_eq!(parts(&many), parts(&one), "{threads} threads");
+        }
+    }
+
+    /// By ranges of cells the structure is the one built in one range:
+    /// columns without a cell at the start, at the ranges' cuts and at the
+    /// end, blocks of no width (which have no cell), and more ranges than
+    /// cells.
+    #[test]
+    fn a_structure_built_by_ranges_of_cells_is_the_one_built_in_one() {
+        let part = |n: usize, w: usize| (0..=n).scan(0, |at, b| Some(core::mem::replace(at, *at + (b * 7 + w) % 4))).collect::<Vec<usize>>();
+        let (rows, cols) = (part(40, 1), part(90, 2));
+        let wide = |part: &[usize], b: u64| part[b as usize + 1] > part[b as usize];
+        let mut cells: Vec<u64> = Vec::new();
+        for c in (3..80u64).filter(|&c| wide(&cols, c) && !(30..44).contains(&c)) {
+            cells.extend((0..40u64).filter(|&r| wide(&rows, r) && (r * 3 + c) % 7 == 0).map(|r| c << 32 | r));
+        }
+        assert!(cells.len() > 200, "cells: {}", cells.len());
+        for n in [0, 1, 2, 7, cells.len()] {
+            let of = |parts: usize| {
+                let s = SymbolicSparseBlockColMat::from_sorted_keys_in(rows.clone(), cols.clone(), &cells[..n], parts);
+                (s.blk_col_ptr.clone(), s.blk_row_idx.clone(), s.val_ptr.clone())
+            };
+            let (starts, blk_rows, ends) = of(1);
+            assert_eq!((starts.len(), blk_rows.len(), ends.len()), (91, n, n + 1));
+            for (k, &cell) in cells[..n].iter().enumerate() {
+                let (c, r) = ((cell >> 32) as usize, cell as u32 as usize);
+                assert!((starts[c]..starts[c + 1]).contains(&k) && blk_rows[k] == r);
+                assert_eq!(ends[k + 1] - ends[k], (rows[r + 1] - rows[r]) * (cols[c + 1] - cols[c]));
+            }
+            for parts in [2, 3, 8, 64] {
+                assert_eq!(of(parts), (starts.clone(), blk_rows.clone(), ends.clone()), "{n} cells, {parts} ranges");
+            }
+        }
+    }
+
+    /// On threads the scalar-to-block tables are the ones built on one,
+    /// blocks of no width included.
+    #[test]
+    fn block_tables_on_threads_are_the_ones_on_one() {
+        let n = 3 * CELLS_MIN + 5;
+        let part = |w: usize| (0..=n).scan(0, |at, b| Some(core::mem::replace(at, *at + (b + w) % 3))).collect::<Vec<usize>>();
+        let (rows, cols) = (part(0), part(1));
+        for (rows, cols) in [(&rows, &rows), (&rows, &cols)] {
+            let one = block_tables(rows, cols, 1);
+            assert_eq!(one.row().len(), rows[n]);
+            assert!((0..n).all(|b| one.row()[rows[b]..rows[b + 1]].iter().all(|&x| x == b as u32)));
+            assert!((0..n).all(|b| one.col()[cols[b]..cols[b + 1]].iter().all(|&x| x == b as u32)));
+            for threads in [2, 3] {
+                let many = block_tables(rows, cols, threads);
+                assert!(many.row() == one.row() && many.col() == one.col(), "{threads} threads");
+            }
+        }
+    }
+
+    /// The total number of values is checked by ranges as in one.
+    #[test]
+    fn a_structure_of_more_values_than_the_index_addresses_is_refused() {
+        let part: Vec<u32> = vec![0, 1 << 16, 1 << 17];
+        for parts in [1, 2] {
+            let refused = std::panic::catch_unwind(|| SymbolicSparseBlockColMat::from_sorted_keys_in(part.clone(), part.clone(), &[0, 1 << 32], parts));
+            let why = *refused.err().expect("2^33 values").downcast::<String>().unwrap();
+            assert!(why.contains("matrix holds 8589934592 values"), "{why}");
+        }
+    }
+
+    /// By ranges the unique keys are `Vec::dedup`'s: runs over the ranges'
+    /// cuts, one key alone, none repeated, fewer keys than ranges.
+    #[test]
+    fn keys_are_unique_by_ranges_as_in_one() {
+        for keys in [vec![], vec![5], vec![7; 100], (0..100).collect(), (0..1000).map(|k| k / 9).collect(), (0..1000u64).map(|k| k.isqrt()).collect::<Vec<u64>>()] {
+            let mut want = keys.clone();
+            want.dedup();
+            for parts in [1, 2, 3, 8, 64] {
+                assert_eq!(dedup_sorted(keys.clone(), parts), want, "{} keys, {parts} ranges", keys.len());
+            }
         }
     }
 
