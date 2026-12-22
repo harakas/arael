@@ -7738,7 +7738,8 @@ fn a_warm_solve_of_a_large_nested_model_reads_its_changed_values() {
 /// A sighting moved from the first mark to the last without `invalidate()`,
 /// every guard true, leaves the model's counts and kept blocks as they were,
 /// and the warm solve still panics: each part of the values walk holds what
-/// the structure walk found there.
+/// the structure walk found there. Only a walk on threads has parts.
+#[cfg(feature = "threads")]
 #[test]
 #[should_panic(expected = "it changed without LmSession::invalidate()")]
 fn a_sighting_moved_between_marks_in_a_warm_session_panics() {
