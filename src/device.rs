@@ -1205,6 +1205,23 @@ impl Layout {
         Ok(())
     }
 
+    /// The columns [`groups`] writes, in layout order: per constraint, per
+    /// side and then per pair, where each slot's instances start and the
+    /// instances.
+    fn group_columns<'a>(&self, image: &'a mut [u8]) -> Vec<&'a mut [u32]> {
+        let (mut rest, mut at) = (image, 0);
+        let mut out = Vec::new();
+        for (c, &o) in self.columns.iter().zip(&self.offsets) {
+            let kind = c.name.trim_start_matches(|x: char| x == 'C' || x.is_ascii_digit()).trim_end_matches(|x: char| x.is_ascii_digit());
+            if matches!(kind, "_OFF" | "_INST" | "_XOFF" | "_XINST") {
+                let (column, tail) = rest.split_at_mut(o - at).1.split_at_mut(4 * c.len);
+                out.push(arael_gpu::bytemuck::cast_slice_mut(column));
+                (rest, at) = (tail, o + 4 * c.len);
+            }
+        }
+        out
+    }
+
     /// The `#define`s of the table's size and slots, for the kernels.
     fn defines(&self) -> String {
         let slots: String = self.columns.iter().enumerate().map(|(k, c)| format!("#define ARAEL_COL_{} {k}\n", c.name)).collect();
@@ -1539,7 +1556,8 @@ pub enum Staging {
 /// The image's host memory of a [`Staging`] kind.
 enum HostBuf<H> {
     Pinned(H),
-    Pageable(Vec<u8>),
+    /// In words of 8 bytes, for the alignment of every column, and its bytes.
+    Pageable(Vec<u64>, usize),
 }
 
 impl<H> HostBuf<H> {
@@ -1547,7 +1565,7 @@ impl<H> HostBuf<H> {
     fn new<D: Device<Host = H>>(dev: &D, staging: Staging, bytes: usize) -> Result<Self, GpuError> {
         Ok(match staging {
             Staging::Pinned => HostBuf::Pinned(dev.alloc_host(bytes)?),
-            Staging::Pageable => HostBuf::Pageable(vec![0u8; bytes]),
+            Staging::Pageable => HostBuf::Pageable(vec![0; bytes.div_ceil(8)], bytes),
         })
     }
 
@@ -1555,7 +1573,7 @@ impl<H> HostBuf<H> {
     fn bytes_mut<'a, D: Device<Host = H>>(&'a mut self, dev: &D) -> Result<&'a mut [u8], GpuError> {
         match self {
             HostBuf::Pinned(h) => dev.host_mut(h),
-            HostBuf::Pageable(v) => Ok(v.as_mut_slice()),
+            HostBuf::Pageable(v, bytes) => Ok(&mut arael_gpu::bytemuck::cast_slice_mut(v)[..*bytes]),
         }
     }
 
@@ -1563,7 +1581,7 @@ impl<H> HostBuf<H> {
     fn upload<D: Device<Host = H>>(&self, dev: &D, dst: &mut D::Block, offset: usize, len: usize) -> Result<(), GpuError> {
         match self {
             HostBuf::Pinned(h) => dev.write_from_host(dst, offset, h, 0..len),
-            HostBuf::Pageable(v) => dev.write(dst, offset, &v[..len]),
+            HostBuf::Pageable(v, _) => dev.write(dst, offset, &arael_gpu::bytemuck::cast_slice(v)[..len]),
         }
     }
 }
@@ -1715,24 +1733,267 @@ fn all_tile_owners(t: &Tiles, nblocks: usize, par: (usize, usize)) -> Vec<Vec<u3
 /// [`Tiles::cross_block`] of a slot without a tile.
 const NO_BLOCK: u32 = u32::MAX;
 
-/// The instances, numbered in order, grouped by the slot each refers to:
-/// `(ptr, inst)` with slot `s`'s instances at `inst[ptr[s]..ptr[s + 1]]`,
-/// ascending.
-fn by_slot(of: impl Iterator<Item = u32> + Clone, slots: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut ptr = vec![0u32; slots + 1];
-    for s in of.clone() {
-        ptr[s as usize + 1] += 1;
+/// The slot each instance of a constraint refers to by one word of its row,
+/// or, through `owners`, by the owner of that slot's tile.
+#[derive(Clone, Copy)]
+struct SlotOf<'a> {
+    rows: &'a [u32],
+    /// The words of a row, and the one read.
+    width: usize,
+    word: usize,
+    owners: Option<&'a [u32]>,
+}
+
+impl SlotOf<'_> {
+    fn instances(&self) -> usize {
+        self.rows.len() / self.width
     }
+
+    /// `f(o, slot)` for the instances `o` of `range`, in order.
+    #[inline(always)]
+    fn each(&self, range: core::ops::Range<usize>, mut f: impl FnMut(usize, usize)) {
+        let rows = self.rows[range.start * self.width..range.end * self.width].chunks_exact(self.width);
+        match self.owners {
+            None => rows.zip(range).for_each(|(row, o)| f(o, row[self.word] as usize)),
+            Some(owners) => rows.zip(range).for_each(|(row, o)| f(o, owners[row[self.word] as usize] as usize)),
+        }
+    }
+}
+
+/// The instances, numbered in order, grouped by the slot each refers to
+/// (`of`): slot `s`'s instances at `inst[ptr[s]..ptr[s + 1]]`, ascending.
+/// `ptr` takes a place more than there are slots.
+fn by_slot(of: SlotOf<'_>, ptr: &mut [u32], inst: &mut [u32]) {
+    let slots = ptr.len() - 1;
+    ptr.fill(0);
+    of.each(0..inst.len(), |_, s| ptr[s + 1] += 1);
     for s in 0..slots {
         ptr[s + 1] += ptr[s];
     }
-    let mut fill = ptr.clone();
-    let mut inst = vec![0u32; ptr[slots] as usize];
-    for (o, s) in of.enumerate() {
-        inst[fill[s as usize] as usize] = o as u32;
-        fill[s as usize] += 1;
+    // ptr[s] is where slot s's next instance goes, at the end where slot
+    // s + 1 starts
+    of.each(0..inst.len(), |o, s| {
+        inst[ptr[s] as usize] = o as u32;
+        ptr[s] += 1;
+    });
+    ptr.copy_within(0..slots, 1);
+    ptr[0] = 0;
+}
+
+/// One grouping of a constraint's instances ([`by_slot`]) and where it goes.
+struct Pass<'a> {
+    of: SlotOf<'a>,
+    ptr: &'a mut [u32],
+    inst: &'a mut [u32],
+}
+
+/// The slots a thread of [`by_slots_on`] counts one by one; of more slots it
+/// makes [`BUCKETS`] ranges first.
+const DIRECT_SLOTS: usize = 1 << 15;
+/// The slot ranges, at most: few enough that a thread's writes to all of
+/// them stay in its cache, and that the places of one range's slots do.
+const BUCKETS: usize = 256;
+
+/// [`by_slot`] of every pass of `passes`, all of one constraint's rows, on
+/// `threads` threads of the worker pool. `work` is scratch space, kept for
+/// the next call.
+///
+/// The rows are read twice, a block at a time for all the passes, each
+/// thread its own range. The first time counts the instances per bucket,
+/// which gives each thread its own places in every bucket, in instance
+/// order. The second writes them there. With few slots a bucket is a slot,
+/// and that is all. With many a bucket is a range of slots: its instances go
+/// to `work` with their slots, and one thread then groups them by slot. A
+/// pass whose instances name their slots in ascending order needs neither:
+/// `inst` counts up, and a slot starts where its first instance is.
+fn by_slots_on(threads: usize, passes: &mut [Pass<'_>], work: &mut Vec<u64>) {
+    use arael_faer::pool::{run_over, SharedMut};
+    /// What a thread knows of a pass: its places' next per bucket (first
+    /// its counts), and whether its slots ascend, from which to which.
+    struct Mine {
+        at: Vec<u32>,
+        ascend: bool,
+        first: usize,
+        last: usize,
     }
-    (ptr, inst)
+    /// How a pass is placed.
+    enum Form {
+        Ascending,
+        Direct,
+        /// By way of the places of `work` from here on.
+        Divided(usize),
+    }
+    let Some(n) = passes.first().map(|p| p.inst.len()).filter(|&n| n > 0) else {
+        return passes.iter_mut().for_each(|p| p.ptr.fill(0));
+    };
+    let width = passes[0].of.width;
+    assert!(passes.iter().all(|p| p.inst.len() == n && p.of.instances() == n && p.of.width == width), "the passes of one constraint");
+    // per pass the shift from a slot to its bucket, the least that leaves
+    // few enough, and the buckets
+    let split: Vec<(u32, usize)> = passes
+        .iter()
+        .map(|p| {
+            let slots = p.ptr.len() - 1;
+            let shift = if slots <= DIRECT_SLOTS { 0 } else { usize::BITS - ((slots - 1) / BUCKETS).leading_zeros() };
+            (shift, slots.div_ceil(1 << shift))
+        })
+        .collect();
+    let threads = threads.min(n);
+    let bound = |t: usize| (n as u64 * t as u64 / threads as u64) as usize;
+    // 16 KiB of rows at a time
+    let block = (4096 / width).max(1);
+    let blocks = |t: usize| (bound(t)..bound(t + 1)).step_by(block).map(move |o| o..(o + block).min(bound(t + 1)));
+
+    let mut mine: Vec<Vec<Mine>> = (0..threads).map(|_| split.iter().map(|&(_, buckets)| Mine { at: vec![0; buckets], ascend: true, first: usize::MAX, last: 0 }).collect()).collect();
+    let of: Vec<SlotOf<'_>> = passes.iter().map(|p| p.of).collect();
+    run_over(&mut mine, |t, mine| {
+        for range in blocks(t) {
+            for ((of, m), &(shift, _)) in of.iter().zip(mine.iter_mut()).zip(&split) {
+                let (mut last, mut ascend) = (m.last, m.ascend);
+                of.each(range.clone(), |_, s| {
+                    m.at[s >> shift] += 1;
+                    ascend &= last <= s;
+                    if m.first == usize::MAX {
+                        m.first = s;
+                    }
+                    last = s;
+                });
+                (m.last, m.ascend) = (last, ascend);
+            }
+        }
+    });
+
+    // where each bucket starts, and each thread's places in it
+    let mut divided = 0;
+    let mut starts: Vec<Vec<u32>> = Vec::with_capacity(passes.len());
+    let mut forms: Vec<Form> = Vec::with_capacity(passes.len());
+    for (p, (pass, &(shift, buckets))) in passes.iter_mut().zip(&split).enumerate() {
+        let mut from = Vec::with_capacity(buckets + 1);
+        let mut next = 0u32;
+        for b in 0..buckets {
+            from.push(next);
+            for m in &mut mine {
+                next += core::mem::replace(&mut m[p].at[b], next);
+            }
+        }
+        from.push(next);
+        assert_eq!(next as usize, n, "every instance counted");
+        forms.push(if mine.iter().all(|m| m[p].ascend) && mine.windows(2).all(|w| w[0][p].last <= w[1][p].first) {
+            // the slots past the last one named, and the end
+            pass.ptr[mine[threads - 1][p].last + 1..].fill(n as u32);
+            Form::Ascending
+        } else if shift == 0 {
+            pass.ptr.copy_from_slice(&from);
+            Form::Direct
+        } else {
+            *pass.ptr.last_mut().unwrap() = n as u32;
+            divided += 1;
+            Form::Divided((divided - 1) * n)
+        });
+        starts.push(from);
+    }
+    // an ascending range starts the slots after the last of the range before
+    for t in 0..threads {
+        let (before, rest) = mine.split_at_mut(t);
+        for (p, m) in rest[0].iter_mut().enumerate() {
+            m.first = before.last().map_or(0, |b| b[p].last + 1);
+        }
+    }
+
+    work.clear();
+    work.reserve_exact(divided * n);
+    let to: Vec<(SharedMut<u32>, SharedMut<u32>)> = passes.iter_mut().map(|p| (SharedMut(p.ptr.as_mut_ptr()), SharedMut(p.inst.as_mut_ptr()))).collect();
+    let places = SharedMut(work.as_mut_ptr());
+    run_over(&mut mine, |t, mine| {
+        for range in blocks(t) {
+            for (p, (of, m)) in of.iter().zip(mine.iter_mut()).enumerate() {
+                let (ptr, inst) = to[p];
+                match forms[p] {
+                    // SAFETY: the instances of the thread's range, and the
+                    // slots above the last of the range before up to its own
+                    // last: no other thread's, as the slots ascend.
+                    Form::Ascending => of.each(range.clone(), |o, s| unsafe {
+                        *inst.ptr().add(o) = o as u32;
+                        while m.first <= s {
+                            *ptr.ptr().add(m.first) = o as u32;
+                            m.first += 1;
+                        }
+                    }),
+                    // SAFETY: a thread's places of a slot are the ones
+                    // counted for it above, from the same rows: below n, no
+                    // other thread's.
+                    Form::Direct => of.each(range.clone(), |o, s| unsafe {
+                        *inst.ptr().add(m.at[s] as usize) = o as u32;
+                        m.at[s] += 1;
+                    }),
+                    // SAFETY: as above, a thread's places of a bucket, in
+                    // the pass's n places of `work`.
+                    Form::Divided(base) => of.each(range.clone(), |o, s| unsafe {
+                        let at = &mut m.at[s >> split[p].0];
+                        *places.ptr().add(base + *at as usize) = (s as u64) << 32 | o as u64;
+                        *at += 1;
+                    }),
+                }
+            }
+        }
+    });
+    if divided == 0 {
+        return;
+    }
+    // SAFETY: every divided pass wrote its n places, one an instance.
+    unsafe { work.set_len(divided * n) };
+
+    // a divided pass's buckets cut for the threads by their instances, and
+    // with them its slots and places
+    struct Finish<'a> {
+        shift: u32,
+        /// The buckets, and where each starts in `items`.
+        buckets: core::ops::Range<usize>,
+        starts: &'a [u32],
+        items: &'a [u64],
+        ptr: &'a mut [u32],
+        inst: &'a mut [u32],
+    }
+    let mut tasks: Vec<Vec<Finish<'_>>> = (0..threads).map(|_| Vec::with_capacity(divided)).collect();
+    for (p, pass) in passes.iter_mut().enumerate() {
+        let Form::Divided(base) = forms[p] else { continue };
+        let ((shift, buckets), starts, slots) = (split[p], &starts[p][..], pass.ptr.len() - 1);
+        let cuts: Vec<usize> = (0..=threads).map(|t| if t == threads { buckets } else { starts[..buckets].partition_point(|&at| (at as usize) < bound(t)) }).collect();
+        let slot_cuts: Vec<usize> = cuts.iter().map(|&b| (b << shift).min(slots)).collect();
+        let place_cuts: Vec<usize> = cuts.iter().map(|&b| starts[b] as usize).collect();
+        let (ptrs, insts) = (arael_faer::cut_slices(&mut pass.ptr[..slots], &slot_cuts), arael_faer::cut_slices(pass.inst, &place_cuts));
+        for (t, (ptr, inst)) in ptrs.into_iter().zip(insts).enumerate() {
+            tasks[t].push(Finish { shift, buckets: cuts[t]..cuts[t + 1], starts, items: &work[base..base + n], ptr, inst });
+        }
+    }
+    run_over(&mut tasks, |_, tasks| {
+        for Finish { shift, buckets, starts, items, ptr, inst } in tasks {
+            let (s0, p0) = (buckets.start << *shift, starts[buckets.start] as usize);
+            for b in buckets.clone() {
+                let from = starts[b] as usize;
+                let items = &items[from..starts[b + 1] as usize];
+                let first = b << *shift;
+                let end = (first - s0 + (1 << *shift)).min(ptr.len());
+                let ptr = &mut ptr[first - s0..end];
+                ptr.fill(0);
+                for &x in items {
+                    ptr[(x >> 32) as usize - first] += 1;
+                }
+                let mut next = from as u32;
+                for p in ptr.iter_mut() {
+                    next += core::mem::replace(p, next);
+                }
+                for &x in items {
+                    let p = &mut ptr[(x >> 32) as usize - first];
+                    inst[*p as usize - p0] = x as u32;
+                    *p += 1;
+                }
+                // from where each slot ends to where it starts
+                ptr.copy_within(..ptr.len() - 1, 1);
+                ptr[0] = from as u32;
+            }
+        }
+    });
 }
 
 /// The positions in H, the resolver of the solver's pattern.
@@ -2180,49 +2441,67 @@ struct Tiles {
     whole: Vec<bool>,
 }
 
-/// A constraint's instances grouped ([`by_slot`], `(ptr, inst)` each): per
-/// side by its entity slot, per pair by the owner of its cross slot's tile
-/// ([`tile_owners`]), so a tile has one summing thread per entry.
-#[derive(Debug, PartialEq)]
-struct Groups {
-    sides: Vec<(Vec<u32>, Vec<u32>)>,
-    pairs: Vec<(Vec<u32>, Vec<u32>)>,
-}
+/// The instances of a constraint, counted once a pass, from which
+/// [`groups`] runs its passes on all the threads together
+/// ([`by_slots_on`]). Below, a pass finds its places in cache and each has
+/// a thread of its own.
+const SPLIT_PASSES: usize = 1 << 23;
 
-/// Every constraint's [`Groups`], its [`by_slot`] passes on up to
-/// `threads` threads of arael's worker pool, each thread taking at least
-/// `min` instances.
-fn groups(shape: &DeviceShape, st: &DeviceStructure, slots: &[usize], cross_slots: &[usize], owners: &[Vec<u32>], (threads, min): (usize, usize)) -> Vec<Groups> {
-    // a pass per (constraint, side), then per (constraint, pair): word q
-    // of the constraint's instances
-    let passes: Vec<(usize, usize)> = shape.constraints.iter().enumerate().flat_map(|(c, k)| (0..k.sides.len() + k.pairs.len()).map(move |q| (c, q))).collect();
-    let pass = |(c, q): (usize, usize)| {
-        let (k, rows) = (&shape.constraints[c], &st.rows[c]);
-        let of = word(rows, k.words(), q);
-        match q.checked_sub(k.sides.len()) {
-            None => by_slot(of, slots[k.sides[q]]),
-            Some(p) => {
-                let x = k.pairs[p].2;
-                by_slot(of.map(|s| owners[x][s as usize]), cross_slots[x])
-            }
-        }
-    };
-    let instances: usize = st.rows.iter().zip(&shape.constraints).map(|(r, k)| r.len() / k.words()).sum();
-    let tasks = threads.min(instances / min.max(1)).clamp(1, passes.len().max(1));
-    // task t takes the passes t, t + tasks, t + 2 tasks, ...
-    let mut out: Vec<Vec<(Vec<u32>, Vec<u32>)>> = vec![Vec::new(); tasks];
-    let run = |t: usize, out: &mut Vec<(Vec<u32>, Vec<u32>)>| *out = passes.iter().skip(t).step_by(tasks).map(|&j| pass(j)).collect();
-    if let [one] = &mut out[..] {
-        run(0, one);
-    } else {
-        arael_faer::pool::run_over(&mut out, run);
-    }
-    let mut done = (0..passes.len()).map(|j| core::mem::take(&mut out[j % tasks][j / tasks]));
-    shape
+/// Groups every constraint's instances ([`by_slot`]) into the image's
+/// columns: per side by its entity slot (`OFF`, `INST`), per pair by the
+/// owner of its cross slot's tile ([`tile_owners`]; `XOFF`, `XINST`), so a
+/// tile has one summing thread per entry. On up to `threads` threads of
+/// arael's worker pool, each taking at least `min` instances: the passes of
+/// a constraint that hold `split` together on all of them, the others side
+/// by side. Returns the threads' scratch memory.
+fn groups(image: &mut [u8], layout: &Layout, shape: &DeviceShape, st: &DeviceStructure, owners: &[Vec<u32>], (threads, min, split): (usize, usize, usize)) -> Vec<u64> {
+    let mut columns = layout.group_columns(image).into_iter();
+    // per constraint its passes: the sides, then the pairs
+    let mut passes: Vec<Vec<Pass<'_>>> = shape
         .constraints
         .iter()
-        .map(|k| Groups { sides: done.by_ref().take(k.sides.len()).collect(), pairs: done.by_ref().take(k.pairs.len()).collect() })
-        .collect()
+        .zip(&st.rows)
+        .map(|(k, rows)| {
+            let (width, ns) = (k.words(), k.sides.len());
+            let of = |word: usize| SlotOf { rows, width, word, owners: word.checked_sub(ns).map(|p| &owners[k.pairs[p].2][..]) };
+            (0..ns + k.pairs.len()).map(|q| Pass { of: of(q), ptr: columns.next().unwrap(), inst: columns.next().unwrap() }).collect()
+        })
+        .collect();
+    let held = |passes: &[Pass<'_>]| passes.iter().map(|p| p.inst.len()).sum::<usize>();
+    let mut work = Vec::new();
+    let mut small = Vec::new();
+    for passes in &mut passes {
+        if threads > 1 && held(passes) >= split.max(1) {
+            by_slots_on(threads, passes, &mut work);
+        } else {
+            small.extend(passes);
+        }
+    }
+    let instances: usize = small.iter().map(|p| p.inst.len()).sum();
+    pack_columns(small, threads.min(instances / min.max(1)), |p| p.inst.len(), |_, p| by_slot(p.of, p.ptr, p.inst));
+    work
+}
+
+/// Where each slot's instances start in the image's grouped columns
+/// ([`groups`]), a constraint each: per side `OFF`, per pair `XOFF`.
+struct Starts<'a> {
+    sides: Vec<&'a [u32]>,
+    pairs: Vec<&'a [u32]>,
+}
+
+impl<'a> Starts<'a> {
+    fn of(image: &'a [u8], layout: &Layout, shape: &DeviceShape) -> Vec<Self> {
+        let index = layout.index();
+        let column = |name: String| {
+            let (at, len) = (index[&name], layout.columns.iter().find(|c| c.name == name).expect("a column").len);
+            arael_gpu::bytemuck::cast_slice(&image[at..at + 4 * len])
+        };
+        let of = |(c, k): (usize, &DeviceConstraint)| Starts {
+            sides: (0..k.sides.len()).map(|i| column(format!("C{c}_OFF{i}"))).collect(),
+            pairs: (0..k.pairs.len()).map(|p| column(format!("C{c}_XOFF{p}"))).collect(),
+        };
+        shape.constraints.iter().enumerate().map(of).collect()
+    }
 }
 
 /// Which tiles of H their kernels store, and whether the assembly zeroes H
@@ -2233,7 +2512,7 @@ fn groups(shape: &DeviceShape, st: &DeviceStructure, slots: &[usize], cross_slot
 /// their sums: [`TILE_STORE`] in the stride word of their tables' records
 /// (a slot without instances writes nothing, so the bit on its record is
 /// never read). H needs no zeroing when such tiles, each all of its block
-/// ([`Tiles::whole`]) and with instances (`groups`), are every one of the
+/// ([`Tiles::whole`]) and with instances (`starts`), are every one of the
 /// pattern's `nblocks` blocks. Returns whether H is zeroed first.
 ///
 /// ```ignore
@@ -2242,7 +2521,7 @@ fn groups(shape: &DeviceShape, st: &DeviceStructure, slots: &[usize], cross_slot
 /// // a pose graph: both sides of an edge read the poses: their tiles
 /// // added to, H zeroed
 /// ```
-fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize) -> bool {
+fn stores(shape: &DeviceShape, starts: &[Starts<'_>], t: &mut Tiles, nblocks: usize) -> bool {
     let (ne, nx) = (t.entity.len(), t.cross.len());
     // per entity table its (constraint, side) readers, per cross array its
     // (constraint, pair) users and the tables it joins
@@ -2263,7 +2542,7 @@ fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize)
     let mut covered = 0usize;
     for e in 0..ne {
         if let [(c, i)] = readers[e][..] {
-            let ptr = &groups[c].sides[i].0;
+            let ptr = starts[c].sides[i];
             for (s, rec) in t.entity[e].chunks_exact_mut(TILE_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
                 rec[1] |= TILE_STORE;
                 covered += (t.whole[e] && has(ptr, s)) as usize;
@@ -2275,7 +2554,7 @@ fn stores(shape: &DeviceShape, groups: &[Groups], t: &mut Tiles, nblocks: usize)
         if ea == eb || joins.iter().filter(|&&j| j == joins[x]).count() > 1 {
             continue;
         }
-        let (whole, ptr) = (t.whole[ea] && t.whole[eb], &groups[*c].pairs[*p].0);
+        let (whole, ptr) = (t.whole[ea] && t.whole[eb], starts[*c].pairs[*p]);
         for (s, rec) in t.cross[x].chunks_exact_mut(TILE_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
             rec[1] |= TILE_STORE;
             covered += (whole && has(ptr, s)) as usize;
@@ -2331,7 +2610,8 @@ fn pack_slots(rows: &[u32], width: usize, columns: &mut [&mut [[u8; 4]]]) {
 
 /// The block's structure columns into `image` (the structure range): the
 /// entity tables' indices and tiles, the referenced fields' step offsets,
-/// the cross tiles, the instances' slots and their [`Groups`], the sides'
+/// the cross tiles, the instances' slots (not their groups: [`groups`]
+/// writes those), the sides'
 /// and the pairs' live entries (`elive`, [`side_entries`]; `xlive`,
 /// [`cross_entries`]). Copies and ranges of records are distributed over
 /// up to `threads` threads of the worker pool.
@@ -2345,7 +2625,6 @@ fn write_structure(
     st: &DeviceStructure,
     slots: &[usize],
     t: &Tiles,
-    groups: &[Groups],
     (elive, xlive, geometry): (&[Vec<Vec<u32>>], &[Vec<Vec<u32>>], &[Vec<u32>]),
     (threads, min): (usize, usize),
 ) -> Vec<Vec<u32>> {
@@ -2386,7 +2665,7 @@ fn write_structure(
     for (x, tile) in t.cross.iter().enumerate() {
         jobs.push((offset[&format!("X{x}_TILE")], tile.len() * 4, Fill::Copy(cast_slice(tile))));
     }
-    for ((c, k), g) in shape.constraints.iter().enumerate().zip(groups) {
+    for (c, k) in shape.constraints.iter().enumerate() {
         let (w, rows) = (k.words(), &st.rows[c]);
         let n = rows.len() / w;
         let parts = threads.min(n / min.max(1)).max(1);
@@ -2403,16 +2682,10 @@ fn write_structure(
                 jobs.push((o + 4 * from, 4 * len, Fill::Slots(first + p)));
             }
         }
-        for (i, (ptr, list)) in g.sides.iter().enumerate() {
-            jobs.push((offset[&format!("C{c}_OFF{i}")], ptr.len() * 4, Fill::Copy(cast_slice(ptr))));
-            jobs.push((offset[&format!("C{c}_INST{i}")], list.len() * 4, Fill::Copy(cast_slice(list))));
-            let entries = &elive[c][i];
+        for (i, entries) in elive[c].iter().enumerate() {
             jobs.push((offset[&format!("C{c}_ELIVE{i}")], entries.len() * 4, Fill::Copy(cast_slice(entries))));
         }
-        for (p, (ptr, list)) in g.pairs.iter().enumerate() {
-            jobs.push((offset[&format!("C{c}_XOFF{p}")], ptr.len() * 4, Fill::Copy(cast_slice(ptr))));
-            jobs.push((offset[&format!("C{c}_XINST{p}")], list.len() * 4, Fill::Copy(cast_slice(list))));
-            let entries = &xlive[c][p];
+        for (p, entries) in xlive[c].iter().enumerate() {
             jobs.push((offset[&format!("C{c}_XLIVE{p}")], entries.len() * 4, Fill::Copy(cast_slice(entries))));
         }
         jobs.push((offset[&format!("C{c}_RGEO")], geometry[c].len() * 4, Fill::Copy(cast_slice(&geometry[c]))));
@@ -2517,8 +2790,6 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         }
         let mut t = tiles(&shape, &st, &slots, &cross_slots, &Resolver::new(pattern), (threads, TILES_MIN));
         let owners = all_tile_owners(&t, pattern.nblocks(), (threads, PAR_MIN));
-        let groups = groups(&shape, &st, &slots, &cross_slots, &owners, (threads, PAR_MIN));
-        let zero_h = stores(&shape, &groups, &mut t, pattern.nblocks());
         let live = live_params(&shape, &st);
         let geometry = record_geometry(&shape, &live);
         let mut layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
@@ -2618,8 +2889,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let offset = layout.index();
         // the structure: the structure columns, copied once
         let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
+        let image = host.bytes_mut(&**dev)?;
+        let grouping = groups(image, &layout, &shape, &st, &owners, (threads, PAR_MIN, SPLIT_PASSES));
+        let zero_h = stores(&shape, &Starts::of(image, &layout, &shape), &mut t, pattern.nblocks());
         let pack = packing_threads(threads, layout.structure_bytes);
-        let ref_index = write_structure(host.bytes_mut(&**dev)?, &offset, &shape, &st, &slots, &t, &groups, (&elive, &xlive, &geometry), (pack, PAR_MIN));
+        let ref_index = write_structure(image, &offset, &shape, &st, &slots, &t, (&elive, &xlive, &geometry), (pack, PAR_MIN));
         host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
@@ -2651,7 +2925,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         };
         asm.dev.describe(&asm.block, "image", &|| asm.sections(w_bytes));
         // the structure's working copies, released off this thread
-        arael_faer::pool::drop_later((st.idx, st.rows, t, groups, owners));
+        arael_faer::pool::drop_later((st.idx, st.rows, t, owners, grouping));
         asm.refresh(root)?;
         Ok(asm)
     }
@@ -3683,7 +3957,7 @@ mod tests {
         let layout = Layout::new(columns(&shape, &[n], &[], &[], &[], 8, Values::of(8, Wide::F64)));
         let offset = layout.index();
         let mut image = vec![0xa5; layout.structure_bytes];
-        write_structure(&mut image, &offset, &shape, &st, &[n], &t, &[], (&[], &[], &[]), (4, PAR_MIN));
+        write_structure(&mut image, &offset, &shape, &st, &[n], &t, (&[], &[], &[]), (4, PAR_MIN));
         for (name, words, end) in [("E0_IDX", &st.idx[0], offset["E0_TILE"]), ("E0_TILE", &t.entity[0], image.len())] {
             let bytes = arael_gpu::bytemuck::cast_slice::<u32, u8>(words);
             let (copied, padding) = image[offset[name]..end].split_at(bytes.len());
@@ -4152,7 +4426,6 @@ mod tests {
         assert_eq!(one.entity[0][21..24], [0, 0, 0]);
         assert!(one.entity[0][..21].chunks(3).all(|t| t[1] > 0));
         assert_eq!(one.whole, [true, true]);
-        // four passes: on two threads two each, on eight one each
         // a cross slot's tile is in its block, and the slots of a block share it
         for (t, b) in one.cross.iter().zip(&one.cross_block) {
             for (s, &blk) in b.iter().enumerate() {
@@ -4164,11 +4437,6 @@ mod tests {
             }
         }
         let owners = all_tile_owners(&one, pattern.nblocks(), (1, usize::MAX));
-        let grouped = |threads| groups(&shape, &st, &[s0, s1], &[nrows], &owners, (threads, 1));
-        let want = grouped(1);
-        assert_eq!(want[1].sides[0].1.len(), 40);
-        assert_eq!(grouped(2), want);
-        assert_eq!(grouped(8), want);
         // H's cells from the structure, every one a block of the pattern
         let cells_with = |par| {
             let mut out = Vec::new();
@@ -4181,7 +4449,6 @@ mod tests {
         assert!(cells_one.iter().all(|&(i, j)| pattern.block_of_scalar(i as usize, j as usize).is_some()));
         // the structure columns, a job per column and in ranges of 7 instances
         let mut t = tiles(&shape, &st, &[s0, s1], &[nrows], &r, (1, usize::MAX));
-        stores(&shape, &want, &mut t, pattern.nblocks());
         // no parameter is fixed in every entity: all 3 x 2 entries are live,
         // and every entry of each side's tiles and gradients; the records
         // hold every partial
@@ -4198,13 +4465,37 @@ mod tests {
         assert_eq!(xlive, vec![vec![vec![0, 1 << 16, 1, 1 | 1 << 16, 2, 2 | 1 << 16]], vec![]]);
         let elive = side_entries(&shape, &live);
         assert_eq!(elive, vec![vec![(0..9).collect::<Vec<u32>>(), (0..5).collect()], vec![(0..5).collect()]]);
-        let write = |par| {
-            let mut image = vec![0u8; layout.structure_bytes];
-            let refs = write_structure(&mut image, &offset, &shape, &st, &[s0, s1], &t, &want, (&elive, &xlive, &geometry), par);
-            (image, refs)
+        let mut words = vec![0u64; layout.structure_bytes.div_ceil(8)];
+        let image: &mut [u8] = arael_gpu::bytemuck::cast_slice_mut(&mut words);
+        groups(image, &layout, &shape, &st, &owners, (1, usize::MAX, 1));
+        stores(&shape, &Starts::of(image, &layout, &shape), &mut t, pattern.nblocks());
+        let write = |(threads, min, split)| {
+            let mut words = vec![0u64; layout.structure_bytes.div_ceil(8)];
+            let image: &mut [u8] = arael_gpu::bytemuck::cast_slice_mut(&mut words);
+            groups(image, &layout, &shape, &st, &owners, (threads, min, split));
+            let refs = write_structure(image, &offset, &shape, &st, &[s0, s1], &t, (&elive, &xlive, &geometry), (threads, min));
+            (image.to_vec(), refs)
         };
-        let image_one = write((1, usize::MAX));
-        assert_eq!(write((4, 7)), image_one);
+        let image_one = write((1, usize::MAX, 1));
+        // four passes: side by side, on two threads two each, on eight one
+        // each, or each constraint's on all the threads
+        for threads in [2, 4, 8] {
+            for split in [usize::MAX, 1] {
+                assert_eq!(write((threads, 7, split)), image_one, "{threads} threads, split {split}");
+            }
+        }
+        let inst = |name: &str| {
+            let c = layout.columns.iter().position(|c| c.name == name).unwrap();
+            let start = layout.offsets[c];
+            image_one.0[start..start + 4 * layout.columns[c].len].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<u32>>()
+        };
+        assert_eq!((inst("C1_INST0").len(), inst("C1_OFF0")[s1]), (40, 40));
+        for (side, col) in cols[..2].iter().enumerate() {
+            let (off, inst) = (inst(&format!("C0_OFF{side}")), inst(&format!("C0_INST{side}")));
+            for (s, range) in off.windows(2).enumerate() {
+                assert!(inst[range[0] as usize..range[1] as usize].iter().all(|&o| col[o as usize] == s as u32), "side {side}, slot {s}");
+            }
+        }
         for (i, col) in cols[..2].iter().enumerate() {
             let start = offset[&format!("C0_S{i}")];
             let slots = &image_one.0[start..start + 4 * nrows];
@@ -4216,6 +4507,59 @@ mod tests {
         assert!(geo0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).eq(geometry[0].iter().copied()));
         // the records, then a tail as wide as the widest entity
         assert_eq!(layout.columns.iter().find(|c| c.name == "C0_REC").map(|c| c.len), Some(nrows * 6 + 3));
+    }
+
+    /// The passes of a constraint on several threads group its instances as
+    /// a pass on one thread does: few slots and many, one, a slot without
+    /// instances, one that holds most of them, slots in order and not,
+    /// through owners, fewer instances than threads.
+    #[test]
+    fn grouping_passes_on_several_threads_are_the_ones_on_one() {
+        let mut seed = 7u64;
+        let mut rand = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize % n) as u32
+        };
+        let n = 60_000;
+        let many = 3 * DIRECT_SLOTS + 5;
+        let words: Vec<(&str, usize, Vec<u32>)> = vec![
+            ("one slot", 1, vec![0; n]),
+            ("few slots", 300, (0..n).map(|_| rand(299)).collect()),
+            ("few slots in order", 300, (0..n).map(|o| (o / 210) as u32).collect()),
+            ("in order but for one", 300, (0..n).map(|o| if o == 30_000 { 0 } else { (o / 210) as u32 }).collect()),
+            ("the most slots of the direct form", DIRECT_SLOTS, (0..n).map(|_| rand(DIRECT_SLOTS)).collect()),
+            ("the fewest of the other", DIRECT_SLOTS + 1, (0..n).map(|_| rand(DIRECT_SLOTS + 1)).collect()),
+            ("many slots", many, (0..n).map(|_| rand(many)).collect()),
+            ("many slots in order", many, (0..n).map(|o| (o + o / 7) as u32).collect()),
+            ("a slot an instance", n, (0..n as u32).collect()),
+            ("most in one of many", many, (0..n).map(|o| if o % 5 == 0 { rand(many) } else { 70_000 }).collect()),
+            ("the last of many alone", many, vec![many as u32 - 1; n]),
+        ];
+        let width = words.len();
+        // owners: each slot's is the even one at or below it
+        let owners: Vec<u32> = (0..many as u32).map(|s| s & !1).collect();
+        let mut work = Vec::new();
+        for n in [n, 5, 1, 0] {
+            let rows: Vec<u32> = (0..n).flat_map(|o| words.iter().map(move |w| w.2[o])).collect();
+            let of: Vec<(SlotOf<'_>, usize)> = (0..width)
+                .flat_map(|word| [None, Some(&owners[..])].map(|owners| (SlotOf { rows: &rows, width, word, owners }, words[word].1)))
+                .collect();
+            let fresh = || of.iter().map(|&(_, slots)| (vec![7u32; slots + 1], vec![7u32; n])).collect::<Vec<_>>();
+            let mut want = fresh();
+            for (&(of, slots), (ptr, inst)) in of.iter().zip(&mut want) {
+                by_slot(of, ptr, inst);
+                assert_eq!((ptr[0], ptr[slots]), (0, n as u32));
+                of.each(0..n, |o, s| assert!(inst[ptr[s] as usize..ptr[s + 1] as usize].binary_search(&(o as u32)).is_ok(), "{}: instance {o} at slot {s}", words[of.word].0));
+            }
+            for threads in [1, 2, 3, 8] {
+                let mut got = fresh();
+                let mut passes: Vec<Pass<'_>> = of.iter().zip(&mut got).map(|(&(of, _), (ptr, inst))| Pass { of, ptr, inst }).collect();
+                by_slots_on(threads, &mut passes, &mut work);
+                for ((of, _), (got, want)) in of.iter().zip(got.iter().zip(&want)) {
+                    assert!(got == want, "{}, owners {}, {n} instances, {threads} threads", words[of.word].0, of.owners.is_some());
+                }
+            }
+        }
     }
 
     /// A record holds each side's partials up to its last parameter live in
@@ -4475,7 +4819,13 @@ mod tests {
             let (slots, cross_slots) = ([s0, s1], [n, if second { 5 } else { 0 }]);
             let mut t = tiles(&shape, &st, &slots, &cross_slots, &Resolver::new(&pattern), (1, usize::MAX));
             let owners = all_tile_owners(&t, pattern.nblocks(), (1, usize::MAX));
-            let zero = stores(&shape, &groups(&shape, &st, &slots, &cross_slots, &owners, (1, usize::MAX)), &mut t, pattern.nblocks());
+            let counts: Vec<usize> = shape.constraints.iter().zip(&st.rows).map(|(k, r)| r.len() / k.words()).collect();
+            let geometry = record_geometry(&shape, &live_params(&shape, &st));
+            let layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, 8, Values::of(8, Wide::F64)));
+            let mut words = vec![0u64; layout.structure_bytes.div_ceil(8)];
+            let image: &mut [u8] = arael_gpu::bytemuck::cast_slice_mut(&mut words);
+            groups(image, &layout, &shape, &st, &owners, (1, usize::MAX, usize::MAX));
+            let zero = stores(&shape, &Starts::of(image, &layout, &shape), &mut t, pattern.nblocks());
             let stored = |recs: &[u32]| recs.chunks(3).map(|r| r[1] & TILE_STORE != 0).collect::<Vec<bool>>();
             (stored(&t.entity[0]), stored(&t.entity[1]), stored(&t.cross[0]), zero)
         };
