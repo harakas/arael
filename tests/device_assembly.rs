@@ -3490,7 +3490,7 @@ fn f32_losses_on_every_form_assemble_and_solve_on_the_device_as_on_the_cpu() {
 #[arael::model]
 #[arael(constraint(hb, loss = |s| loss_huber(s, obsr.k2), {
     let pc = cam.ea.rotation_matrix() * pt.pos + cam.t;
-    let keep = -pc.z - cam.zdrop;
+    let keep = -pc.z - obsr.zdrop;
     let px = -pc.x / pc.z;
     let py = -pc.y / pc.z;
     let r2 = px * px + py * py;
@@ -3506,6 +3506,7 @@ pub struct ObsR<T: Float> {
     pub pt: Ref<Point<T>>,
     pub xy: vect2<T>,
     pub k2: T,
+    pub zdrop: T,
     pub hb: CrossBlock<Camera<T>, Point<T>, T>,
 }
 
@@ -3530,17 +3531,19 @@ pub struct SceneRF {
 type RobustParts<T> = (refs::Vec<Camera<T>>, refs::Vec<Point<T>>, std::vec::Vec<ObsR<T>>);
 
 /// [`consistent_scene`] under the Huber loss: every fifth observation
-/// thirty pixels off, camera 4's observations of points less than five
-/// units deep dropped by its depth guard (the loss skipped with the rows).
+/// thirty pixels off, camera 4's of these dropped by their depth guard (the
+/// loss skipped with the rows). The cutoffs are out of any point's reach: one
+/// among the depths makes the cost discontinuous, and solves end on it.
 fn robust_scene<T: Float>() -> RobustParts<T> {
-    let (mut cameras, points, observations) = consistent_scene::<T>();
-    cameras[4usize].zdrop = T::from(5.0).unwrap();
+    let (cameras, points, observations) = consistent_scene::<T>();
     let observations = observations
         .into_iter()
         .enumerate()
         .map(|(k, o)| {
-            let off = T::from(if k % 5 == 2 { 30.0 } else { 0.0 }).unwrap();
-            ObsR { cam: o.cam, pt: o.pt, xy: vect2::new(o.xy.x + off, o.xy.y), k2: T::from(4.0).unwrap(), hb: CrossBlock::new() }
+            let outlier = k % 5 == 2;
+            let off = T::from(if outlier { 30.0 } else { 0.0 }).unwrap();
+            let zdrop = T::from(if outlier && o.cam.index() == 4 { 1e30 } else { -1e30 }).unwrap();
+            ObsR { cam: o.cam, pt: o.pt, xy: vect2::new(o.xy.x + off, o.xy.y), k2: T::from(4.0).unwrap(), zdrop, hb: CrossBlock::new() }
         })
         .collect();
     (cameras, points, observations)
@@ -3551,14 +3554,10 @@ fn robust_scene<T: Float>() -> RobustParts<T> {
 #[test]
 fn a_robust_bundle_adjustment_assembles_and_solves_on_the_device_as_on_the_cpu() {
     use arael::__gpu::Wide;
-    let (cameras, points, observations) = robust_scene::<f64>();
-    let c4 = &cameras[4usize];
-    let depths: Vec<f64> = observations
-        .iter()
-        .filter(|o| o.cam.index() == 4)
-        .map(|o| -(arael::matrix::matrix3d::rotation_from_euler_angles(c4.ea.value) * points[o.pt].pos.value + c4.t.value).z)
-        .collect();
-    assert!(depths.iter().any(|&d| d < 5.0) && depths.iter().any(|&d| d > 5.0), "camera 4 keeps some observations: {depths:?}");
+    let (_, _, observations) = robust_scene::<f64>();
+    let dropped = observations.iter().filter(|o| o.zdrop > 0.0).count();
+    let of_camera_4 = observations.iter().filter(|o| o.cam.index() == 4).count();
+    assert!(0 < dropped && dropped < of_camera_4, "camera 4 drops {dropped} of its {of_camera_4} observations");
     if checks_f64("the robust bundle adjustment") {
         for (wide, tol) in [(Wide::F64, 1e-12), (Wide::Df32, 1e-11)] {
             let (cameras, points, observations) = robust_scene::<f64>();
@@ -3586,7 +3585,8 @@ fn a_robust_bundle_adjustment_assembles_and_solves_on_the_device_as_on_the_cpu()
         (r.start_cost, r.end_cost)
     };
     let (start, cpu) = run(None);
-    assert!(cpu < 0.5 * start, "the scene converges past its outliers: {start} to {cpu}");
+    // most of the cost is the outliers', which no solve removes
+    assert!(cpu < 0.75 * start, "the scene converges past its outliers: {start} to {cpu}");
     for d in devices() {
         let (_, device) = run(Some(&d));
         assert!((device - cpu).abs() <= 1e-9 * cpu, "{}: {device} against the CPU's {cpu}", label(&d));
@@ -3594,10 +3594,7 @@ fn a_robust_bundle_adjustment_assembles_and_solves_on_the_device_as_on_the_cpu()
 }
 
 /// The f32 twin: the robust scene solves on every device to the f64
-/// scene's optimum, to the CPU's f32 route's 1e-3. The scene has local
-/// minima within 2e-4 of each other: an f64 solve from where each route
-/// ends stays there (2277.51 to 2277.90, the f64 solve from the start
-/// 2277.65), and which one a route reaches follows its rounding.
+/// scene's optimum, to the CPU's f32 route's 1e-3.
 #[test]
 fn an_f32_robust_bundle_adjustment_solves_on_the_device_to_the_optimum() {
     let (cameras, points, observations) = robust_scene::<f64>();
