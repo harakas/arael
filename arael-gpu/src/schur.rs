@@ -493,6 +493,16 @@ fn check_words(table: &str, pairs: usize, words: u128) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// [`GpuError::Limit`] when `array` has more values than the kernels' u32
+/// offsets address.
+fn check_values(array: &str, values: u64) -> Result<(), GpuError> {
+    let limit = u32::MAX;
+    if values > limit as u64 {
+        return Err(GpuError::Limit(format!("Schur reduction with {values} values in {array}, limit {limit} values")));
+    }
+    Ok(())
+}
+
 /// Byte offsets in the expanded records, after the pairs and their size words.
 struct Records {
     kobs_at: usize,
@@ -525,9 +535,9 @@ impl Records {
 #[derive(Default)]
 struct PlanRange {
     slots: core::ops::Range<usize>,
-    sum_dfac: u32,
-    sum_z: u32,
-    sum_w: u32,
+    sum_dfac: u64,
+    sum_z: u64,
+    sum_w: u64,
     sum_pairs: u32,
     ew_max: usize,
     kw_max: usize,
@@ -554,13 +564,13 @@ impl PlanRange {
         let p = sym.elim_obs_ptr;
         (self.ew_max, self.kw_max) = (1, 1);
         for slot in self.slots.clone() {
-            let we = sym.elim_w[slot];
+            let we = sym.elim_w[slot] as u64;
             self.ew_max = self.ew_max.max(we as usize);
             self.sum_dfac += we * we;
             self.sum_z += we;
             for o in p[slot] as usize..p[slot + 1] as usize {
                 let wo = sym.obs_w[o];
-                self.sum_w += wo * we;
+                self.sum_w += wo as u64 * we;
                 self.kw_max = self.kw_max.max(wo as usize);
             }
             let m = p[slot + 1] - p[slot];
@@ -706,14 +716,14 @@ impl SchurPlan {
             tile_pairs: std::borrow::Cow::Borrowed(sym.tile_pairs()),
         };
         let words = Self::plan_words(elim.elim_diag.len(), elim.obs_w.len(), elim.kept.len(), elim.s.nblocks(), elim.pairs)?;
-        Ok(Self::build(words, &elim, hsym, threads, min_obs))
+        Self::build(words, &elim, hsym, threads, min_obs)
     }
 
     /// The plan with nothing eliminated: S is H.
     pub fn whole(hsym: &SymbolicSparseBlockColMat<SparseIndex>) -> Result<Self, GpuError> {
         let words = Self::plan_words(0, 0, hsym.nblk_cols(), hsym.nblocks(), 0)?;
         let tiles: Vec<SparseIndex> = (0..hsym.nblocks() as SparseIndex).collect();
-        Ok(Self::build(
+        Self::build(
             words,
             &Elimination {
                 elim_diag: &[],
@@ -734,7 +744,7 @@ impl SchurPlan {
             hsym,
             1,
             PLAN_MIN_OBSERVERS,
-        ))
+        )
     }
 
     /// Check the counts before allocating tables or computing u32 prefixes.
@@ -782,7 +792,7 @@ impl SchurPlan {
         Ok(buf)
     }
 
-    fn build(mut buf: Vec<u32>, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Self {
+    fn build(mut buf: Vec<u32>, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Result<Self, GpuError> {
         let ne = sym.elim_diag.len();
         let no = sym.obs_w.len();
         let nk = sym.kept.len();
@@ -833,13 +843,18 @@ impl SchurPlan {
             }
         };
         over(&mut ranges, &sum);
-        let (mut dfac_len, mut z_len, mut w_len, mut pairs) = (0u32, 0u32, 0u32, 0u32);
+        // before any offset into these arrays is narrowed to u32
+        let total = |f: fn(&PlanRange) -> u64| ranges.iter().map(f).sum::<u64>();
+        let (dfac_len, z_len, w_len) = (total(|r| r.sum_dfac), total(|r| r.sum_z), total(|r| r.sum_w));
+        for (array, values) in [("H", hsym.val_count() as u64), ("S", ssym.val_count() as u64), ("W", w_len), ("the eliminated blocks' factors", dfac_len)] {
+            check_values(array, values)?;
+        }
+        let (mut dfac, mut z, mut pairs) = (0u32, 0u32, 0u32);
         let (mut ew_max, mut kw_max) = (1usize, 1usize);
         for r in ranges.iter_mut() {
-            (r.dfac, r.z, r.pairs) = (dfac_len, z_len, pairs);
-            dfac_len += r.sum_dfac;
-            z_len += r.sum_z;
-            w_len += r.sum_w;
+            (r.dfac, r.z, r.pairs) = (dfac, z, pairs);
+            dfac += r.sum_dfac as u32;
+            z += r.sum_z as u32;
             pairs += r.sum_pairs;
             ew_max = ew_max.max(r.ew_max);
             kw_max = kw_max.max(r.kw_max);
@@ -922,7 +937,7 @@ impl SchurPlan {
             // block's word below, with its width
             k_dims[k] = dims;
         }
-        assert_eq!(w_at, w_len, "the kept blocks' observers are the eliminated blocks'");
+        assert_eq!(w_at as u64, w_len, "the kept blocks' observers are the eliminated blocks'");
         {
             let out = arael_faer::pool::SharedMut(k_obs.as_mut_ptr());
             let so = arael_faer::cut_slices(so, &cuts.iter().map(|&c| SO_REC * e_obs_ptr[c] as usize).collect::<Vec<_>>());
@@ -983,7 +998,7 @@ impl SchurPlan {
         buf[PAIR_SIDE_AT] = (PX_REC * np - span.start) as u32;
         let ew_cap = round_cap(ew_max);
         let kw_cap = round_cap(kw_max);
-        SchurPlan {
+        Ok(SchurPlan {
             words: buf,
             ne: ne as u32,
             no: no as u32,
@@ -1002,7 +1017,7 @@ impl SchurPlan {
             elim_blk,
             np,
             side,
-        }
+        })
     }
 }
 
@@ -1283,8 +1298,8 @@ impl<D: Device> GpuSchur<D> {
     /// # Errors
     ///
     /// [`GpuError::Unavailable`] for [`Wide::F64`] on a device without f64;
-    /// [`GpuError::Limit`] when the reduction's records do not fit 32-bit
-    /// word offsets, or the forming of S needs more shared memory than the
+    /// [`GpuError::Limit`] when the reduction's records or values do not fit
+    /// 32-bit offsets, or the forming of S needs more shared memory than the
     /// device has; a compile or driver error.
     ///
     /// # Panics
@@ -3998,6 +4013,36 @@ mod tests {
         let n = (u32::MAX as usize).min(isize::MAX as usize / 4) / 8;
         assert!(Records::new(0, 0, 0, n, n).is_ok());
         assert!(matches!(SchurPlan::plan_words(0, 0, n, n, 0), Err(GpuError::Limit(why)) if why.contains("plan")));
+    }
+
+    /// One eliminated block of 64 columns with 64 observers of 2^20 columns:
+    /// few records, and 2^32 values of W.
+    #[test]
+    fn more_values_of_w_than_u32_addresses_are_refused() {
+        assert!(check_values("W", u32::MAX as u64).is_ok());
+        let (h, _, _, _) = ba_like(4, 6, 2);
+        let hsym = h.symbolic();
+        let (no, nk, nt) = (64, hsym.nblk_cols(), hsym.nblocks());
+        let pairs = no * (no + 1) / 2;
+        let elim = Elimination {
+            elim_diag: &[0],
+            elim_w: &[64],
+            elim_obs_ptr: &[0, no as u32],
+            obs_w: &vec![1 << 20; no],
+            obs_ca_off: &vec![0; no],
+            obs_trans: &vec![false; no],
+            obs_orig_off: &vec![0; no],
+            obs_kept: &vec![0; no],
+            kept: std::borrow::Cow::Owned((0..nk as u32).collect()),
+            s: hsym,
+            copy_src: std::borrow::Cow::Borrowed(&[]),
+            copy_dst: std::borrow::Cow::Borrowed(&[]),
+            pairs,
+            tile_pairs: std::borrow::Cow::Owned(vec![0; nt]),
+        };
+        let words = SchurPlan::plan_words(1, no, nk, nt, pairs).unwrap();
+        let plan = SchurPlan::build(words, &elim, hsym, 1, PLAN_MIN_OBSERVERS);
+        assert!(matches!(plan, Err(GpuError::Limit(why)) if why.contains("4294967296 values in W")));
     }
 
     #[test]
