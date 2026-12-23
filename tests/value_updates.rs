@@ -152,6 +152,37 @@ fn update_self_keeps_edited_poses_and_refreshes_their_values() {
     }
 }
 
+#[arael::model]
+struct LogScale {
+    sim: ScaledTransformParam,
+    #[arael(compute = self.sim.log_s.work())]
+    log_scale: f64,
+    hb: SelfBlock<LogScale>,
+}
+
+#[test]
+fn update_self_refreshes_the_log_scale() {
+    for optimize_scale in [true, false] {
+        let mut m = LogScale {
+            sim: ScaledTransformParam::default(),
+            log_scale: 0.0,
+            hb: SelfBlock::new(),
+        };
+        m.sim.optimize_scale = optimize_scale;
+        // Before the first serialization, then after one.
+        for scale in [5.0f64, 2.0] {
+            m.sim.scale = scale;
+            m.update_self();
+            assert_eq!((m.sim.scale, m.sim.scale_factor), (scale, scale));
+            assert_eq!(m.log_scale, scale.ln());
+            let mut x = Vec::<f64>::new();
+            m.serialize_params(&mut x);
+            m.update_params(&x);
+            assert_eq!(m.log_scale, scale.ln());
+        }
+    }
+}
+
 #[test]
 fn update_self_refreshes_a_direction_before_serialization_and_after_edits() {
     let mut dir = UnitVecParam::<f64>::default();

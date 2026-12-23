@@ -932,6 +932,8 @@ where
     fn update_self(&mut self) {
         self.refresh_pose_from_value();
         self.scale_factor = self.scale;
+        self.log_s.value = self.scale.ln();
+        self.log_s.update_self();
     }
 
     fn serialize_size(&self) -> u32 {

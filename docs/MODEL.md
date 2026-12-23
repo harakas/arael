@@ -125,6 +125,23 @@ the serialized references. A trial can temporarily replace fields such
 as `translation` and `unit`. Use `deserialize` to read back the chosen
 vector. Serialize again after editing the model by hand.
 
+In the vector, transforms, unit directions, `EulerAngleParam`,
+`MixedEulerAngleParam`, `QuaternionParam` and components with a
+reference are steps from that reference. `deserialize` and
+`update_self()` can move the reference to the current values. Serialize
+again before using a vector with nonzero steps a second time, or its
+steps are applied twice. A solve returns zero steps, so its `result.x`
+stays valid.
+
+```rust,ignore
+// `x` holds steps set by hand
+model.deserialize(&x);
+model.update_self();
+x.clear();
+model.serialize(&mut x);
+let cost = model.calc_cost(&x);
+```
+
 ## Parameter control
 
 Three ways to keep a parameter out of the solve:
