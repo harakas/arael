@@ -45,6 +45,8 @@ fn unchanged_generated_files_are_left_alone() {
     assert_eq!(write_action(Path::new(GENERATED), Some(NEW), NEW), WriteAction::Unchanged);
     // The scaffold is kept on its own rule, unchanged or not.
     assert_eq!(write_action(Path::new(SCAFFOLD), Some(NEW), NEW), WriteAction::Keep);
+    // Checked out by git on Windows, with CRLF.
+    assert_eq!(write_action(Path::new(GENERATED), Some(&NEW.replace('\n', "\r\n")), NEW), WriteAction::Unchanged);
     // One byte of difference is a write.
     let edited = NEW.replace("g()", "h()");
     assert_eq!(write_action(Path::new(GENERATED), Some(&edited), NEW), WriteAction::Write);

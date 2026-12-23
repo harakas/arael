@@ -98,6 +98,10 @@ fn a_scaffold_header_line_is_refreshed_and_the_rest_kept() {
     let updated = refreshed_scaffold(old, new).unwrap();
     assert_eq!(updated.lines().next(), new.lines().next());
     assert!(updated.ends_with("[package]\nname = \"fit-model-capi\"\n# my edit\n"), "{updated}");
+    // CRLF line ends stay, the refreshed line's too.
+    let crlf = |s: &str| s.replace('\n', "\r\n");
+    assert_eq!(refreshed_scaffold(&crlf(old), new), Some(crlf(&updated)));
+    assert_eq!(refreshed_scaffold(&crlf(&updated), new), None);
     // Current, or a first line the user rewrote: left alone.
     assert_eq!(refreshed_scaffold(&updated, new), None);
     assert_eq!(refreshed_scaffold("# my capi crate\n[package]\n", new), None);

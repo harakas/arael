@@ -16,7 +16,12 @@ endif()
 
 set(_arael_capi_dir "${CMAKE_CURRENT_SOURCE_DIR}/../capi")
 set(_arael_cargo_target "${CMAKE_CURRENT_BINARY_DIR}/cargo")
-set(_arael_capi_lib "${_arael_cargo_target}/release/libcxx_mr_capi.a")
+# rustc names a staticlib for the platform's linker.
+if(WIN32 AND NOT MINGW)
+  set(_arael_capi_lib "${_arael_cargo_target}/release/cxx_mr_capi.lib")
+else()
+  set(_arael_capi_lib "${_arael_cargo_target}/release/libcxx_mr_capi.a")
+endif()
 
 # The GPU runtimes the interface is built with, for SparseOptions::gpu: a
 # list of cuda, hip, metal, cpu (the CPU device), separated by commas or
@@ -52,9 +57,13 @@ add_library(arael_cxx_mr STATIC IMPORTED GLOBAL)
 set_target_properties(arael_cxx_mr PROPERTIES
   IMPORTED_LOCATION "${_arael_capi_lib}"
   INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include")
+# The system libraries Rust's standard library calls.
 if(UNIX)
   set_property(TARGET arael_cxx_mr APPEND PROPERTY
     INTERFACE_LINK_LIBRARIES pthread dl m)
+elseif(WIN32)
+  set_property(TARGET arael_cxx_mr APPEND PROPERTY
+    INTERFACE_LINK_LIBRARIES kernel32 ntdll userenv ws2_32 dbghelp)
 endif()
 # The Metal runtime's frameworks: a staticlib carries no link dependencies.
 if(APPLE AND "metal" IN_LIST _arael_gpus)

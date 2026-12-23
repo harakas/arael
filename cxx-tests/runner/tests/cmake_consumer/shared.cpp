@@ -2,7 +2,13 @@
 // linked into it, and only this library's own function may be exported.
 #include <fit.hpp>
 
-extern "C" double consumer_fit_slope() {
+#ifdef _WIN32
+#define EXPORTED __declspec(dllexport)
+#else
+#define EXPORTED
+#endif
+
+extern "C" EXPORTED double consumer_fit_slope() {
     cxx_fit::Fit fit;
     for (int i = 0; i < 6; i++) {
         auto o = fit.obs().push();

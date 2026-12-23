@@ -1,0 +1,82 @@
+name: Windows
+
+# arael on Windows with Microsoft's C++ compiler (MSVC): its tests, the
+# interface generator, and a C++ program built on a generated interface.
+# The hosted runners have no GPU: the CUDA and HIP runtimes are compiled and
+# linked, and find no GPU. The CPU device's runtime needs POSIX, so the GPU
+# route is not tested here.
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Smaller, faster links; the tests read no debug information.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "arael"
+            key: "arael"
+            run: cargo test -p arael --lib --tests --no-fail-fast
+          - name: "arael threads"
+            key: "threads"
+            run: cargo test -p arael --lib --tests --no-fail-fast --features threads
+          - name: "arael doc tests"
+            key: "doc"
+            run: cargo test -p arael --doc
+          - name: "GPU runtimes and examples"
+            key: "gpu"
+            run: cargo check -p arael --tests --examples --features gpu-cuda,gpu-hip,threads
+          - name: "interface generator"
+            key: "generator"
+            run: |
+              cargo test -p cargo-arael --no-fail-fast
+              cargo run -p cargo-arael -- check --manifest-dir cxx-tests/model
+          - name: "C++ program"
+            key: "cxx"
+            run: cargo test --manifest-path cxx-tests/runner/Cargo.toml --test cmake
+    env:
+      # Stands in for nvcc's version: cudarc's build script asks for it.
+      CUDARC_CUDA_VERSION: "12090"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.key }}
+          workspaces: |
+            .
+            cxx-tests
+          cache-on-failure: true
+      - name: Test
+        # bash stops at the first command that fails; PowerShell goes on.
+        shell: bash
+        run: |
+          {
+          ${{ matrix.run }}
+          } 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # Annotations show without signing in to GitHub, the log does not.
+      - name: Show the end of the log as annotations
+        if: failure()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' test.log | grep -v ' \.\.\. ok$' | tail -n 200 > end.log
+          split -C 3000 end.log part-
+          for part in $(ls part-* | tail -n 9); do
+            text=$(sed 's/%/%25/g' "$part" | awk '{ printf "%s%%0A", $0 }')
+            echo "::error title=$part::$text"
+          done

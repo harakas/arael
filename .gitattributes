@@ -1,0 +1,3 @@
+# LF everywhere: tests compare files with generated text byte for byte, and
+# git on Windows checks text out with CRLF by default.
+* text=auto eol=lf

@@ -29,6 +29,13 @@ if("metal" IN_LIST _consumer_gpus)
   target_link_libraries(smoke_metal PRIVATE arael::cxx_fit)
 endif()
 
+# The interface built with the CUDA and HIP runtimes (-DARAEL_GPU=cuda,hip):
+# the machine's GPUs, if any.
+if("cuda" IN_LIST _consumer_gpus AND "hip" IN_LIST _consumer_gpus)
+  add_executable(smoke_gpus gpus.cpp)
+  target_link_libraries(smoke_gpus PRIVATE arael::cxx_fit)
+endif()
+
 # The interface built with the CPU device (-DARAEL_GPU=cpu, alone or among
 # others): the result's GPU report.
 if("cpu" IN_LIST _consumer_gpus)
