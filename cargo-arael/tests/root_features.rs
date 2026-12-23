@@ -64,6 +64,10 @@ fn a_gated_root_gets_a_gated_module_a_capi_feature_and_a_cmake_variable() {
     let ffi = content(&files, "capi/src/lib.rs");
     assert!(ffi.contains(&format!("\n#[cfg(feature = \"decay\")]\npub mod {root_sn} {{")), "the gated module");
     assert_eq!(ffi.matches("#[cfg(feature = ").count(), 1, "only that root is gated");
+    let (ungated, gated) = ffi.split_once("#[cfg(feature = ").unwrap();
+    assert!(ungated.contains("fn fit_arael_abi("));
+    assert!(!ungated.contains("fn decay_arael_abi("));
+    assert!(gated.contains("fn decay_arael_abi("));
 
     let toml = content(&files, "capi/Cargo.toml");
     assert!(toml.contains("\ndecay = [\"fit-model/decay\"]\n"), "{toml}");

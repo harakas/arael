@@ -1638,6 +1638,12 @@ pub extern "C" fn graph_gpu_flush() {
     arael::simple_lm::GpuDevice::flush();
 }
 
+/// The solver ABI revision and model ID. Returns a static C string.
+#[no_mangle]
+pub extern "C" fn graph_arael_abi() -> *const c_char {
+    c"1:717afd5064d245f6e67cb9dc9189ecd7".as_ptr()
+}
+
 /// The arael version the shim was built with; `pre` points at a static
 /// C string.
 #[no_mangle]

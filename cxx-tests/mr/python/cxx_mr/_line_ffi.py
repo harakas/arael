@@ -8,6 +8,10 @@ import ctypes
 from .arael import math as _m
 from .arael import solver as _solver
 
+_ABI = b"1:0491ab4cbb4dff31a9482cfcb2e20872"
+if getattr(_solver, "_ABI_REVISION", None) != 1:
+    raise ImportError("Line and arael/solver.py have different ABIs. Regenerate the bindings.")
+
 _T = _solver.lm_types(ctypes.c_double)
 LmConfigRaw = _T["LmConfig"]
 LmResultRaw = _T["LmResult"]
@@ -77,10 +81,29 @@ SIGS = [
 ]
 
 
-def bind(lib):
-    g = globals()
+def bind(lib, path):
+    def symbol(name):
+        try:
+            return getattr(lib, name)
+        except AttributeError as ex:
+            raise _solver.AraelError(-1,
+                f"Line ABI mismatch in {path}, missing {name}. "
+                "Regenerate the bindings and rebuild the library.") from ex
+
+    query = symbol("line_arael_abi")
+    query.argtypes = []
+    query.restype = ctypes.c_char_p
+    actual = query()
+    if actual != _ABI:
+        raise _solver.AraelError(-1,
+            f"Line ABI mismatch in {path}, expected {_ABI!r}, got {actual!r}. "
+            "Regenerate the bindings and rebuild the library.")
+
+    # A missing symbol must leave the module ready to retry another library.
+    bound = {}
     for name, argtypes, restype in SIGS:
-        fn = getattr(lib, name)
+        fn = symbol(name)
         fn.argtypes = argtypes
         fn.restype = restype
-        g[name] = fn
+        bound[name] = fn
+    globals().update(bound)

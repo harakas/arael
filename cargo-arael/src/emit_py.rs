@@ -264,7 +264,7 @@ fn collection_py(
     let elem = f.of.as_deref().ok_or("collection without element")?;
     let prefix = format!("{sym_prefix}_{field}");
     let container = f.container.as_deref().unwrap_or("vec");
-    let refs_flavor = f.spelled.as_deref().unwrap_or("").contains("refs::");
+    let refs_flavor = f.is_refs_collection();
     let kind = match container { "deque" => "Deque", "arena" => "Arena", _ => "Vec" };
     let view = format!("{owner}{}{kind}", crate::emit_hpp::camel(field));
     let elem_ty = model.types.get(elem)
@@ -758,6 +758,8 @@ fn field_py(
 pub fn emit(model: &Model, lib_ident: &str) -> Result<(String, String), String> {
     let root = &model.root;
     let root_sn = snake(root);
+    let abi = crate::abi::identifier(model)?;
+    let revision = crate::abi::REVISION;
     let fp = if model.precision == "f32" { "ctypes.c_float" } else { "ctypes.c_double" };
     let surfaced = surfaced_types(model);
     let mut py = Py { sigs: String::new(), body: String::new() };
@@ -1383,6 +1385,10 @@ import ctypes
 from .arael import math as _m
 from .arael import solver as _solver
 
+_ABI = b\"{abi}\"
+if getattr(_solver, \"_ABI_REVISION\", None) != {revision}:
+    raise ImportError(\"{root} and arael/solver.py have different ABIs. Regenerate the bindings.\")
+
 _T = _solver.lm_types({fp})
 LmConfigRaw = _T[\"LmConfig\"]
 LmResultRaw = _T[\"LmResult\"]
@@ -1393,13 +1399,32 @@ SIGS = [
 {sigs}]
 
 
-def bind(lib):
-    g = globals()
+def bind(lib, path):
+    def symbol(name):
+        try:
+            return getattr(lib, name)
+        except AttributeError as ex:
+            raise _solver.AraelError(-1,
+                f\"{root} ABI mismatch in {{path}}, missing {{name}}. \"
+                \"Regenerate the bindings and rebuild the library.\") from ex
+
+    query = symbol(\"{root_sn}_arael_abi\")
+    query.argtypes = []
+    query.restype = ctypes.c_char_p
+    actual = query()
+    if actual != _ABI:
+        raise _solver.AraelError(-1,
+            f\"{root} ABI mismatch in {{path}}, expected {{_ABI!r}}, got {{actual!r}}. \"
+            \"Regenerate the bindings and rebuild the library.\")
+
+    # A missing symbol must leave the module ready to retry another library.
+    bound = {{}}
     for name, argtypes, restype in SIGS:
-        fn = getattr(lib, name)
+        fn = symbol(name)
         fn.argtypes = argtypes
         fn.restype = restype
-        g[name] = fn
+        bound[name] = fn
+    globals().update(bound)
 ", sigs = py.sigs);
 
     let api_mod = format!(
@@ -1412,8 +1437,12 @@ describes it.\"\"\"
 import ctypes
 import os
 import struct
+import threading as _threading
 
 from . import _{root_sn}_ffi as _f
+if getattr(_f, \"_ABI\", None) != b\"{abi}\":
+    raise ImportError(\"{root} and _{root_sn}_ffi.py have different ABIs. Regenerate the bindings.\")
+
 from .arael import columns as _cols
 from .arael import math as _m
 from .arael import transform as _tf
@@ -1440,6 +1469,7 @@ def __getattr__(name):
     raise AttributeError(f\"module {{__name__!r}} has no attribute {{name!r}}\")
 
 _lib = None
+_load_lock = _threading.Lock()
 
 
 def load(path=None):
@@ -1448,8 +1478,13 @@ def load(path=None):
     Resolution: explicit path, $ARAEL_CAPI, then the conventional
     cargo build locations next to the package.\"\"\"
     global _lib
-    if _lib is not None:
-        return
+    if _lib is None:
+        with _load_lock:
+            if _lib is None:
+                _lib = _load(path)
+
+
+def _load(path):
     pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     names = [\"lib{{}}.so\", \"lib{{}}.dylib\", \"{{}}.dll\"]
     tried = []
@@ -1465,9 +1500,9 @@ def load(path=None):
         if not os.path.exists(c):
             tried.append(c)
             continue
-        _lib = ctypes.CDLL(c)
-        _f.bind(_lib)
-        return
+        candidate = ctypes.CDLL(c)
+        _f.bind(candidate, c)
+        return candidate
     raise AraelError(-1, \"no capi cdylib found; build it with \"
         \"`cargo build --release -p <crate>-capi` or set ARAEL_CAPI. \"
         \"Tried: \" + \", \".join(tried))

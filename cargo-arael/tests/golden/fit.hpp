@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #include "arael/math.hpp"
@@ -16,6 +19,9 @@
 #include "arael/solver.hpp"
 
 namespace cxx_fit {
+
+static_assert(arael::solver_abi_revision == 1,
+              "Fit and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
 /// single `using namespace cxx_fit;` brings the model AND the math.
@@ -623,6 +629,7 @@ void fit_set_log_level(uint32_t);
 void fit_set_log_sink(void (*)(void*, uint32_t, const char*), void*);
 void fit_pool_shutdown(void);
 void fit_gpu_flush(void);
+const char* fit_arael_abi(void);
 void fit_arael_version(AraelVersion*);
 uint64_t fit_gpu_available(GpuInfo*, uint64_t);
 bool fit_gpu_detect(GpuInfo*);
@@ -647,19 +654,35 @@ int32_t fit_session_solve(FitSession*, Fit*, const LmConfig*, LmResultT<double>*
 int32_t fit_session_assemble_covariance(FitSession*, Fit*, uint32_t, FitCov**);
 int32_t fit_session_assemble_covariance_with(FitSession*, Fit*, uint32_t, uint32_t, uint32_t, FitCov**);
 }
+
+// Options, sessions and free functions can all be used before the root.
+inline void require_abi() {
+    static const bool checked = [] {
+        const char* actual = fit_arael_abi();
+        if (!actual || std::strcmp(actual, "1:e08587a79feaeb81eb83344493be1a0d") != 0)
+            throw std::runtime_error(std::string("Fit ABI mismatch, expected 1:e08587a79feaeb81eb83344493be1a0d, got ") +
+                                     (actual ? actual : "null") +
+                                     ". Regenerate the bindings and rebuild the library and client.");
+        return true;
+    }();
+    (void)checked;
+}
 } // namespace ffi
 
 inline LmConfig::LmConfig(LmPreset p) {
+    ffi::require_abi();
     ffi::fit_lm_config(uint32_t(p), this);
 }
 
 inline SparseOptions::SparseOptions() {
+    ffi::require_abi();
     ffi::fit_sparse_options(this);
 }
 
 /// Drop arael log messages above `level` (Info -- everything -- is
 /// the default). Process-wide: all models and roots share it.
 inline void set_log_level(LogLevel level) {
+    ffi::require_abi();
     ffi::fit_set_log_level(uint32_t(level));
 }
 
@@ -670,6 +693,7 @@ inline void set_log_level(LogLevel level) {
 /// it must be safe to call from any thread; an exception it throws is
 /// dropped. Must not be called from inside a sink.
 inline void set_log_sink(std::function<void(LogLevel, const char*)> sink) {
+    ffi::require_abi();
     using Sink = std::function<void(LogLevel, const char*)>;
     static std::mutex installing;
     static std::unique_ptr<Sink> installed;
@@ -696,11 +720,13 @@ inline void set_log_sink(std::function<void(LogLevel, const char*)> sink) {
 /// spawns them again. Process-wide. Without the `threads` feature no
 /// worker is ever spawned and it returns at once.
 inline void pool_shutdown() {
+    ffi::require_abi();
     ffi::fit_pool_shutdown();
 }
 
 /// The arael version the shim was built with (arael::AraelVersion).
 inline AraelVersion arael_version() {
+    ffi::require_abi();
     AraelVersion v{};
     ffi::fit_arael_version(&v);
     return v;
@@ -710,6 +736,7 @@ inline AraelVersion arael_version() {
 /// library; another library keeps its own. Active solvers and graphs
 /// keep their kernels. Leaves the disk cache intact.
 inline void flush_gpu_kernels() {
+    ffi::require_abi();
     ffi::fit_gpu_flush();
 }
 
@@ -720,6 +747,7 @@ inline void flush_gpu_kernels() {
 ///     if (has_gpu_runtime(GpuBackend::Cuda))
 ///         opts.gpu = GpuBackend::Cuda;
 inline bool has_gpu_runtime(GpuBackend backend) {
+    ffi::require_abi();
     return ffi::fit_gpu_runtime(static_cast<uint32_t>(backend));
 }
 
@@ -731,6 +759,7 @@ inline bool has_gpu_runtime(GpuBackend backend) {
 ///     for (const auto& gpu : available_gpus())
 ///         puts(gpu.name);
 inline std::vector<GpuInfo> available_gpus() {
+    ffi::require_abi();
     std::vector<GpuInfo> out(ffi::fit_gpu_available(nullptr, 0));
     if (!out.empty()) {
         // a device gone between the two calls leaves fewer
@@ -750,6 +779,7 @@ inline std::vector<GpuInfo> available_gpus() {
 ///         opts.mixed_precision = !arael::has_f64(gpu->backend);   // Metal: f64 solves factor in f32
 ///     }
 inline option<GpuInfo> detect_gpu() {
+    ffi::require_abi();
     GpuInfo gpu{};
     if (ffi::fit_gpu_detect(&gpu))
         return gpu;
@@ -2936,7 +2966,10 @@ private:
 /// The `Fit` model. Owns the Rust-side object; move-only.
 class Fit {
 public:
-    Fit() : h_(ffi::fit_new()) {}
+    Fit() {
+        ffi::require_abi();
+        h_ = ffi::fit_new();
+    }
     ~Fit() { if (h_) ffi::fit_free(h_); }
     Fit(const Fit&) = delete;
     Fit& operator=(const Fit&) = delete;
@@ -3079,10 +3112,15 @@ private:
 /// Move-only.
 class LmSession {
 public:
-    LmSession() : s_(ffi::fit_session_new(nullptr)) {}
+    LmSession() {
+        ffi::require_abi();
+        s_ = ffi::fit_session_new(nullptr);
+    }
     /// Session over explicit backend options (see SparseOptions).
-    explicit LmSession(const SparseOptions& opts)
-        : s_(ffi::fit_session_new(&opts)) {}
+    explicit LmSession(const SparseOptions& opts) {
+        ffi::require_abi();
+        s_ = ffi::fit_session_new(&opts);
+    }
     ~LmSession() { if (s_) ffi::fit_session_free(s_); }
     LmSession(const LmSession&) = delete;
     LmSession& operator=(const LmSession&) = delete;

@@ -948,6 +948,7 @@ pub fn emit(model: &Model, model_crate: &str) -> Result<String, String> {
 pub fn emit_body(model: &Model, model_crate: &str) -> Result<String, String> {
     let root = &model.root;
     let root_sn = snake(root);
+    let abi = crate::abi::identifier(model)?;
     let fp = &model.precision;
     let handle = format!("{root}Handle");
     // The cost-table surface exists only for `#[arael(root, jacobian)]`
@@ -2578,6 +2579,12 @@ pub extern \"C\" fn {root_sn}_pool_shutdown() {{
 #[no_mangle]
 pub extern \"C\" fn {root_sn}_gpu_flush() {{
     arael::simple_lm::GpuDevice::flush();
+}}
+
+/// The solver ABI revision and model ID. Returns a static C string.
+#[no_mangle]
+pub extern \"C\" fn {root_sn}_arael_abi() -> *const c_char {{
+    c\"{abi}\".as_ptr()
 }}
 
 /// The arael version the shim was built with; `pre` points at a static

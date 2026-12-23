@@ -925,3 +925,5 @@ struct CovError {
 };
 
 } // namespace arael
+
+namespace arael { constexpr unsigned solver_abi_revision = 1; }

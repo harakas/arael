@@ -7,8 +7,12 @@ describes it."""
 import ctypes
 import os
 import struct
+import threading as _threading
 
 from . import _fit_ffi as _f
+if getattr(_f, "_ABI", None) != b"1:e08587a79feaeb81eb83344493be1a0d":
+    raise ImportError("Fit and _fit_ffi.py have different ABIs. Regenerate the bindings.")
+
 from .arael import columns as _cols
 from .arael import math as _m
 from .arael import transform as _tf
@@ -35,6 +39,7 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _lib = None
+_load_lock = _threading.Lock()
 
 
 def load(path=None):
@@ -43,8 +48,13 @@ def load(path=None):
     Resolution: explicit path, $ARAEL_CAPI, then the conventional
     cargo build locations next to the package."""
     global _lib
-    if _lib is not None:
-        return
+    if _lib is None:
+        with _load_lock:
+            if _lib is None:
+                _lib = _load(path)
+
+
+def _load(path):
     pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     names = ["lib{}.so", "lib{}.dylib", "{}.dll"]
     tried = []
@@ -60,9 +70,9 @@ def load(path=None):
         if not os.path.exists(c):
             tried.append(c)
             continue
-        _lib = ctypes.CDLL(c)
-        _f.bind(_lib)
-        return
+        candidate = ctypes.CDLL(c)
+        _f.bind(candidate, c)
+        return candidate
     raise AraelError(-1, "no capi cdylib found; build it with "
         "`cargo build --release -p <crate>-capi` or set ARAEL_CAPI. "
         "Tried: " + ", ".join(tried))

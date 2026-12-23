@@ -25,6 +25,24 @@ fn find_compiler() -> Option<&'static str> {
 }
 
 #[test]
+fn cxx_rejects_an_incompatible_library_before_passing_any_values() {
+    let Some(cc) = find_compiler() else {
+        eprintln!("cxx ABI check: no C++ compiler found, skipping");
+        return;
+    };
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cxx_abi");
+    let status = Command::new(cc)
+        .args(["-std=c++17", "-O2", "-DNDEBUG", "-I"])
+        .arg(runner.join("../model/cxx/include"))
+        .arg(runner.join("tests/abi_main.cpp"))
+        .arg("-o").arg(&bin)
+        .status().expect("C++ compiler");
+    assert!(status.success(), "ABI test compilation failed");
+    assert!(Command::new(bin).status().unwrap().success());
+}
+
+#[test]
 fn cxx_interface_matches_rust_exactly() {
     let Some(cc) = find_compiler() else {
         eprintln!("cxx parity: no C++ compiler found, skipping");

@@ -1266,3 +1266,5 @@ def __getattr__(name):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     warnings.warn(f"{name} is renamed to {new}", DeprecationWarning, stacklevel=2)
     return globals()[new]
+
+_ABI_REVISION = 1

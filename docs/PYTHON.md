@@ -35,6 +35,16 @@ explicit `load(path)`, `$ARAEL_CAPI`, or the cargo build directories
 next to the package. A crate with several roots gives one module per
 root (`from cxx_mr import line, decay`).
 
+`load()` checks the library's application binary interface (ABI) for
+this root. The solver revision and exported model layout must match the
+generated package. A mismatch or missing symbol raises `AraelError`.
+You can retry with `load(path)` after a failed load. A successful load
+keeps that library for the lifetime of the module.
+
+After an incompatible change, run `cargo arael export`, rebuild the
+library and update the Python package together. Older packages have
+no check.
+
 The examples below use the cxx-tests fixture
 (`cxx-tests/model/src/lib.rs`). Its root `Fit` has parameters `m`,
 `c` and these collections:

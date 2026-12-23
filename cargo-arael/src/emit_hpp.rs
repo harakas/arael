@@ -128,7 +128,7 @@ fn collection_cpp(
     let elem = f.of.as_deref().ok_or("collection without element")?;
     let prefix = format!("{sym_prefix}_{field}");
     let container = f.container.as_deref().unwrap_or("vec");
-    let refs_flavor = f.spelled.as_deref().unwrap_or("").contains("refs::");
+    let refs_flavor = f.is_refs_collection();
     // The view class is named by the container's nature -- nothing else
     // about the wrapper says how it stores or behaves.
     let kind = match container { "deque" => "Deque", "arena" => "Arena", _ => "Vec" };
@@ -600,6 +600,8 @@ pub fn deps(t: &Type) -> Vec<&str> {
 pub fn emit(model: &Model, ns: &str) -> Result<String, String> {
     let root = &model.root;
     let root_sn = snake(root);
+    let abi = crate::abi::identifier(model)?;
+    let revision = crate::abi::REVISION;
     let fp = float_cpp(&model.precision);
     let mut cpp = Cpp { ffi: String::new(), body: String::new() };
 
@@ -913,6 +915,7 @@ private:
          void {root_sn}_set_log_sink(void (*)(void*, uint32_t, const char*), void*);\n\
          void {root_sn}_pool_shutdown(void);\n\
          void {root_sn}_gpu_flush(void);\n\
+         const char* {root_sn}_arael_abi(void);\n\
          void {root_sn}_arael_version(AraelVersion*);\n\
          uint64_t {root_sn}_gpu_available(GpuInfo*, uint64_t);\n\
          bool {root_sn}_gpu_detect(GpuInfo*);\n\
@@ -947,10 +950,13 @@ private:
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #include \"arael/math.hpp\"
@@ -958,6 +964,9 @@ private:
 #include \"arael/solver.hpp\"
 
 namespace {ns} {{
+
+static_assert(arael::solver_abi_revision == {revision},
+              \"{root} and arael/solver.hpp have different ABIs. Regenerate the bindings.\");
 
 /// The arael value vocabulary this interface uses, re-exported so a
 /// single `using namespace {ns};` brings the model AND the math.
@@ -1055,19 +1064,35 @@ namespace ffi {{
 {opaque_decls}
 extern \"C\" {{
 {ffi_decls}}}
+
+// Options, sessions and free functions can all be used before the root.
+inline void require_abi() {{
+    static const bool checked = [] {{
+        const char* actual = {root_sn}_arael_abi();
+        if (!actual || std::strcmp(actual, \"{abi}\") != 0)
+            throw std::runtime_error(std::string(\"{root} ABI mismatch, expected {abi}, got \") +
+                                     (actual ? actual : \"null\") +
+                                     \". Regenerate the bindings and rebuild the library and client.\");
+        return true;
+    }}();
+    (void)checked;
+}}
 }} // namespace ffi
 
 inline LmConfig::LmConfig(LmPreset p) {{
+    ffi::require_abi();
     ffi::{root_sn}_lm_config(uint32_t(p), this);
 }}
 
 inline SparseOptions::SparseOptions() {{
+    ffi::require_abi();
     ffi::{root_sn}_sparse_options(this);
 }}
 
 /// Drop arael log messages above `level` (Info -- everything -- is
 /// the default). Process-wide: all models and roots share it.
 inline void set_log_level(LogLevel level) {{
+    ffi::require_abi();
     ffi::{root_sn}_set_log_level(uint32_t(level));
 }}
 
@@ -1078,6 +1103,7 @@ inline void set_log_level(LogLevel level) {{
 /// it must be safe to call from any thread; an exception it throws is
 /// dropped. Must not be called from inside a sink.
 inline void set_log_sink(std::function<void(LogLevel, const char*)> sink) {{
+    ffi::require_abi();
     using Sink = std::function<void(LogLevel, const char*)>;
     static std::mutex installing;
     static std::unique_ptr<Sink> installed;
@@ -1104,11 +1130,13 @@ inline void set_log_sink(std::function<void(LogLevel, const char*)> sink) {{
 /// spawns them again. Process-wide. Without the `threads` feature no
 /// worker is ever spawned and it returns at once.
 inline void pool_shutdown() {{
+    ffi::require_abi();
     ffi::{root_sn}_pool_shutdown();
 }}
 
 /// The arael version the shim was built with (arael::AraelVersion).
 inline AraelVersion arael_version() {{
+    ffi::require_abi();
     AraelVersion v{{}};
     ffi::{root_sn}_arael_version(&v);
     return v;
@@ -1118,6 +1146,7 @@ inline AraelVersion arael_version() {{
 /// library; another library keeps its own. Active solvers and graphs
 /// keep their kernels. Leaves the disk cache intact.
 inline void flush_gpu_kernels() {{
+    ffi::require_abi();
     ffi::{root_sn}_gpu_flush();
 }}
 
@@ -1128,6 +1157,7 @@ inline void flush_gpu_kernels() {{
 ///     if (has_gpu_runtime(GpuBackend::Cuda))
 ///         opts.gpu = GpuBackend::Cuda;
 inline bool has_gpu_runtime(GpuBackend backend) {{
+    ffi::require_abi();
     return ffi::{root_sn}_gpu_runtime(static_cast<uint32_t>(backend));
 }}
 
@@ -1139,6 +1169,7 @@ inline bool has_gpu_runtime(GpuBackend backend) {{
 ///     for (const auto& gpu : available_gpus())
 ///         puts(gpu.name);
 inline std::vector<GpuInfo> available_gpus() {{
+    ffi::require_abi();
     std::vector<GpuInfo> out(ffi::{root_sn}_gpu_available(nullptr, 0));
     if (!out.empty()) {{
         // a device gone between the two calls leaves fewer
@@ -1158,6 +1189,7 @@ inline std::vector<GpuInfo> available_gpus() {{
 ///         opts.mixed_precision = !arael::has_f64(gpu->backend);   // Metal: f64 solves factor in f32
 ///     }}
 inline option<GpuInfo> detect_gpu() {{
+    ffi::require_abi();
     GpuInfo gpu{{}};
     if (ffi::{root_sn}_gpu_detect(&gpu))
         return gpu;
@@ -1263,7 +1295,10 @@ using SolveResult = result<LmResult, SolveError>;
 {body}/// The `{root}` model. Owns the Rust-side object; move-only.
 class {root} {{
 public:
-    {root}() : h_(ffi::{root_sn}_new()) {{}}
+    {root}() {{
+        ffi::require_abi();
+        h_ = ffi::{root_sn}_new();
+    }}
     ~{root}() {{ if (h_) ffi::{root_sn}_free(h_); }}
     {root}(const {root}&) = delete;
     {root}& operator=(const {root}&) = delete;
@@ -1355,10 +1390,15 @@ private:
 /// Move-only.
 class LmSession {{
 public:
-    LmSession() : s_(ffi::{root_sn}_session_new(nullptr)) {{}}
+    LmSession() {{
+        ffi::require_abi();
+        s_ = ffi::{root_sn}_session_new(nullptr);
+    }}
     /// Session over explicit backend options (see SparseOptions).
-    explicit LmSession(const SparseOptions& opts)
-        : s_(ffi::{root_sn}_session_new(&opts)) {{}}
+    explicit LmSession(const SparseOptions& opts) {{
+        ffi::require_abi();
+        s_ = ffi::{root_sn}_session_new(&opts);
+    }}
     ~LmSession() {{ if (s_) ffi::{root_sn}_session_free(s_); }}
     LmSession(const LmSession&) = delete;
     LmSession& operator=(const LmSession&) = delete;

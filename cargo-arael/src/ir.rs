@@ -81,6 +81,10 @@ pub struct Constraint {
 }
 
 impl Field {
+    pub(crate) fn is_refs_collection(&self) -> bool {
+        self.spelled.as_deref().is_some_and(|s| s.contains("refs::"))
+    }
+
     /// Built-in component precision. Aliases and older sidecars encode
     /// f32 with a trailing F and default to f64.
     pub(crate) fn component_is_f32(&self) -> bool {

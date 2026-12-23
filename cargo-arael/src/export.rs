@@ -795,7 +795,11 @@ add_library(arael::{target} ALIAS arael_{target})
     for (name, content) in MATH_HEADERS {
         // Vendored copy: the marker line makes it overwritable on
         // regeneration (the source of truth ships with cargo-arael).
-        let stamped = format!("// {MARKER} (vendored math header). Do not edit.\n{content}");
+        let mut stamped = format!("// {MARKER} (vendored math header). Do not edit.\n{content}");
+        if *name == "solver.hpp" {
+            stamped.push_str(&format!("\nnamespace arael {{ constexpr unsigned solver_abi_revision = {}; }}\n",
+                crate::abi::REVISION));
+        }
         files.push((PathBuf::from(format!("cxx/include/arael/{name}")), stamped));
     }
     Ok(files)
@@ -831,7 +835,10 @@ from . import arael  # noqa: F401
         files.push((PathBuf::from(format!("python/{ns}/{sn}.py")), api_py));
     }
     for (name, content) in PY_SUPPORT {
-        let stamped = format!("# {MARKER} (vendored python support). Do not edit.\n{content}");
+        let mut stamped = format!("# {MARKER} (vendored python support). Do not edit.\n{content}");
+        if *name == "solver.py" {
+            stamped.push_str(&format!("\n_ABI_REVISION = {}\n", crate::abi::REVISION));
+        }
         files.push((PathBuf::from(format!("python/{ns}/arael/{name}")), stamped));
     }
     Ok(files)

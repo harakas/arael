@@ -182,6 +182,20 @@ namespace is the arael version the shim was built with, an
 `AraelVersion`: `major`, `minor`, `patch` and `pre`, the tag after the
 dash (`"dev"` in `0.9.0-dev`, empty for a release).
 
+### Matching the library to the header
+
+The generated C++ interface checks the library's application binary
+interface (ABI) on first use of each root. The solver revision and
+exported model layout must match. Constructing `SparseOptions` or
+`LmSession` first also runs the check. A mismatch throws
+`std::runtime_error`. A missing query can cause a link or load error.
+
+After an incompatible change, run `cargo arael export` and rebuild the
+library and its consumers together. Older clients have no check. Direct
+C callers should compare the string from the root's query (for example
+`const char* fit_arael_abi(void)`) with the ID from their export before
+making other calls. The library owns the string.
+
 ## The generated interface
 
 The generated interface lives in a namespace named after the model

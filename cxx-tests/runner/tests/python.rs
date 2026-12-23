@@ -31,9 +31,17 @@ fn python_interface_matches_rust_exactly() {
         .status().expect("cargo spawn");
     assert!(status.success(), "capi build failed");
 
+    let lib = ws.join("target/release").join(format!("{}cxx_fit_capi{}",
+        std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+    let status = Command::new("python3")
+        .arg(ws.join("runner/tests/abi_main.py"))
+        .env("ARAEL_CAPI", &lib)
+        .status().expect("python spawn");
+    assert!(status.success(), "Python ABI checks failed");
+
     let out = Command::new("python3")
         .arg(ws.join("runner/tests/parity_main.py"))
-        .env("ARAEL_CAPI", ws.join("target/release/libcxx_fit_capi.so"))
+        .env("ARAEL_CAPI", &lib)
         .env("ARAEL_PARITY_JSON", Path::new(env!("CARGO_TARGET_TMPDIR")).join("python_parity_fit.json"))
         .output().expect("python spawn");
     assert!(out.status.success(), "python run failed: {}",
