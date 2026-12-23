@@ -307,7 +307,9 @@ pub struct GpuSchurParams {
     /// lanes keeps 36 of 64 lane-products busy with one group, 36 of 48
     /// with two) and take more registers and shared memory. `None` (the
     /// default) takes two when they issue more than 10% fewer products over
-    /// the reduction's tiles than one, else one. For large direct f64
+    /// the reduction's tiles than one, else one; on an Apple GPU also one
+    /// where every tile is summed by rows ([`row_lanes`](Self::row_lanes)),
+    /// whose products do not go by groups. For large direct f64
     /// reductions on CUDA, arael may set this to one based on the
     /// coupling layout and the device's L2 cache size.
     pub tile_groups: Option<u32>,
@@ -397,13 +399,16 @@ impl GpuSchurParams {
     }
 
     /// The [`tile_order`](Self::tile_order) used on the device `arch`: the
-    /// value set, else [`TileOrder::Columns`] on a discrete GPU and
-    /// [`TileOrder::Pairs`] on an integrated one: an Apple GPU, where the
-    /// columns' order is not measured. The other integrated GPUs and the
-    /// CPU device run one unit a block and take the tiles in storage order
-    /// whatever this says.
+    /// value set, else [`TileOrder::Columns`] on a discrete GPU and on an
+    /// Apple GPU, [`TileOrder::Pairs`] on the others. Those, the other
+    /// integrated GPUs and the CPU device, run one unit a block and take the
+    /// tiles in storage order whatever this says.
     pub fn tile_order_on(&self, arch: &crate::Arch) -> TileOrder {
-        self.tile_order.unwrap_or(if arch.integrated { TileOrder::Pairs } else { TileOrder::Columns })
+        self.tile_order.unwrap_or(match arch.vendor {
+            crate::Vendor::Apple => TileOrder::Columns,
+            _ if arch.integrated => TileOrder::Pairs,
+            _ => TileOrder::Columns,
+        })
     }
 
     /// The [`root_w`](Self::root_w) used on the device `arch`: the value
@@ -1368,14 +1373,22 @@ impl<D: Device> GpuSchur<D> {
         // a unit wider than the device's lockstep width takes a block alone:
         // its barrier is the block's
         let warps = if lanes == dev.arch().warp { params.tile_warps_on(dev.arch()) } else { 1 };
-        let groups = params.tile_groups.unwrap_or_else(|| tile_groups(&p.words, p.nt as usize, lanes));
         let elem = if params.f32_reduction { 4 } else { 8 };
         let widths = TileWidths { kw_cap: p.kw_cap, ew_cap: p.ew_cap, kw_max: p.kw_max, ew_max: p.ew_max, lanes, elem };
-        let set = (params.tile_warps.is_some() && lanes == dev.arch().warp, params.tile_groups.is_some());
-        let (tile_warps, tile_groups, mut tile_shared) = fit_tiles(&widths, (warps, groups), set, dev.arch().shared_bytes)?;
         // without pairs the tiles are only copied: no shared memory for sums
         let by_rows = params.row_lanes && params.root_w != Some(false) && p.np > 0;
-        let rows = if by_rows { RowTiles::new(&widths, tile_warps, tile_groups, dev.arch().shared_bytes) } else { None };
+        let rows_of = |warps, groups| if by_rows { RowTiles::new(&widths, warps, groups, dev.arch().shared_bytes) } else { None };
+        let groups = params.tile_groups.unwrap_or_else(|| {
+            // tiles summed by rows leave the lane groups only the last sums
+            if dev.arch().vendor == crate::Vendor::Apple && rows_only(&p.words, p.nk as usize, p.ew_max) && rows_of(warps, 1).is_some() {
+                1
+            } else {
+                tile_groups(&p.words, p.nt as usize, lanes)
+            }
+        });
+        let set = (params.tile_warps.is_some() && lanes == dev.arch().warp, params.tile_groups.is_some());
+        let (tile_warps, tile_groups, mut tile_shared) = fit_tiles(&widths, (warps, groups), set, dev.arch().shared_bytes)?;
+        let rows = rows_of(tile_warps, tile_groups);
         let root_w = params.root_w_on(dev.arch(), rows.is_some());
         if let Some(r) = &rows {
             tile_shared = r.shared_bytes;
@@ -2744,6 +2757,16 @@ fn tile_groups(words: &[u32], nt: usize, lanes: u32) -> u32 {
     if (two as f64) < (1.0 - TWO_GROUPS_SAVING) * one as f64 { 2 } else { 1 }
 }
 
+/// Whether every tile with pairs can be summed by rows
+/// ([`GpuSchurParams::row_lanes`]) in the plan `words` of `nk` kept blocks:
+/// each kept block's observers have one size (`SK_PAIR_DIMS`), of the widest
+/// eliminated block's `ew_max` columns.
+fn rows_only(words: &[u32], nk: usize, ew_max: usize) -> bool {
+    let dims = &words[words[SK_PAIR_DIMS] as usize..][..nk];
+    // no columns: a kept block without observers, so without pairs
+    dims.iter().all(|&d| d & PAIR_MIXED == 0 && matches!((d >> 8) as usize & 0xff, we if we == 0 || we == ew_max))
+}
+
 /// The products `k_schur_tiles` issues over the plan's `nt` tiles
 /// (`words`) with `groups` groups of a unit of `lanes` lanes, per column of
 /// the pairs' eliminated blocks: per tile, its pairs over the groups times
@@ -2895,10 +2918,10 @@ mod tests {
         assert_eq!(devices.each_ref().map(|a| unset.tile_warps_on(a)), [4, 8, 1, 1]);
         let set = GpuSchurParams { tile_warps: Some(2), ..unset };
         assert_eq!(devices.each_ref().map(|a| set.tile_warps_on(a)), [2; 4]);
-        // the tiles' order: by columns on a discrete GPU, by pairs on an
-        // integrated one, unless set
+        // the tiles' order: by columns on a discrete and on an Apple GPU, by
+        // pairs on the others, unless set
         use TileOrder::{Columns, Pairs};
-        assert_eq!(devices.each_ref().map(|a| unset.tile_order_on(a)), [Columns, Pairs, Pairs, Pairs]);
+        assert_eq!(devices.each_ref().map(|a| unset.tile_order_on(a)), [Columns, Columns, Pairs, Pairs]);
         let set = GpuSchurParams { tile_order: Some(Columns), ..unset };
         assert_eq!(devices.each_ref().map(|a| set.tile_order_on(a)), [Columns; 4]);
         // S from W alone: where tiles are summed by rows and on an
@@ -4301,6 +4324,39 @@ mod tests {
         assert_eq!(groups((6, 6, false, 1)), 1);
         // no pairs, as in a whole system's plan
         assert_eq!(groups((6, 6, false, 0)), 1);
+    }
+
+    /// Tiles that are all summed by rows take one lane group on an Apple GPU,
+    /// where the tiles' products would choose two; a reduction with points of
+    /// two widths, and one told not to take rows, keep the products' choice,
+    /// as every reduction does on the other devices. S is the CPU's.
+    #[test]
+    fn tiles_by_rows_take_one_group_on_an_apple_gpu() {
+        let dev = device();
+        let apple = dev.arch().vendor == crate::Vendor::Apple;
+        for uniform in [true, false] {
+            let (h, _, rhs, elim) = if uniform { ba_like_uniform(40, 300, 0, 5) } else { ba_like(40, 300, 5) };
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
+            assert_eq!(rows_only(&p.words, p.nk as usize, p.ew_max), uniform);
+            let by_products = tile_groups(&p.words, p.nt as usize, dev.arch().warp.max(PLANE));
+            assert_eq!(by_products, 2, "the fixture's tiles choose two groups");
+            let mut s_cpu = sym.alloc_s::<f64>();
+            let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+            schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+            for wide in wides(&*dev) {
+                for row_lanes in [true, false] {
+                    let params = GpuSchurParams { row_lanes, ..Default::default() };
+                    let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                    let one = apple && uniform && row_lanes;
+                    assert_eq!(g.tile_groups(), if one { 1 } else { by_products }, "{wide:?}, uniform {uniform}, rows {row_lanes}");
+                    assert!(!one || g.row_lanes());
+                    g.reduce(h.vals(), &rhs).unwrap();
+                    let es = err_max(&g.download().unwrap().0, s_cpu.vals());
+                    assert!(es < 1e-12, "{wide:?}, uniform {uniform}, rows {row_lanes}: S err/max {es}");
+                }
+            }
+        }
     }
 
     /// A tile of S on 64 lanes, as on a 64-lane wavefront, is the tile on
