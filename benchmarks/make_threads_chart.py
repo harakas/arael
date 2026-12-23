@@ -28,20 +28,20 @@ THREADS = [1, 2, 4, 8]
 # The GPU runs add ARAEL_GPU=cuda and --features gpu-cuda at BENCH_THREADS=8,
 # with Ceres's cuda row (benchmarks/README.md, "Ceres with CUDA").
 #
-# The data: 2026-12-21, arael 0.11.0-dev (d16b2666), rustc 1.99.1 with the
+# The data: 2026-12-23, arael 0.11.0-dev (427a46f7), rustc 1.99.1 with the
 # repository's flags, Ceres master bda17cf3 (unreleased) with SuiteSparse
 # 7.6.1, OpenBLAS 0.3.26 and cuDSS 1.0.0, CUDA 12.9; one run of each.
-# full-iter's standard error is at most 0.8% in every cell but Ceres's
-# bundle adjustment at 2 threads (2.6%).
+# full-iter's standard error is at most 1.0% in every cell but Ceres's
+# bundle adjustment at 2 threads (2.2%).
 PANELS = [
     # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
     # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky$', on the
     # GPU 'arael LM f64$,arael LM f32$,ceres sparse_cholesky cuda$'.
     # Ceres is sparse_cholesky, its best validated configuration on this scene.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [264.08, 147.25, 86.23, 59.46], "arael", 17.26),
-        ("arael (f32)", [193.60, 106.18, 60.38, 41.13], "arael", 4.49),
-        ("Ceres (LM)", [961.78, 655.06, 494.45, 409.51], "other", 79.09),
+        ("arael (f64)", [263.94, 146.67, 86.53, 59.76], "arael", 17.25),
+        ("arael (f32)", [194.84, 106.32, 60.62, 41.34], "arael", 4.46),
+        ("Ceres (LM)", [956.14, 652.90, 492.37, 407.28], "other", 79.04),
     ]),
     # benchmarks/bal: BAL_ONLY=372
     # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur$',
@@ -49,9 +49,9 @@ PANELS = [
     # arael is its Schur route, Ceres sparse_schur; the iterative rows are
     # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [179.34, 101.80, 63.13, 44.31], "arael", 9.11),
-        ("arael (f32)", [117.50, 65.40, 39.97, 27.47], "arael", 2.52),
-        ("Ceres (LM)", [253.96, 161.62, 92.30, 60.94], "other", 92.69),
+        ("arael (f64)", [178.43, 101.18, 63.04, 44.26], "arael", 8.93),
+        ("arael (f32)", [117.58, 66.18, 39.90, 27.52], "arael", 2.47),
+        ("Ceres (LM)", [253.59, 160.60, 91.84, 60.97], "other", 92.49),
     ]),
 ]
 
@@ -219,8 +219,7 @@ def legend(s, c):
 
 
 def arael_version():
-    """The workspace version ("0.11.0-dev"), read so the stamp cannot drift
-    from the code."""
+    """Read the workspace version, so the stamp cannot drift from the code."""
     import os, re
     here = os.path.dirname(os.path.abspath(__file__))
     root = here
@@ -232,7 +231,8 @@ def arael_version():
             if 'name = "arael"' in text:
                 m = re.search(r'^version = "([^"]+)"', text, re.M)
                 if m:
-                    return m.group(1)
+                    # A dev tree's chart is for the release it is heading to.
+                    return m.group(1).removesuffix("-dev")
         root = os.path.dirname(root)
     raise SystemExit("cannot find the arael version in any parent Cargo.toml")
 
@@ -270,8 +270,7 @@ def render(theme):
 def main():
     import os
     here = os.path.dirname(os.path.abspath(__file__))
-    # The directory is the release the chart is for: 0.11.0-dev goes to v0.11.0.
-    out = os.path.join(here, "charts", f"v{arael_version().removesuffix('-dev')}")
+    out = os.path.join(here, "charts", f"v{arael_version()}")
     os.makedirs(out, exist_ok=True)
     for theme in THEMES:
         path = os.path.join(out, f"threads-{theme}.svg")

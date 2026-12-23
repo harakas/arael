@@ -123,7 +123,7 @@
 //! [Threads](#threads) and [Solving on a GPU](#solving-on-a-gpu)).
 //!
 //! Landmark SLAM at 1200 poses and bundle adjustment on Ladybug-372 run
-//! 4 to 4.7 times faster on eight threads than on one, and 15 to 47 times
+//! 4 to 4.7 times faster on eight threads than on one, and 15 to 48 times
 //! faster on an NVIDIA GeForce RTX 4090 GPU.
 //!
 //! # Scope
