@@ -17,46 +17,46 @@
 # Per panel: (title, [ (label, full_iter_ms, first_iter_ms, kind) ]).
 # full-iter is one complete iteration (the second iteration of the full solve,
 # median of the rounds). first-iter is one iteration plus the setup paid once.
-# Their difference is the setup, which the second chart draws. 2026-11-29, 32
+# Their difference is the setup, which the second chart draws. 2026-12-23, 32
 # rounds; one row per system, its best validated configuration by total time.
 # kind: "arael" solid blue, "other" neutral, "arael*" adds a star to the value.
 # full_iter None -> italic text row (did not converge).
 PANELS = [
     ("M3500 (2D, 10.5k params)", [
-        ("arael (f32)", 1.38, 2.69, "arael"),
-        ("arael (f64)", 1.61, 2.96, "arael"),
-        ("SymForce (f32)", 3.55, 18.00, "other"),
-        ("g2o (GN)", 3.59, 7.45, "other"),
-        ("Ceres (LM)", 4.92, 11.83, "other"),
-        ("factrs (GN)", 5.76, 11.51, "other"),
-        ("GTSAM (GN)", 13.49, 13.51, "other"),
+        ("arael (f32)", 1.38, 2.65, "arael"),
+        ("arael (f64)", 1.65, 2.96, "arael"),
+        ("SymForce (f32)", 3.51, 17.81, "other"),
+        ("g2o (GN)", 3.58, 7.39, "other"),
+        ("Ceres (LM)", 4.92, 11.84, "other"),
+        ("factrs (GN)", 6.22, 12.10, "other"),
+        ("GTSAM (GN)", 13.48, 13.52, "other"),
     ]),
     ("city10000 (2D, 30k params)", [
-        ("arael (f32)", 7.06, 12.39, "arael"),
-        ("arael (f64)", 8.88, 14.24, "arael"),
-        ("g2o (GN)", 17.91, 32.50, "other"),
-        ("SymForce (f64)", 21.93, 90.07, "other"),
-        ("Ceres (LM)", 22.20, 47.57, "other"),
-        ("factrs (GN)", 23.66, 47.78, "other"),
+        ("arael (f32)", 7.15, 12.46, "arael"),
+        ("arael (f64)", 8.85, 14.21, "arael"),
+        ("g2o (GN)", 17.86, 32.22, "other"),
+        ("SymForce (f64)", 21.81, 89.15, "other"),
+        ("Ceres (LM)", 22.14, 47.37, "other"),
+        ("factrs (GN)", 23.45, 46.57, "other"),
         ("GTSAM", None, None, "other"),
     ]),
     ("sphere2500 (3D, 15k params)", [
-        ("arael (f32)", 10.44, 11.35, "arael"),
-        ("arael (f64)", 15.05, 16.11, "arael"),
-        ("g2o (LM)", 19.21, 23.68, "other"),
-        ("Ceres (LM)", 24.02, 35.82, "other"),
-        ("factrs (GN)", 26.16, 43.46, "other"),
-        ("GTSAM (GN)", 28.25, 27.52, "other"),
-        ("SymForce (f32)", 73.35, 95.92, "other"),
+        ("arael (f32)", 10.24, 11.14, "arael"),
+        ("arael (f64)", 14.93, 15.86, "arael"),
+        ("g2o (LM)", 19.17, 23.62, "other"),
+        ("Ceres (LM)", 23.91, 35.95, "other"),
+        ("factrs (GN)", 27.31, 47.05, "other"),
+        ("GTSAM (GN)", 27.88, 27.82, "other"),
+        ("SymForce (f32)", 73.08, 95.55, "other"),
     ]),
     ("parking-garage (3D, 10k params)", [
-        ("arael (f32)", 2.74, 3.39, "arael*"),
-        ("arael (f64)", 3.18, 3.90, "arael"),
-        ("g2o (GN)", 6.59, 12.44, "other"),
-        ("SymForce (f32)", 9.57, 28.80, "other"),
-        ("Ceres (LM)", 12.70, 27.31, "other"),
-        ("GTSAM (GN)", 13.48, 13.56, "other"),
-        ("factrs (GN)", 20.46, 44.24, "other"),
+        ("arael (f32)", 2.61, 3.22, "arael*"),
+        ("arael (f64)", 3.14, 3.80, "arael"),
+        ("g2o (GN)", 6.56, 12.39, "other"),
+        ("SymForce (f32)", 9.44, 28.50, "other"),
+        ("Ceres (LM)", 12.76, 27.37, "other"),
+        ("GTSAM (GN)", 13.42, 13.43, "other"),
+        ("factrs (GN)", 21.49, 44.95, "other"),
     ]),
 ]
 

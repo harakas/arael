@@ -68,8 +68,8 @@ system's rotation retraction, which decides how much of a large correction
 a single step lands.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/pgo-setup-dark.svg">
-  <img alt="2x2 bar charts, one per dataset: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/pgo-setup-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.11.0/pgo-setup-dark.svg">
+  <img alt="2x2 bar charts, one per dataset: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.11.0/pgo-setup-light.svg">
 </picture>
 
 The same four datasets with the setup drawn alongside the iteration it
@@ -86,7 +86,7 @@ from a source checkout.
 
 | system | version |
 |--------|---------|
-| arael | 0.10.0 (this tree) |
+| arael | 0.11.0 (this tree) |
 | Ceres | 2.2.0 (libceres-dev) |
 | g2o | 2023-08-06 snapshot (libg2o-dev) |
 | GTSAM | 4.2.0 (libgtsam-dev, python3-gtsam) |
@@ -231,7 +231,7 @@ and tiny-solver's problem/optimizer layer is hardwired f64 (its Factor
 trait alone is generic).
 
 On the parking garage both f32 builds stop short of the f64 solution
-(0.21-0.26 m) while well inside the cost gate -- a single-precision
+(0.21-0.27 m) while well inside the cost gate -- a single-precision
 floor on that dataset, not a solver defect; see the table note.
 
 ## Known solver behaviors (reported, not hidden)
@@ -332,7 +332,7 @@ same `PANELS` table -- one bar per system, its best validated
 configuration -- so they cannot disagree. After re-running the benchmark,
 update that table from the results below and re-run it.
 
-## Results (2026-11-29, Apple M4 Pro, single core enforced by the harness, 32 interleaved rounds)
+## Results (2026-12-23, Apple M4 Pro, single core enforced by the harness, 32 interleaved rounds)
 
 full-norm is relative to `arael LM f64` (the columns:
 [benchmarks/README.md](../README.md#reading-a-table)). The g2o PCG rows
@@ -342,36 +342,36 @@ notes below.
 ### M3500 (10500 parameters)
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    10.68 |   6(6) |    1.78 |      1.61 | 0.1 |     1.000 |        2.96 |    12.7 |   137.9130 |
-| arael LM f32    |    10.72 |   7(7) |    1.53 |      1.38 | 0.2 |     0.856 |        2.69 |    10.0 |   137.9200 |
-| factrs GN       |    39.78 |   6(6) |    6.63 |      5.76 | 0.3 |     3.573 |       11.51 |    21.0 |   137.9130 |
-| factrs LM       |    50.78 |   6(6) |    8.46 |      7.59 | 0.3 |     4.709 |       14.06 |    23.8 |   137.9130 |
-| factrs GN f32   |    58.38 |   9(9) |    6.49 |      5.89 | 0.3 |     3.654 |       12.39 |    17.4 |   137.9194 |
-| factrs LM f32   |    72.66 |   9(9) |    8.07 |      7.53 | 0.3 |     4.670 |       13.27 |    18.3 |   137.9194 |
-| ceres LM        |    35.44 |   6(6) |    5.91 |      4.92 | 0.2 |     3.050 |       11.83 |    22.4 |   137.9136 |
-| g2o LM          |    26.29 |   6(6) |    4.38 |      3.92 | 0.3 |     2.429 |        7.68 |    21.3 |   137.9136 |
-| g2o GN          |    24.32 |   6(6) |    4.05 |      3.59 | 0.2 |     2.228 |        7.45 |    21.0 |   137.9136 |
-| symforce LM     |    35.47 |   6(6) |    5.91 |      3.61 | 0.3 |     2.235 |       18.10 |    31.0 |   137.9136 |
-| symforce LM f32 |    35.10 |   6(6) |    5.85 |      3.55 | 0.4 |     2.202 |       18.00 |    27.9 |   137.9157 |
-| gtsam LM        |    97.96 |      6 |   16.33 |     16.54 | 0.2 |    10.255 |       16.51 |    87.0 |   137.9273 |
-| gtsam GN        |    79.30 |      6 |   13.22 |     13.49 | 0.3 |     8.363 |       13.51 |    85.6 |   137.9273 |
+| arael LM f64    |    11.00 |   6(6) |    1.83 |      1.65 | 0.2 |     1.000 |        2.96 |    12.8 |   137.9130 |
+| arael LM f32    |    10.69 |   7(7) |    1.53 |      1.38 | 0.2 |     0.832 |        2.65 |     9.9 |   137.9200 |
+| factrs GN       |    43.19 |   6(6) |    7.20 |      6.22 | 0.2 |     3.760 |       12.10 |    21.1 |   137.9130 |
+| factrs LM       |    54.63 |   6(6) |    9.11 |      8.19 | 0.3 |     4.952 |       14.74 |    23.9 |   137.9130 |
+| factrs GN f32   |    58.62 |   9(9) |    6.51 |      5.90 | 0.4 |     3.568 |       12.38 |    17.4 |   137.9194 |
+| factrs LM f32   |    72.61 |   9(9) |    8.07 |      7.56 | 0.4 |     4.568 |       13.19 |    18.4 |   137.9194 |
+| ceres LM        |    34.81 |   6(6) |    5.80 |      4.92 | 0.3 |     2.975 |       11.84 |    22.1 |   137.9136 |
+| g2o LM          |    26.08 |   6(6) |    4.35 |      3.90 | 0.2 |     2.360 |        7.62 |    21.2 |   137.9136 |
+| g2o GN          |    24.44 |   6(6) |    4.07 |      3.58 | 0.3 |     2.162 |        7.39 |    20.9 |   137.9136 |
+| symforce LM     |    35.34 |   6(6) |    5.89 |      3.64 | 0.4 |     2.200 |       18.12 |    31.0 |   137.9136 |
+| symforce LM f32 |    34.57 |   6(6) |    5.76 |      3.51 | 0.3 |     2.123 |       17.81 |    27.9 |   137.9157 |
+| gtsam LM        |    97.30 |      6 |   16.22 |     16.45 | 0.1 |     9.941 |       16.43 |    87.1 |   137.9273 |
+| gtsam GN        |    80.21 |      6 |   13.37 |     13.48 | 0.3 |     8.151 |       13.52 |    85.5 |   137.9273 |
 
 All 13 rows reach the common optimum, both precisions included.
 
 ### city10000 (30000 parameters)
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    65.39 |   7(7) |    9.34 |      8.88 | 0.1 |     1.000 |       14.24 |    34.0 |   511.9852 |
-| arael LM f32    |    53.25 |   6(7) |    7.61 |      7.06 | 0.1 |     0.796 |       12.39 |    23.6 |   511.9860 |
-| factrs GN       |   176.27 |   7(7) |   25.18 |     23.66 | 0.9 |     2.666 |       47.78 |    77.0 |   511.9852 |
-| factrs LM       |   221.76 |   7(7) |   31.68 |     30.63 | 0.4 |     3.451 |       54.63 |    78.8 |   511.9852 |
-| ceres LM        |   174.17 |   7(7) |   24.88 |     22.20 | 0.2 |     2.501 |       47.57 |    57.9 |   511.9880 |
-| g2o LM          |   141.12 |   7(7) |   20.16 |     18.85 | 0.2 |     2.124 |       34.51 |    55.6 |   511.9880 |
-| g2o GN          |   134.08 |   7(7) |   19.15 |     17.91 | 0.2 |     2.018 |       32.50 |    54.7 |   511.9880 |
-| symforce LM     |   219.03 |   7(7) |   31.29 |     21.93 | 0.3 |     2.470 |       90.07 |    98.9 |   511.9881 |
-| symforce LM f32 |   373.63 |  7(15) |   24.91 |         - |   - |         - |           - |    87.3 |   511.9941 |
-| gtsam LM\*\*     |  4222.28 |     30 |  140.74 |     66.26 | 0.2 |     7.465 |       66.02 |   125.9 | 2386736.14 |
-| gtsam GN\*\*     |   218.80 |      4 |   54.70 |     56.23 | 0.2 |     6.335 |       55.67 |   120.2 |  247510639 |
+| arael LM f64    |    65.07 |   7(7) |    9.30 |      8.85 | 0.2 |     1.000 |       14.21 |    33.8 |   511.9852 |
+| arael LM f32    |    53.27 |   6(7) |    7.61 |      7.15 | 0.2 |     0.808 |       12.46 |    23.7 |   511.9860 |
+| factrs GN       |   175.74 |   7(7) |   25.11 |     23.45 | 0.5 |     2.649 |       46.57 |    77.0 |   511.9852 |
+| factrs LM       |   216.56 |   7(7) |   30.94 |     29.71 | 0.3 |     3.356 |       53.17 |    78.8 |   511.9852 |
+| ceres LM        |   171.57 |   7(7) |   24.51 |     22.14 | 0.2 |     2.501 |       47.37 |    57.9 |   511.9880 |
+| g2o LM          |   141.11 |   7(7) |   20.16 |     18.79 | 0.2 |     2.122 |       34.43 |    55.6 |   511.9880 |
+| g2o GN          |   134.90 |   7(7) |   19.27 |     17.86 | 0.2 |     2.017 |       32.22 |    54.7 |   511.9880 |
+| symforce LM     |   215.23 |   7(7) |   30.75 |     21.81 | 0.2 |     2.464 |       89.15 |    98.9 |   511.9881 |
+| symforce LM f32 |   367.90 |  7(15) |   24.53 |         - |   - |         - |           - |    87.3 |   511.9941 |
+| gtsam LM\*\*     |  4180.74 |     30 |  139.36 |     65.91 | 0.3 |     7.445 |       65.05 |   125.9 | 2386736.14 |
+| gtsam GN\*\*     |   217.90 |      4 |   54.47 |     55.34 | 0.2 |     6.251 |       55.16 |   120.1 |  247510639 |
 
 symforce f32 rejects a step inside its first iteration, so neither that
 iteration nor a full-iter is reported. factrs f32 does not run this
@@ -383,17 +383,17 @@ single precision.
 ### sphere2500 (3D, 15000 parameters)
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    88.62 |   6(6) |   14.77 |     15.05 | 0.1 |     1.000 |       16.11 |    36.3 |  1351.2157 |
-| arael LM f32    |    81.51 |   8(8) |   10.19 |     10.44 | 0.1 |     0.694 |       11.35 |    22.6 |  1351.3786 |
-| factrs GN       |   172.10 |   6(6) |   28.68 |     26.16 | 0.2 |     1.738 |       43.46 |    72.8 |  1351.2157 |
-| factrs LM       |   184.58 |   6(6) |   30.76 |     28.51 | 0.2 |     1.895 |       45.59 |    74.3 |  1351.2157 |
-| ceres LM        |   147.48 |   6(6) |   24.58 |     24.02 | 0.3 |     1.596 |       35.82 |    45.3 |  1351.2182 |
-| g2o LM          |   154.17 |   8(8) |   19.27 |     19.21 | 0.3 |     1.277 |       23.68 |    45.5 |  1351.2162 |
-| g2o GN\*\*       |   260.59 | 14(14) |   18.61 |     18.83 | 0.2 |     1.251 |       23.44 |    45.0 |  3053.9288 |
-| symforce LM     |   470.51 |   6(6) |   78.42 |     76.78 | 0.2 |     5.102 |       98.33 |    58.6 |  1351.2158 |
-| symforce LM f32 |   452.04 |   6(6) |   75.34 |     73.35 | 0.2 |     4.874 |       95.92 |    47.6 |  1351.3300 |
-| gtsam LM        |   178.95 |      6 |   29.83 |     30.42 | 0.2 |     2.022 |       30.94 |   109.6 |  1351.2988 |
-| gtsam GN        |   162.98 |      6 |   27.16 |     28.25 | 0.3 |     1.877 |       27.52 |   107.2 |  1351.2988 |
+| arael LM f64    |    88.01 |   6(6) |   14.67 |     14.93 | 0.2 |     1.000 |       15.86 |    36.1 |  1351.2157 |
+| arael LM f32    |    60.85 |   6(6) |   10.14 |     10.24 | 0.2 |     0.686 |       11.14 |    22.4 |  1351.3989 |
+| factrs GN       |   182.42 |   6(6) |   30.40 |     27.31 | 0.5 |     1.829 |       47.05 |    72.9 |  1351.2157 |
+| factrs LM       |   183.59 |   6(6) |   30.60 |     29.23 | 1.3 |     1.957 |       47.09 |    74.3 |  1351.2157 |
+| ceres LM        |   143.19 |   6(6) |   23.86 |     23.91 | 0.5 |     1.601 |       35.95 |    45.2 |  1351.2182 |
+| g2o LM          |   152.55 |   8(8) |   19.07 |     19.17 | 0.3 |     1.283 |       23.62 |    45.4 |  1351.2162 |
+| g2o GN\*\*       |   258.86 | 14(14) |   18.49 |     18.79 | 0.2 |     1.258 |       23.39 |    44.9 |  3053.9288 |
+| symforce LM     |   466.12 |   6(6) |   77.69 |     76.69 | 0.1 |     5.135 |       97.90 |    58.5 |  1351.2158 |
+| symforce LM f32 |   449.38 |   6(6) |   74.90 |     73.08 | 0.3 |     4.893 |       95.55 |    47.6 |  1351.3300 |
+| gtsam LM        |   179.63 |      6 |   29.94 |     30.61 | 0.2 |     2.050 |       30.46 |   109.7 |  1351.2988 |
+| gtsam GN        |   161.63 |      6 |   26.94 |     27.88 | 0.2 |     1.867 |       27.82 |   107.9 |  1351.2988 |
 
 factrs f32 does not run this dataset: its Cholesky hits a non-positive
 pivot (single precision loses positive definiteness at 15000 parameters,
@@ -411,22 +411,22 @@ step and the solve retries all the way down (12 accepted of 17 attempts,
 ### parking-garage (3D, 9966 parameters)
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64    |    13.23 |   4(4) |    3.31 |      3.18 | 0.2 |     1.000 |        3.90 |    25.0 |     1.2684 |
-| arael LM f32\*  |    13.96 |   5(5) |    2.79 |      2.74 | 0.2 |     0.862 |        3.39 |    17.0 |     1.2687 |
-| factrs GN       |   103.03 |   4(4) |   25.76 |     20.46 | 0.3 |     6.438 |       44.24 |    58.1 |     1.2684 |
-| factrs LM       |   114.55 |   4(4) |   28.64 |     22.75 | 0.4 |     7.159 |       47.79 |    64.1 |     1.2684 |
-| factrs GN f32\* |   178.08 |   6(6) |   29.68 |     25.86 | 0.3 |     8.138 |       51.27 |    44.2 |     1.2690 |
-| factrs LM f32\* |   224.11 |  5(12) |   18.68 |     28.57 | 0.3 |     8.990 |       53.17 |    51.5 |     1.2687 |
-| ceres LM        |    56.29 |   4(4) |   14.07 |     12.70 | 0.5 |     3.996 |       27.31 |    33.6 |     1.2696 |
-| g2o LM          |    32.54 |   4(4) |    8.13 |      7.04 | 0.2 |     2.215 |       12.95 |    34.4 |     1.2696 |
-| g2o GN          |    31.30 |   4(4) |    7.83 |      6.59 | 0.3 |     2.074 |       12.44 |    34.1 |     1.2696 |
-| symforce LM     |    58.38 |   4(4) |   14.59 |      9.83 | 0.2 |     3.094 |       29.61 |    52.9 |     1.2696 |
-| symforce LM f32\* |  55.84 |   4(4) |   13.96 |      9.57 | 0.2 |     3.012 |       28.80 |    39.0 |     1.2699 |
-| gtsam LM        |    91.92 |      6 |   15.32 |     15.60 | 0.3 |     4.909 |       15.63 |    91.6 |     1.2684 |
-| gtsam GN        |    53.17 |      4 |   13.29 |     13.48 | 0.2 |     4.244 |       13.56 |    90.2 |     1.2684 |
+| arael LM f64    |    12.95 |   4(4) |    3.24 |      3.14 | 0.3 |     1.000 |        3.80 |    24.7 |     1.2684 |
+| arael LM f32\*  |    13.50 |   5(5) |    2.70 |      2.61 | 0.2 |     0.833 |        3.22 |    16.7 |     1.2687 |
+| factrs GN       |   102.66 |   4(4) |   25.67 |     21.49 | 0.2 |     6.850 |       44.95 |    58.1 |     1.2684 |
+| factrs LM       |   117.58 |   4(4) |   29.40 |     23.90 | 0.3 |     7.617 |       48.22 |    64.1 |     1.2684 |
+| factrs GN f32\* |   174.58 |   6(6) |   29.10 |     25.52 | 0.4 |     8.133 |       50.41 |    44.2 |     1.2690 |
+| factrs LM f32\* |   224.36 |  5(12) |   18.70 |     28.52 | 0.6 |     9.088 |       52.71 |    51.5 |     1.2687 |
+| ceres LM        |    56.48 |   4(4) |   14.12 |     12.76 | 0.4 |     4.067 |       27.37 |    33.5 |     1.2696 |
+| g2o LM          |    32.59 |   4(4) |    8.15 |      6.98 | 0.5 |     2.225 |       12.88 |    34.4 |     1.2696 |
+| g2o GN          |    31.00 |   4(4) |    7.75 |      6.56 | 0.2 |     2.089 |       12.39 |    34.0 |     1.2696 |
+| symforce LM     |    56.93 |   4(4) |   14.23 |      9.77 | 0.2 |     3.114 |       29.12 |    52.9 |     1.2696 |
+| symforce LM f32\* |  54.59 |   4(4) |   13.65 |      9.44 | 0.4 |     3.008 |       28.50 |    39.0 |     1.2699 |
+| gtsam LM        |    90.55 |      6 |   15.09 |     15.47 | 0.3 |     4.931 |       15.48 |    91.6 |     1.2684 |
+| gtsam GN        |    52.04 |      4 |   13.01 |     13.42 | 0.2 |     4.276 |       13.43 |    90.1 |     1.2684 |
 
 \* the f32 rows reach the optimum cost to within 0.02-0.12% (well inside
-the cost gate) but sit 0.21-0.26 m from the f64 solution along the
+the cost gate) but sit 0.21-0.27 m from the f64 solution along the
 near-flat directions, outside the 5 cm geometric gate -- the expected
 single-precision floor on this dataset.
 
