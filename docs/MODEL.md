@@ -89,15 +89,10 @@ the seed the caller provided.
 
 ### Reading derived values -- `update_self()`
 
-`model.update_self()` sets every working copy from its `value` and
-recomputes what derives from it: `work()`, the rotation matrices and
-their derivatives (`UnitVecParam::unit_d`), `compute` and `symbolic`
-fields. Call it after the values change and before reading such a
-field. The values change when you assign to them and when
-`deserialize` writes a parameter vector back, which every solve ends
-with. `deserialize` does not make the call for you: the update walks
-the whole model, and a caller that only reads the values does not pay
-for it.
+`model.update_self()` refreshes working copies and derived fields from
+the values on the model. Call it after editing values or after a solve
+before reading `work()`, `compute`, `symbolic` or derivative fields.
+Reading the returned parameter values alone needs no extra walk.
 
 ```rust,ignore
 // `yaw` is declared `#[arael(compute = ea.z)]`
@@ -109,10 +104,26 @@ model.poses[k].ea.value.z = 0.25;
 model.update_self();
 ```
 
-Without the call such a field holds what the last cost evaluation or
-assembly left in it, which need not be the values the model has now.
-`Model::update_params` is the solver's side of this, the step every
-cost evaluation and assembly starts with.
+For a transform, the inputs are `translation`, `rotation` and, on a
+scaled transform, `scale`. For a unit direction, the input is `unit`.
+The refresh preserves those fields and computes derivatives for the
+enabled parameters at a zero step, even before serialization.
+
+```rust,ignore
+camera.pose.translation.x = 10.0;
+camera.pose.rotation = q;
+camera.update_self();
+let world = camera.pose.transform(point);
+```
+
+Generated components call `Component::start` on an explicit
+`update_self()` and at serialization. The hook should seed its internal
+parameters from the current inputs and tolerate repeated calls.
+
+`model.update_params(&params)` evaluates a solver vector relative to
+the serialized references. A trial can temporarily replace fields such
+as `translation` and `unit`. Use `deserialize` to read back the chosen
+vector. Serialize again after editing the model by hand.
 
 ## Parameter control
 

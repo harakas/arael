@@ -105,6 +105,19 @@ where
         self.rot = self.ref_q.rotation_matrix();
     }
 
+    /// Keep the solved frame while it holds the direction. An edit takes
+    /// a new frame, built in f64 to retain precision near the negative x-axis.
+    fn frame_from_unit(&mut self) -> vect3<T> {
+        let (u, r) = (self.unit, self.rot);
+        if u.x == r[0].x && u.y == r[1].x && u.z == r[2].x {
+            return u;
+        }
+        let unit = u.cast::<f64>().unit();
+        self.ref_q = reference_quaternion(quatern::from_two_vectors(vect3::new(1.0, 0.0, 0.0), unit).cast());
+        self.refresh();
+        unit.cast()
+    }
+
     /// The reference moved by the delta, a body-frame rotation about y
     /// and z, as [`retract_quaternion`] moves it: not at all at a zero
     /// delta, and an f32 one by the product normalized in f64.
@@ -176,18 +189,7 @@ where
     Param<vect2<T>>: Model,
 {
     fn start(&mut self) {
-        // A reference that holds `unit` is kept: a solve that follows
-        // another starts from the direction that one ended at. A `unit`
-        // set since then takes a new reference.
-        let (u, r) = (self.unit, self.rot);
-        if u.x != r[0].x || u.y != r[1].x || u.z != r[2].x {
-            // Built in f64: towards -x the rotation from the x-axis is
-            // found from a short vector, and f32 loses the direction there.
-            let unit = self.unit.cast::<f64>().unit();
-            self.unit = unit.cast();
-            self.ref_q = reference_quaternion(quatern::from_two_vectors(vect3::new(1.0, 0.0, 0.0), unit).cast());
-            self.refresh();
-        }
+        self.unit = self.frame_from_unit();
         self.d.value = vect2::new(T::zero(), T::zero());
         // The flag is the single source of truth for whether it moves.
         self.d.optimize = self.optimize;
@@ -224,9 +226,13 @@ where
     fn deserialize_params<F: Float>(&mut self, data: &[F]) {
         Model::deserialize_params(&mut self.d, data);
         Component::finish(self);
+        self.__refresh_after_deserialize();
+    }
+    fn __refresh_after_deserialize(&mut self) {
         // Sync the working copy before precomputing: it still holds the
         // last trial's delta, and the embed must match what finish wrote.
-        Model::update_self(self);
+        self.d.update_self();
+        self.__precompute_symbolic();
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
         self.__update_params::<F, true>(data);
@@ -236,8 +242,11 @@ where
         self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
-        Model::update_self(&mut self.d);
-        self.__precompute_symbolic();
+        self.frame_from_unit();
+        if self.optimize {
+            let [_, y, z] = self.rot.transpose().rows;
+            self.unit_d = [-z, y];
+        }
     }
 
     fn serialize_size(&self) -> u32 {
@@ -323,11 +332,8 @@ mod tests {
         // A serialize pass assigns the delta its live index, so the guarded
         // cache fills.
         Model::serialize_params(&mut p, &mut std::vec::Vec::<f64>::new());
-        // Drive the proper cycle: value -> update_self syncs the working
-        // copy and refreshes unit + unit_d.
         let at = |p: &mut UnitVecParam<f64>, dx: f64, dy: f64| -> (vect3<f64>, [vect3<f64>; 2]) {
-            p.d.value = vect2::new(dx, dy);
-            Model::update_self(p);
+            p.update_params(&[dx, dy]);
             (p.unit, p.unit_d)
         };
         for (dx, dy) in [(0.0, 0.0), (0.15, -0.35)] {

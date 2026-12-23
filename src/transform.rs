@@ -150,11 +150,7 @@ where
             ref_value: rotation,
         };
         Component::start(&mut p);
-        // update_self, not the bare precompute: it copies every param's
-        // value into its working copy first, so a symbolic field of an
-        // absolute param (`scale_factor = exp(log_s)`) is right from
-        // construction, not from the first solve.
-        Model::update_self(&mut p);
+        p.rotation_matrix = p.ref_rotation;
         p
     }
 
@@ -346,7 +342,13 @@ where
         Model::deserialize_params(&mut self.w, data);
         Model::deserialize_params(&mut self.d, data);
         Component::finish(self);
-        Model::update_self(self);
+        self.__refresh_after_deserialize();
+    }
+    fn __refresh_after_deserialize(&mut self) {
+        // The returned step can be nonzero and differ from the last trial.
+        self.w.update_self();
+        self.d.update_self();
+        self.__precompute_symbolic();
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
         self.__update_params::<F, true>(data);
@@ -357,9 +359,7 @@ where
         self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
-        Model::update_self(&mut self.w);
-        Model::update_self(&mut self.d);
-        self.__precompute_symbolic();
+        self.refresh_pose_from_value();
     }
 
     fn serialize_size(&self) -> u32 {
@@ -436,11 +436,8 @@ mod tests {
     #[test]
     fn jacobian_caches_match_finite_differences() {
         let mut p = sample();
-        let at = |p: &mut TransformParam<f64>, w: vect3<f64>, d: vect3<f64>| {
-            p.w.value = w;
-            p.d.value = d;
-            Model::update_self(p);
-        };
+        let at = |p: &mut TransformParam<f64>, w: vect3<f64>, d: vect3<f64>|
+            p.update_params(&[w.x, w.y, w.z, d.x, d.y, d.z]);
         for (w0, d0) in [
             (vect3::new(0.0, 0.0, 0.0), vect3::new(0.0, 0.0, 0.0)),
             (vect3::new(0.0, 0.0, 0.0), vect3::new(0.3, -0.2, 0.15)),
@@ -484,9 +481,7 @@ mod tests {
         let (w1, d1) = (vect3::new(0.08, -0.05, 0.11), vect3::new(0.3, -0.2, 0.15));
         let parts = |v: vect3<f64>| [v.x, v.y, v.z];
         for (w, d) in [(zero, zero), (zero, d1), (w1, zero), (w1, d1)] {
-            p.w.value = w;
-            p.d.value = d;
-            Model::update_self(&mut p);
+            p.update_params(&[w.x, w.y, w.z, d.x, d.y, d.z]);
             let r = p.ref_rotation;
             let rotation = r * matrix3::from_rotation_vector_small(w);
             let dr = matrix3::from_rotation_vector_small_deriv(w);
@@ -512,14 +507,14 @@ mod tests {
     #[test]
     fn re_centering_preserves_the_transform() {
         let mut p = sample();
-        p.w.value = vect3::new(0.05, -0.03, 0.09);
-        p.d.value = vect3::new(0.4, 0.1, -0.25);
-        Model::update_self(&mut p);
+        let mut step = [0.05, -0.03, 0.09, 0.4, 0.1, -0.25];
+        p.update_params(&step);
         let (want_t, want_r) = (p.translation, p.rotation_matrix);
 
-        Component::update(&mut p);
+        p.advance_params(&mut step);
+        assert_eq!(step, [0.0; 6]);
         assert!(p.w.value.norm() < 1e-15 && p.d.value.norm() < 1e-15, "re-centred");
-        Model::update_self(&mut p);
+        p.update_params(&step);
         assert!((p.translation - want_t).norm() < 1e-14, "translation moved on re-centre");
         for r in 0..3 {
             assert!((p.rotation_matrix[r] - want_r[r]).norm() < 1e-14,
@@ -532,11 +527,10 @@ mod tests {
     #[test]
     fn rotation_reads_back_as_a_quaternion() {
         let mut p = sample();
-        p.w.value = vect3::new(0.05, -0.03, 0.09);
-        p.d.value = vect3::new(0.4, 0.1, -0.25);
-        Model::update_self(&mut p);
+        let step = [0.05, -0.03, 0.09, 0.4, 0.1, -0.25];
+        p.update_params(&step);
         let want = p.rotation_matrix;
-        Component::finish(&mut p);
+        p.deserialize_params(&step);
         let from_q = p.rotation.rotation_matrix();
         for r in 0..3 {
             assert!((from_q[r] - want[r]).norm() < 1e-13,
@@ -561,8 +555,7 @@ mod tests {
         let mut data = std::vec::Vec::<f64>::new();
         Model::serialize_params(&mut rot_only, &mut data);
         assert_eq!(data.len(), 3, "translation frozen");
-        rot_only.w.value = vect3::new(0.1, 0.2, -0.15);
-        Model::update_self(&mut rot_only);
+        rot_only.update_params(&[0.1, 0.2, -0.15]);
         assert!((rot_only.translation - t0).norm() < 1e-14, "frozen translation moved");
 
         let mut trans_only = TransformParam::new(t0, q);
@@ -570,8 +563,7 @@ mod tests {
         let mut data = std::vec::Vec::<f64>::new();
         Model::serialize_params(&mut trans_only, &mut data);
         assert_eq!(data.len(), 3, "rotation frozen");
-        trans_only.d.value = vect3::new(0.3, -0.1, 0.2);
-        Model::update_self(&mut trans_only);
+        trans_only.update_params(&[0.3, -0.1, 0.2]);
         for r in 0..3 {
             assert!((trans_only.rotation_matrix[r] - q.rotation_matrix()[r]).norm() < 1e-14,
                 "frozen rotation moved");
@@ -745,11 +737,8 @@ where
             ref_value: rotation,
         };
         Component::start(&mut p);
-        // update_self, not the bare precompute: it copies every param's
-        // value into its working copy first, so a symbolic field of an
-        // absolute param (`scale_factor = exp(log_s)`) is right from
-        // construction, not from the first solve.
-        Model::update_self(&mut p);
+        p.rotation_matrix = p.ref_rotation;
+        p.log_s.update_self();
         p
     }
 
@@ -861,7 +850,8 @@ where
         p.optimize_rotation = raw.optimize_rotation;
         p.optimize_scale = raw.optimize_scale;
         Component::start(&mut p);
-        Model::update_self(&mut p);
+        p.rotation_matrix = p.ref_rotation;
+        p.log_s.update_self();
         Ok(p)
     }
 }
@@ -922,7 +912,13 @@ where
         Model::deserialize_params(&mut self.d, data);
         Model::deserialize_params(&mut self.log_s, data);
         Component::finish(self);
-        Model::update_self(self);
+        self.__refresh_after_deserialize();
+    }
+    fn __refresh_after_deserialize(&mut self) {
+        self.w.update_self();
+        self.d.update_self();
+        self.log_s.update_self();
+        self.__precompute_symbolic();
     }
     fn update_params<F: Float>(&mut self, data: &[F]) {
         self.__update_params::<F, true>(data);
@@ -934,10 +930,8 @@ where
         self.precompute::<DERIVATIVES>();
     }
     fn update_self(&mut self) {
-        Model::update_self(&mut self.w);
-        Model::update_self(&mut self.d);
-        Model::update_self(&mut self.log_s);
-        self.__precompute_symbolic();
+        self.refresh_pose_from_value();
+        self.scale_factor = self.scale;
     }
 
     fn serialize_size(&self) -> u32 {
@@ -1218,6 +1212,19 @@ macro_rules! transform_param_value_api {
         where
             vect3<T>: ParamType,
         {
+            // The public pose is the input here. Its derivatives are at a
+            // zero local step, even before serialization has assigned slots.
+            fn refresh_pose_from_value(&mut self) {
+                self.rotation_matrix = reference_quaternion(self.rotation).rotation_matrix();
+                if self.optimize_rotation {
+                    self.rotation_matrix_dw = zero_step_rotation_deriv(self.rotation_matrix);
+                    self.translation_dw = [vect3::default(); 3];
+                }
+                if self.optimize_translation {
+                    self.translation_dd = self.rotation_matrix.transpose().rows;
+                }
+            }
+
             /// The pose as a plain value.
             pub fn $to(&self) -> $val<T> {
                 let $p = self;

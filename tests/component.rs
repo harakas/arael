@@ -202,6 +202,62 @@ fn build_sq() -> MSq {
     MSq { items }
 }
 
+#[test]
+fn update_self_uses_an_edited_component_and_readback_keeps_its_step() {
+    use arael::model::Model;
+    let mut m = build_sq();
+    m.items[0].sq.c = 4.0;
+    m.update_self();
+    let sq = &m.items[0].sq;
+    assert_eq!((sq.c, sq.c2, sq.c2_d), (4.0, 16.0, [8.0]));
+
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    x[0] = 1.0;
+    for _ in 0..2 {
+        m.deserialize(&x);
+        let sq = &m.items[0].sq;
+        assert_eq!((sq.c, sq.c2, sq.c2_d), (5.0, 25.0, [10.0]));
+    }
+}
+
+#[arael::model]
+struct Extra {
+    x: Param<f64>,
+    hb: SelfBlock<Extra>,
+}
+
+#[arael::model]
+struct Readback {
+    offset: Offset2,
+    extras: Vec<Extra>,
+    #[arael(compute = self.extras[0].x.work() + self.offset.d.work())]
+    sum: f64,
+    #[arael(symbolic = sum * sum)]
+    squared: f64,
+    hb: SelfBlock<Readback>,
+}
+
+#[test]
+fn nested_readback_refreshes_work_without_restarting_children() {
+    use arael::model::Model;
+    let mut model = Readback {
+        offset: item(3.0, 10.0).off,
+        extras: vec![Extra { x: Param::new(0.0), hb: SelfBlock::new() }],
+        sum: 0.0,
+        squared: 0.0,
+        hb: SelfBlock::new(),
+    };
+    model.serialize_params(&mut Vec::<f64>::new());
+    model.update_params(&[2.0, 8.0]);
+    assert_eq!(model.squared, 100.0);
+    for _ in 0..2 {
+        model.deserialize_params(&[1.0, 4.0]);
+        assert_eq!(model.offset.c, 11.0);
+        assert_eq!(model.squared, 25.0);
+    }
+}
+
 /// The Jacobian read from the declared cache must equal the derivative the
 /// inline expression would have carried: FD over the cost proves the whole
 /// path (precompute -> cache read -> accumulated gradient).

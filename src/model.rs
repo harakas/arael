@@ -221,8 +221,8 @@ pub trait Model {
     /// it. After changing values by hand, call
     /// [`update_self`](Self::update_self) instead.
     fn update_params<F: crate::utils::Float>(&mut self, _data: &[F]) {}
-    /// Set the working copies from the `value` fields and recompute what
-    /// derives from them: rotation matrices and their derivatives,
+    /// Refresh working copies and derived fields from the model's own
+    /// values. This includes rotation matrices and their derivatives,
     /// `compute` and `symbolic` fields. Call it after the values change,
     /// by hand or through `deserialize` (a solve ends with one), and
     /// before reading such a field.
@@ -234,6 +234,13 @@ pub trait Model {
     /// // pose.yaw is 0.25, pose.ea.work() the new angles
     /// ```
     fn update_self(&mut self) {}
+
+    /// Refresh working copies from parameters already read back, keeping
+    /// component references and any nonzero step intact.
+    #[doc(hidden)]
+    fn __refresh_after_deserialize(&mut self) {
+        self.update_self();
+    }
 
     /// Refresh working values for a generated sweep. Cost evaluation and
     /// device packing can skip derivative caches. Hand-written models
@@ -430,8 +437,9 @@ pub(crate) fn push_own_span<M: Model + ?Sized>(m: &M, out: &mut std::vec::Vec<(u
 /// All methods default to no-ops: a stateless reparameterization
 /// implements nothing.
 pub trait Component {
-    /// Seed the reference/chart from the user-facing value. Runs at
-    /// serialize, before the component's params are read.
+    /// Seed the reference from the user-facing value. Generated components
+    /// call this before serialization and on explicit [`Model::update_self`].
+    /// It must be safe to repeat for the same input.
     fn start(&mut self) {}
     /// Re-center after an accepted step: the component's `Param` values
     /// hold the accepted step; fold them into the reference and reset
@@ -1636,6 +1644,9 @@ macro_rules! impl_model_collection {
             fn update_self(&mut self) {
                 for item in self.$iter_mut() { item.update_self(); }
             }
+            fn __refresh_after_deserialize(&mut self) {
+                for item in self.$iter_mut() { item.__refresh_after_deserialize(); }
+            }
             fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
                 for item in self.$iter_mut() { item.advance_params(params); }
             }
@@ -1676,6 +1687,9 @@ impl<T: Model> Model for crate::refs::Arena<T> {
     fn update_self(&mut self) {
         for item in self.iter_mut() { item.update_self(); }
     }
+    fn __refresh_after_deserialize(&mut self) {
+        for item in self.iter_mut() { item.__refresh_after_deserialize(); }
+    }
     fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
         for item in self.iter_mut() { item.advance_params(params); }
     }
@@ -1708,6 +1722,9 @@ impl<T: Model> Model for Option<T> {
     }
     fn update_self(&mut self) {
         if let Some(inner) = self { inner.update_self(); }
+    }
+    fn __refresh_after_deserialize(&mut self) {
+        if let Some(inner) = self { inner.__refresh_after_deserialize(); }
     }
     fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
         if let Some(inner) = self { inner.advance_params(params); }

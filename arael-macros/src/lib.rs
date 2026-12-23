@@ -2302,7 +2302,6 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
     let mut serialize_stmts: Vec<TokenStream2> = Vec::new();
     let mut deserialize_stmts: Vec<TokenStream2> = Vec::new();
     let mut update_fields = Vec::new();
-    let mut update_self_phase1: Vec<TokenStream2> = Vec::new();
     let mut compute_stmts: Vec<TokenStream2> = Vec::new();
     let mut release_blocks_stmts: Vec<TokenStream2> = Vec::new();
     let mut advance_stmts: Vec<TokenStream2> = Vec::new();
@@ -2441,9 +2440,6 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                     arael::model::Model::deserialize_params(&mut self.#ident, data);
                 });
                 update_fields.push(ident);
-                update_self_phase1.push(quote! {
-                    arael::model::Model::update_self(&mut self.#ident);
-                });
                 advance_stmts.push(quote! {
                     arael::model::Model::advance_params(&mut self.#ident, params);
                 });
@@ -2535,14 +2531,12 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
     } else {
         quote! { self.__precompute_symbolic(); }
     };
-    // The deserialize paths run after a solve, when the params' WORKING
-    // copies still hold the last trial state: sync them (update_self does,
-    // and then precomputes) or the refreshed fields would be evaluated at
-    // a stale delta, disagreeing with what Component::finish wrote.
+    // Computed inputs can read a child's working copy. Refresh the whole
+    // subtree from the returned step without starting any component again.
     let precompute_deser: TokenStream2 = if precompute_impl.is_empty() {
         quote! {}
     } else {
-        quote! { arael::model::Model::update_self(self); }
+        quote! { arael::model::Model::__refresh_after_deserialize(self); }
     };
     let precompute_block: TokenStream2 = if precompute_impl.is_empty() {
         quote! {}
@@ -2596,7 +2590,13 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 #precompute_call
             }
             fn update_self(&mut self) {
-                #(#update_self_phase1)*
+                #comp_start
+                #(arael::model::Model::update_self(&mut self.#update_fields);)*
+                #(#compute_stmts)*
+                #precompute_call
+            }
+            fn __refresh_after_deserialize(&mut self) {
+                #(arael::model::Model::__refresh_after_deserialize(&mut self.#update_fields);)*
                 #(#compute_stmts)*
                 #precompute_call
             }

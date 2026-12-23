@@ -108,6 +108,7 @@ fn trial_cost_and_device_packing_skip_rotation_jacobians() {
     let n = motion.dir.unit;
     [p.x, p.y, q.y, q.z, n.x, n.y, sin(motion.angle.angle)]
 }))]
+#[derive(Default)]
 struct Motion {
     pose: TransformParam,
     sim: ScaledTransformParam,
@@ -115,6 +116,98 @@ struct Motion {
     angle: AngleParam,
     point: vect3d,
     hb: SelfBlock<Motion>,
+}
+
+#[test]
+fn update_self_keeps_edited_poses_and_refreshes_their_values() {
+    let mut m = Motion::default();
+    let t = vect3d::new(10.0, -2.0, 3.0);
+    let q = quaternd::from_euler_angles(vect3d::new(0.1, 0.2, 0.4));
+    let x = vect3d::new(1.0, 2.0, 3.0);
+    m.pose.translation = t;
+    m.pose.rotation = q;
+    m.pose.optimize_rotation = false;
+    m.sim.translation = t;
+    m.sim.rotation = q;
+    m.sim.scale = 3.7;
+    m.sim.optimize_translation = false;
+    for _ in 0..2 {
+        m.update_self();
+        assert_eq!((m.pose.translation - t).norm(), 0.0);
+        assert_eq!((m.sim.translation - t).norm(), 0.0);
+        assert_eq!(m.sim.scale_factor, 3.7);
+        assert!((m.pose.transform(x) - (t + q.rotate(x))).norm() < 1e-14);
+        assert!((m.sim.transform(x) - (t + q.rotate(x) * 3.7)).norm() < 1e-14);
+    }
+    let dt = m.pose.translation_dd;
+    let dr = m.sim.rotation_matrix_dw;
+    let mut params = Vec::new();
+    m.serialize(&mut params);
+    m.update_params(&params);
+    for k in 0..3 {
+        assert_eq!((dt[k] - m.pose.translation_dd[k]).norm(), 0.0);
+        for i in 0..3 {
+            assert_eq!((dr[k][i] - m.sim.rotation_matrix_dw[k][i]).norm(), 0.0);
+        }
+    }
+}
+
+#[test]
+fn update_self_refreshes_a_direction_before_serialization_and_after_edits() {
+    let mut dir = UnitVecParam::<f64>::default();
+    for unit in [vect3d::new(0.0, 1.0, 0.0), vect3d::new(0.0, 0.0, 1.0)] {
+        dir.unit = unit;
+        dir.update_self();
+        assert_eq!((dir.unit - unit).norm(), 0.0);
+        assert!((dir.rot * vect3d::new(1.0, 0.0, 0.0) - unit).norm() < 1e-14);
+        let [a, b] = dir.unit_d;
+        for tangent in [a, b] {
+            assert!((tangent.norm() - 1.0).abs() < 1e-14);
+            assert!((tangent * unit).abs() < 1e-14);
+        }
+        assert!((a * b).abs() < 1e-14);
+        dir.serialize_params(&mut Vec::<f64>::new());
+        dir.update_params(&[0.0, 0.0]);
+        assert!((dir.unit_d[0] - a).norm() < 1e-14);
+        assert!((dir.unit_d[1] - b).norm() < 1e-14);
+        dir.update_params(&[0.3, -0.5]);
+    }
+}
+
+#[test]
+fn update_self_after_readback_uses_the_edited_pose() {
+    let mut m = Motion::default();
+    m.pose.translation.x = 10.0;
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    x[m.pose.d.index() as usize] = 3.0;
+    x[m.sim.d.index() as usize] = 4.0;
+    x[m.sim.log_s.index() as usize] = 2.0f64.ln();
+    x[m.dir.d.index() as usize] = 0.2;
+    m.update_params(&x);
+    let unit = m.dir.unit;
+    // The last trial differs from the step handed back to the model.
+    m.update_params(&vec![0.1; x.len()]);
+    for _ in 0..2 {
+        m.deserialize(&x);
+        assert_eq!(m.pose.translation.x, 13.0);
+        assert_eq!(m.sim.translation.x, 4.0);
+        assert_eq!(m.sim.scale_factor, 2.0);
+        assert!((m.dir.unit - unit).norm() < 1e-14);
+    }
+    m.pose.translation.x = 20.0;
+    m.sim.translation.x = 30.0;
+    m.sim.scale = 5.0;
+    m.update_self();
+    assert_eq!(m.pose.translation.x, 20.0);
+    assert_eq!(m.sim.translation.x, 30.0);
+    assert_eq!(m.sim.scale_factor, 5.0);
+    x.clear();
+    m.serialize(&mut x);
+    m.update_params(&x);
+    assert_eq!(m.pose.translation.x, 20.0);
+    assert_eq!(m.sim.translation.x, 30.0);
+    assert!((m.sim.scale_factor - 5.0).abs() < 1e-14);
 }
 
 #[track_caller]

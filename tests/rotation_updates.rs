@@ -116,6 +116,9 @@ macro_rules! transform_tests {
                     pose.deserialize_params(&step);
                     assert_eq!(components(pose.rotation), expected, "the readback of a zero step");
                     assert_eq!(parts(pose.translation), trial);
+                    pose.update_self();
+                    assert_eq!(components(pose.rotation), expected);
+                    assert_eq!(parts(pose.translation), trial);
 
                     // A new solve, a saved model and a device's reference
                     // start from the accepted rotation.
@@ -272,6 +275,9 @@ fn a_unit_vector_restart_keeps_the_solved_direction() {
         p.deserialize_params(&step);
         let (solved, reference) = (parts(p.unit), p.__reference_quaternion());
 
+        p.update_self();
+        assert_eq!(p.__reference_quaternion(), reference, "update_self must keep the solved frame");
+        assert_eq!(parts(p.unit), solved);
         p.serialize_params(&mut Vec::<f32>::new());
         assert_eq!(p.__reference_quaternion(), reference, "the reference of {q:?} after a restart");
         p.update_params(&step);

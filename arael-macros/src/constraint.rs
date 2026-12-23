@@ -231,9 +231,8 @@ pub(crate) fn generate_symbolic_precompute(
     }
     stmts.push(quote! { use arael::utils::{Float as _, SelectIndex as _}; });
     stmts.extend(cse_stmts(&inters, if generic { None } else { Some("") })?);
-    // Values unconditionally; deriv-cache stores grouped per `by` param and
-    // guarded on it being optimized -- a fixed param's Jacobian entries are
-    // never read, so filling its cache would be pure waste.
+    // update_self can run before serialization assigns indices. The
+    // optimization flag also tells us which derivatives to fill then.
     let mut guarded: std::collections::BTreeMap<String, Vec<TokenStream2>> =
         std::collections::BTreeMap::new();
     for ((lhs, _, by), out) in assigns.iter().zip(&outs) {
@@ -249,7 +248,7 @@ pub(crate) fn generate_symbolic_precompute(
     for (by, group) in guarded {
         let by_id = syn::Ident::new(&by, sp);
         stmts.push(quote! {
-            if self.#by_id.index() != u32::MAX {
+            if self.#by_id.optimize {
                 #(#group)*
             }
         });
