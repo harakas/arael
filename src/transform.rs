@@ -391,7 +391,7 @@ where
         }
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>) {
         let key = [self.w.index(), self.d.index()].into_iter().find(|&i| i != u32::MAX);
         if let Some(r) = key.and_then(&mut *refs) {
             (self.ref_value, self.ref_translation) = r.transform();
@@ -971,7 +971,7 @@ where
 
     // The pose's reference as TransformParam's; log_s is absolute and
     // has none.
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>) {
         let key = [self.w.index(), self.d.index()].into_iter().find(|&i| i != u32::MAX);
         if let Some(r) = key.and_then(&mut *refs) {
             (self.ref_value, self.ref_translation) = r.transform();

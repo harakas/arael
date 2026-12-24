@@ -22,6 +22,7 @@ treated as a constant.
 | `Param<vect2<T>>` | 2 | 2D point / direction |
 | `Param<vect3<T>>` | 3 | 3D position, velocity, linear vector |
 | `Param<vect<T, N>>` | N | N-dof parameter vector (calibration, biases, coefficients); components read as `v[i]` with literal indices |
+| `RecenteredParam<...>` | as `Param` | a `Param` that is solved for by its step from a reference: it keeps f64 digits in an f32 model. See [below](#recenteredparam) |
 | `SimpleEulerAngleParam<T>` | 3 | three independent Euler angles (roll, pitch, yaw) stored directly |
 | `EulerAngleParam<T>` | 3 | "universal" Euler angles: parameters are a delta composed with a fixed reference rotation, avoiding parameterisation singularities for large-angle motion |
 | `MixedEulerAngleParam<T, H = f64>` | 3 | An Euler rotation with its value, reference and composed matrix in the root's wide scalar `H`. A `with_wide` scope reads the wide matrix. Ordinary reads and the Jacobian use `T`. |
@@ -69,6 +70,83 @@ Each parameter stores a current `value` and a per-iteration `work`
 copy. The macro rewrites `pose.ea` in a constraint body to
 `pose.ea.work()` so the LM trial step is evaluated without mutating
 the stored value until the step is accepted.
+
+### Fields in the wide scalar of an f32 model
+
+Any parameter or data field of an f32 root can be of the root's wide
+scalar (f64, or `arael::df32` with `wide = arael::df32`). A residual that
+reads such a field is computed in the wide scalar; the derivatives, the
+Hessian and the solve stay f32. Use it for coordinates far from the
+origin: at 1000 an f32 has steps of 6e-5.
+
+```rust,ignore
+#[arael::model]
+struct Pose { r2w: TransformParam<f64>, hb: SelfBlock<Pose, f32> }
+#[arael::model]
+struct Point { pos: RecenteredParam<vect3<f64>>, hb: SelfBlock<Point, f32> }
+
+#[arael::model]
+#[arael(constraint(hb, {
+    let p = pose.r2w.inv() * point.pos;
+    [p.x - self.seen.x, p.y - self.seen.y, p.z - self.seen.z]
+}))]
+struct Observation {
+    #[arael(ref = root.poses)] pose: Ref<Pose>,
+    #[arael(ref = root.points)] point: Ref<Point>,
+    seen: vect3<f32>,
+    hb: CrossBlock<Pose, Point, f32>,
+}
+// #[arael(root, f32)] on the root
+```
+
+The type of a field decides the arithmetic, as in ordinary code:
+
+- A residual that reads a wide field is computed in the wide scalar, its
+  f32 values widened first, and rounded once at the end. So are the
+  condition of a `branch` and a robust loss that read one.
+- A derivative is computed in f32 from rounded values, but for a sum with
+  a wide field as a term: `point.pos - pose.pos` is taken in the wide
+  scalar and rounded once.
+- A residual that reads no wide field is computed in f32, unless in
+  `with_wide`.
+
+```rust,ignore
+// a, b, c, d: f64 fields; x, y: f32
+[a * b - c * d,     // f64
+ a * x - y,         // f64
+ x * y]             // f32
+```
+
+A field is recognised by the spelling of its type: `f64`, `vect3<f64>`,
+`vect3d`. An alias of a scalar (`type Real = f64`) is not.
+
+What a solve leaves of a wide parameter's digits depends on what the
+solver's vector, which is f32, holds of it:
+
+| Parameter | In the vector | After a solve |
+|---|---|---|
+| `RecenteredParam`, `EulerAngleParam`, `MixedEulerAngleParam`, `QuaternionParam`, `TransformParam`, `UnitVecParam`, the translation and rotation of `ScaledTransformParam` | the step | keeps its digits |
+| `Param`, `SimpleEulerAngleParam`, `AngleParam`, the scale of `ScaledTransformParam` | the value | rounded to f32 |
+
+A parameter that is held fixed keeps its digits, whatever its type.
+
+### RecenteredParam
+
+`RecenteredParam<T>` is a `Param<T>` whose entries in the solver's vector
+are its step from a reference instead of its value. The reference starts
+at `value`. Every accepted step re-centers it: the step is added to the
+reference and starts again from zero. A constraint body reads the two
+summed, and `pos_value` is the start of the solve, as with a `Param`.
+
+```rust,ignore
+let mut p = Point { pos: RecenteredParam::new(vect3d::new(4_500_000.25, 0.0, 0.0)), ..Default::default() };
+p.pos.optimize = false;          // hold it, as RecenteredParam::fixed does
+let start = p.pos.value;
+```
+
+`LmResult::x`, an observer, an `ExtendedModel` hook and
+`parameter_tolerance` see the step, as they do of a rotation. To return
+to a state, set `value`: a kept vector does not hold it.
 
 ### Initial values via `_value` suffix
 
@@ -1211,7 +1289,9 @@ code. The dialect:
   "Parameter types"); outside the scope, and in every derivative, the
   body reads the rounded one. Every other precomputed value, the plain
   rotation params' matrices, `symbolic =` fields and transforms, enters
-  the scope at its own precision. The cost on an f32 root is one wide
+  the scope at its own precision: that of its field
+  ([Fields in the wide scalar](#fields-in-the-wide-scalar-of-an-f32-model)).
+  The cost on an f32 root is one wide
   evaluation of the wrapped expressions per residual. Code generation: [SYM.md](SYM.md),
   "Precision: `with_wide`".
 - **`match`**: `match k { 0 => a, 1 => b, _ => d }` on a scalar picks

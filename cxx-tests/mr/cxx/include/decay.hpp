@@ -122,6 +122,13 @@ struct CellRef {
     bool valid() const { return raw != UINT32_MAX; }
 };
 /// Typed handle into the collection that issued it -- the C++
+/// spelling of Rust's `Ref<Far>`. Default-constructed it is the
+/// null sentinel (same as Rust `Ref::default()`).
+struct FarRef {
+    uint32_t raw = UINT32_MAX;
+    bool valid() const { return raw != UINT32_MAX; }
+};
+/// Typed handle into the collection that issued it -- the C++
 /// spelling of Rust's `Ref<Mount>`. Default-constructed it is the
 /// null sentinel (same as Rust `Ref::default()`).
 struct MountRef {
@@ -146,6 +153,7 @@ struct TieRef {
 namespace ffi {
 struct Decay;
 struct Cell;
+struct Far;
 struct Mount;
 struct Part;
 struct Tie;
@@ -159,6 +167,22 @@ float decay_cell_t(const Cell*);
 void decay_cell_set_t(Cell*, float);
 float decay_cell_w(const Cell*);
 void decay_cell_set_w(Cell*, float);
+vect3d decay_far_pos(const Far*);
+void decay_far_set_pos(Far*, vect3d);
+bool decay_far_pos_optimize(const Far*);
+void decay_far_pos_set_optimize(Far*, bool);
+vect3d decay_far_frame_translation(const Far*);
+void decay_far_frame_set_translation(Far*, vect3d);
+quaternd decay_far_frame_rotation(const Far*);
+void decay_far_frame_set_rotation(Far*, quaternd);
+bool decay_far_frame_optimize_translation(const Far*);
+void decay_far_frame_set_optimize_translation(Far*, bool);
+bool decay_far_frame_optimize_rotation(const Far*);
+void decay_far_frame_set_optimize_rotation(Far*, bool);
+vect3d decay_far_goal(const Far*);
+void decay_far_set_goal(Far*, vect3d);
+vect3f decay_far_seen(const Far*);
+void decay_far_set_seen(Far*, vect3f);
 vect3f decay_mount_at_translation(const Mount*);
 void decay_mount_at_set_translation(Mount*, vect3f);
 quaternf decay_mount_at_rotation(const Mount*);
@@ -238,12 +262,20 @@ void decay_cov_free(DecayCov*);
 int32_t decay_cell_marginal_cov(DecayCov*, const Cell*, double*, uint32_t);
 int32_t decay_cell_conditional_cov(DecayCov*, const Cell*, double*, uint32_t);
 int32_t decay_cell_std_dev(DecayCov*, const Cell*, double*, uint32_t);
+int32_t decay_far_marginal_cov(DecayCov*, const Far*, double*, uint32_t);
+int32_t decay_far_conditional_cov(DecayCov*, const Far*, double*, uint32_t);
+int32_t decay_far_std_dev(DecayCov*, const Far*, double*, uint32_t);
 int32_t decay_part_marginal_cov(DecayCov*, const Part*, double*, uint32_t);
 int32_t decay_part_conditional_cov(DecayCov*, const Part*, double*, uint32_t);
 int32_t decay_part_std_dev(DecayCov*, const Part*, double*, uint32_t);
 int32_t decay_cell_cell_cross_cov(DecayCov*, const Cell*, const Cell*, double*, uint32_t);
+int32_t decay_cell_far_cross_cov(DecayCov*, const Cell*, const Far*, double*, uint32_t);
 int32_t decay_cell_part_cross_cov(DecayCov*, const Cell*, const Part*, double*, uint32_t);
+int32_t decay_far_cell_cross_cov(DecayCov*, const Far*, const Cell*, double*, uint32_t);
+int32_t decay_far_far_cross_cov(DecayCov*, const Far*, const Far*, double*, uint32_t);
+int32_t decay_far_part_cross_cov(DecayCov*, const Far*, const Part*, double*, uint32_t);
 int32_t decay_part_cell_cross_cov(DecayCov*, const Part*, const Cell*, double*, uint32_t);
+int32_t decay_part_far_cross_cov(DecayCov*, const Part*, const Far*, double*, uint32_t);
 int32_t decay_part_part_cross_cov(DecayCov*, const Part*, const Part*, double*, uint32_t);
 uint32_t decay_cells_len(const Decay*);
 void decay_cells_reserve(Decay*, uint32_t);
@@ -345,6 +377,37 @@ bool decay_parts_get_gain_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
 bool decay_parts_set_turn_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
 bool decay_parts_get_turn_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
 bool decay_parts_get_refs_n(const Decay*, uint32_t, uint32_t*, uint32_t);
+uint32_t decay_fars_len(const Decay*);
+void decay_fars_reserve(Decay*, uint32_t);
+Far* decay_fars_push(Decay*);
+Far* decay_fars_at(Decay*, uint32_t);
+bool decay_fars_pop(Decay*);
+void decay_fars_clear(Decay*);
+void decay_fars_truncate(Decay*, uint32_t);
+uint32_t decay_fars_ref_at(const Decay*, uint32_t);
+uint32_t decay_fars_first_ref(const Decay*);
+uint32_t decay_fars_last_ref(const Decay*);
+Far* decay_fars_get(Decay*, uint32_t);
+bool decay_fars_contains(const Decay*, uint32_t);
+Far* decay_fars_try_get(Decay*, uint32_t);
+uint32_t decay_fars_push_n(Decay*, const uint64_t*, uint32_t);
+bool decay_fars_set_pos_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_fars_get_pos_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_fars_set_pos_optimize_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_fars_get_pos_optimize_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_fars_set_frame_translation_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_fars_get_frame_translation_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_fars_set_frame_rotation_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_fars_get_frame_rotation_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_fars_set_frame_optimize_translation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_fars_get_frame_optimize_translation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_fars_set_frame_optimize_rotation_n(Decay*, uint32_t, const uint8_t*, uint32_t, int64_t);
+bool decay_fars_get_frame_optimize_rotation_n(const Decay*, uint32_t, uint8_t*, uint32_t, int64_t);
+bool decay_fars_set_goal_n(Decay*, uint32_t, const double*, uint32_t, int64_t);
+bool decay_fars_get_goal_n(const Decay*, uint32_t, double*, uint32_t, int64_t);
+bool decay_fars_set_seen_n(Decay*, uint32_t, const float*, uint32_t, int64_t);
+bool decay_fars_get_seen_n(const Decay*, uint32_t, float*, uint32_t, int64_t);
+bool decay_fars_get_refs_n(const Decay*, uint32_t, uint32_t*, uint32_t);
 double decay_cost(Decay*);
 int32_t decay_solve_band(Decay*, uint32_t, const LmConfig*, LmResultT<float>*);
 void decay_lm_config(uint32_t, LmConfig*);
@@ -387,8 +450,8 @@ int32_t decay_session_assemble_covariance_with(DecaySession*, Decay*, uint32_t, 
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = decay_arael_abi();
-        if (!actual || std::strcmp(actual, "1:57ebc9b68fab4a967cfb1ffef95ca090") != 0)
-            throw std::runtime_error(std::string("Decay ABI mismatch, expected 1:57ebc9b68fab4a967cfb1ffef95ca090, got ") +
+        if (!actual || std::strcmp(actual, "1:f3689cff014856ea6b5454a22887c0f9") != 0)
+            throw std::runtime_error(std::string("Decay ABI mismatch, expected 1:f3689cff014856ea6b5454a22887c0f9, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;
@@ -634,6 +697,42 @@ private:
     ffi::Cell* h_;
 };
 
+/// A `Far` in its owner's storage; a thin pointer wrapper (validity
+/// follows the storage -- see the owning container).
+class Far {
+public:
+    /// Optimized parameters this entity contributes to the solve.
+    static constexpr uint32_t param_count = 9;
+    Far() : h_(nullptr) {}
+    explicit Far(ffi::Far* p) : h_(p) {}
+    /// False when default-constructed (e.g. inside an empty option).
+    bool valid() const { return h_ != nullptr; }
+    /// The underlying C pointer -- the relaxed escape hatch.
+    ffi::Far* raw() const { return h_; }
+    vect3d pos() const { return ffi::decay_far_pos(h_); }
+    void set_pos(vect3d v) { ffi::decay_far_set_pos(h_, v); }
+    bool pos_optimize() const { return ffi::decay_far_pos_optimize(h_); }
+    void set_pos_optimize(bool v) { ffi::decay_far_pos_set_optimize(h_, v); }
+    vect3d frame_translation() const { return ffi::decay_far_frame_translation(h_); }
+    void set_frame_translation(vect3d v) { ffi::decay_far_frame_set_translation(h_, v); }
+    quaternd frame_rotation() const { return ffi::decay_far_frame_rotation(h_); }
+    void set_frame_rotation(quaternd v) { ffi::decay_far_frame_set_rotation(h_, v); }
+    bool frame_optimize_translation() const { return ffi::decay_far_frame_optimize_translation(h_); }
+    void set_frame_optimize_translation(bool v) { ffi::decay_far_frame_set_optimize_translation(h_, v); }
+    bool frame_optimize_rotation() const { return ffi::decay_far_frame_optimize_rotation(h_); }
+    void set_frame_optimize_rotation(bool v) { ffi::decay_far_frame_set_optimize_rotation(h_, v); }
+    /// `frame` as a live transform: `frame().translation()`, `frame().set_rotation(q)`, `frame() * x`, `frame().inv()`.
+    arael::TransformParamView<ffi::Far, double> frame() const {
+        return {h_, ffi::decay_far_frame_translation, ffi::decay_far_frame_set_translation, ffi::decay_far_frame_rotation, ffi::decay_far_frame_set_rotation, ffi::decay_far_frame_optimize_translation, ffi::decay_far_frame_set_optimize_translation, ffi::decay_far_frame_optimize_rotation, ffi::decay_far_frame_set_optimize_rotation};
+    }
+    vect3d goal() const { return ffi::decay_far_goal(h_); }
+    void set_goal(vect3d v) { ffi::decay_far_set_goal(h_, v); }
+    vect3f seen() const { return ffi::decay_far_seen(h_); }
+    void set_seen(vect3f v) { ffi::decay_far_set_seen(h_, v); }
+private:
+    ffi::Far* h_;
+};
+
 /// A `Mount` in its owner's storage; a thin pointer wrapper (validity
 /// follows the storage -- see the owning container).
 class Mount {
@@ -804,6 +903,20 @@ public:
     }
     /// Per-parameter standard deviations into out; returns the count
     /// or a negative code. Works on every CovMode incl. TriDiagonal.
+    int32_t std_dev(const Far& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_std_dev(c_, e.raw(), out, cap));
+    }
+    /// Row-major dim x dim conditional covariance (all other
+    /// parameters held fixed) into out; returns dim or a negative code.
+    int32_t conditional(const Far& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_conditional_cov(c_, e.raw(), out, cap));
+    }
+    /// Row-major dim x dim into out; returns dim or a negative code.
+    int32_t marginal(const Far& e, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_marginal_cov(c_, e.raw(), out, cap));
+    }
+    /// Per-parameter standard deviations into out; returns the count
+    /// or a negative code. Works on every CovMode incl. TriDiagonal.
     int32_t std_dev(const Part& e, double* out, uint32_t cap) {
         return ck_(ffi::decay_part_std_dev(c_, e.raw(), out, cap));
     }
@@ -821,15 +934,40 @@ public:
     int32_t cross(const Cell& a, const Cell& b, double* out, uint32_t cap) {
         return ck_(ffi::decay_cell_cell_cross_cov(c_, a.raw(), b.raw(), out, cap));
     }
+    /// Row-major Cell::param_count x Far::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Cell& a, const Far& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_cell_far_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
     /// Row-major Cell::param_count x Part::param_count cross-covariance
     /// into out; returns the row count or a negative code.
     int32_t cross(const Cell& a, const Part& b, double* out, uint32_t cap) {
         return ck_(ffi::decay_cell_part_cross_cov(c_, a.raw(), b.raw(), out, cap));
     }
+    /// Row-major Far::param_count x Cell::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Far& a, const Cell& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_cell_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Far::param_count x Far::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Far& a, const Far& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_far_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Far::param_count x Part::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Far& a, const Part& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_far_part_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
     /// Row-major Part::param_count x Cell::param_count cross-covariance
     /// into out; returns the row count or a negative code.
     int32_t cross(const Part& a, const Cell& b, double* out, uint32_t cap) {
         return ck_(ffi::decay_part_cell_cross_cov(c_, a.raw(), b.raw(), out, cap));
+    }
+    /// Row-major Part::param_count x Far::param_count cross-covariance
+    /// into out; returns the row count or a negative code.
+    int32_t cross(const Part& a, const Far& b, double* out, uint32_t cap) {
+        return ck_(ffi::decay_part_far_cross_cov(c_, a.raw(), b.raw(), out, cap));
     }
     /// Row-major Part::param_count x Part::param_count cross-covariance
     /// into out; returns the row count or a negative code.
@@ -1505,6 +1643,201 @@ private:
     ffi::Decay* h_;
 };
 
+/// `Decay.fars`. Element pointers are STABLE across pushes (chunked storage).
+class DecayFarsVec {
+public:
+    explicit DecayFarsVec(ffi::Decay* h) : h_(h) {}
+    uint32_t size() const { return ffi::decay_fars_len(h_); }
+    bool empty() const { return size() == 0; }
+    void reserve(uint32_t additional) { ffi::decay_fars_reserve(h_, additional); }
+    /// Appends a default element and returns a wrapper for it.
+    ///
+    /// The wrapper holds a pointer INTO the collection, so it follows the
+    /// std::vector rule: any later push may reallocate, and every wrapper
+    /// taken before it -- including wrappers into collections nested inside
+    /// these elements -- is then dangling. Either reserve() the count up
+    /// front, or re-take the wrapper with operator[] after the growth.
+    /// To hold on to an element across pushes, keep its Ref, not a wrapper.
+    Far push() { return Far(ffi::decay_fars_push(h_)); }
+    /// Wrapper for element `i`; see push() on how long it stays valid.
+    Far operator[](uint32_t i) { return Far(ffi::decay_fars_at(h_, i)); }
+    /// Front/back of a non-empty vec (empty = UB, like STL).
+    Far front() { return (*this)[0]; }
+    Far back() { return (*this)[size() - 1]; }
+    /// Drops the last element; false when already empty.
+    bool pop() { return ffi::decay_fars_pop(h_); }
+    void clear() { ffi::decay_fars_clear(h_); }
+    void truncate(uint32_t n) { ffi::decay_fars_truncate(h_, n); }
+    FarRef ref_at(uint32_t i) const { return FarRef{ffi::decay_fars_ref_at(h_, i)}; }
+    /// Ref of the first/last element; null when empty.
+    FarRef first_ref() const { return FarRef{ffi::decay_fars_first_ref(h_)}; }
+    FarRef last_ref() const { return FarRef{ffi::decay_fars_last_ref(h_)}; }
+    Far get(FarRef r) { return Far(ffi::decay_fars_get(h_, r.raw)); }
+    /// True while r addresses a live element here.
+    bool contains(FarRef r) const { return ffi::decay_fars_contains(h_, r.raw); }
+    /// Like get, but empty for a stale or foreign ref.
+    option<Far> try_get(FarRef r) {
+        ffi::Far* p = ffi::decay_fars_try_get(h_, r.raw);
+        return p ? option<Far>(Far(p)) : option<Far>();
+    }
+    /// Bidirectional iterator. Standard C++ contract: modifying the
+    /// container while iterating is undefined behavior. Dereference
+    /// yields a value wrapper (Far), like vector<bool> --
+    /// reference is a value type.
+    class iterator {
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = Far;
+        using difference_type = std::ptrdiff_t;
+        using reference = Far;
+        struct arrow { Far v; Far* operator->() { return &v; } };
+        using pointer = arrow;
+
+        iterator() : h_(nullptr), i_(0) {}
+        iterator(ffi::Decay* h, uint32_t i) : h_(h), i_(i) {}
+        Far operator*() const { return Far(ffi::decay_fars_at(h_, i_)); }
+        arrow operator->() const { return arrow{**this}; }
+        iterator& operator++() { ++i_; return *this; }
+        iterator& operator--() { --i_; return *this; }
+        iterator operator++(int) { iterator t = *this; ++*this; return t; }
+        iterator operator--(int) { iterator t = *this; --*this; return t; }
+        bool operator==(const iterator& o) const { return i_ == o.i_; }
+        bool operator!=(const iterator& o) const { return i_ != o.i_; }
+    private:
+        ffi::Decay* h_;
+        uint32_t i_;
+    };
+    iterator begin() { return iterator(h_, 0); }
+    iterator end() { return iterator(h_, size()); }
+    class reverse_iterator {
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = Far;
+        using difference_type = std::ptrdiff_t;
+        using reference = Far;
+        using pointer = iterator::arrow;
+
+        reverse_iterator() {}
+        explicit reverse_iterator(iterator base) : base_(base) {}
+        iterator base() const { return base_; }
+        Far operator*() const { iterator t = base_; --t; return *t; }
+        pointer operator->() const { return pointer{**this}; }
+        reverse_iterator& operator++() { --base_; return *this; }
+        reverse_iterator& operator--() { ++base_; return *this; }
+        reverse_iterator operator++(int) { reverse_iterator t = *this; ++*this; return t; }
+        reverse_iterator operator--(int) { reverse_iterator t = *this; --*this; return t; }
+        bool operator==(const reverse_iterator& o) const { return base_ == o.base_; }
+        bool operator!=(const reverse_iterator& o) const { return base_ != o.base_; }
+    private:
+        iterator base_;
+    };
+    reverse_iterator rbegin() { return reverse_iterator(end()); }
+    reverse_iterator rend() { return reverse_iterator(begin()); }
+    /// Appends `n` default elements in one call and returns the index of
+    /// the first; the set_<field>() calls below fill them in.
+    uint32_t push_many(uint32_t n) {
+        uint32_t first = size();
+        ffi::decay_fars_push_n(h_, nullptr, n);
+        return first;
+    }
+    static_assert(sizeof(bool) == 1, "a bool column crosses as one byte per value");
+    /// Sets `pos` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pos(uint32_t start, const vect3d* values, uint32_t n, int64_t stride = sizeof(vect3d)) {
+        return ffi::decay_fars_set_pos_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `pos` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pos(uint32_t start, vect3d* out, uint32_t n, int64_t stride = sizeof(vect3d)) const {
+        return ffi::decay_fars_get_pos_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `pos_optimize` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_pos_optimize(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_fars_set_pos_optimize_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `pos_optimize` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_pos_optimize(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_fars_get_pos_optimize_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `frame_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_frame_translation(uint32_t start, const vect3d* values, uint32_t n, int64_t stride = sizeof(vect3d)) {
+        return ffi::decay_fars_set_frame_translation_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `frame_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_frame_translation(uint32_t start, vect3d* out, uint32_t n, int64_t stride = sizeof(vect3d)) const {
+        return ffi::decay_fars_get_frame_translation_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `frame_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_frame_rotation(uint32_t start, const quaternd* values, uint32_t n, int64_t stride = sizeof(quaternd)) {
+        return ffi::decay_fars_set_frame_rotation_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `frame_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_frame_rotation(uint32_t start, quaternd* out, uint32_t n, int64_t stride = sizeof(quaternd)) const {
+        return ffi::decay_fars_get_frame_rotation_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `frame_optimize_translation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_frame_optimize_translation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_fars_set_frame_optimize_translation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `frame_optimize_translation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_frame_optimize_translation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_fars_get_frame_optimize_translation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `frame_optimize_rotation` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_frame_optimize_rotation(uint32_t start, const bool* values, uint32_t n, int64_t stride = sizeof(bool)) {
+        return ffi::decay_fars_set_frame_optimize_rotation_n(h_, start, reinterpret_cast<const uint8_t*>(values), n, stride);
+    }
+    /// Reads `frame_optimize_rotation` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_frame_optimize_rotation(uint32_t start, bool* out, uint32_t n, int64_t stride = sizeof(bool)) const {
+        return ffi::decay_fars_get_frame_optimize_rotation_n(h_, start, reinterpret_cast<uint8_t*>(out), n, stride);
+    }
+    /// Sets `goal` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_goal(uint32_t start, const vect3d* values, uint32_t n, int64_t stride = sizeof(vect3d)) {
+        return ffi::decay_fars_set_goal_n(h_, start, reinterpret_cast<const double*>(values), n, stride);
+    }
+    /// Reads `goal` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_goal(uint32_t start, vect3d* out, uint32_t n, int64_t stride = sizeof(vect3d)) const {
+        return ffi::decay_fars_get_goal_n(h_, start, reinterpret_cast<double*>(out), n, stride);
+    }
+    /// Sets `seen` of elements `start..start + n` from `values`, `stride`
+    /// bytes apart (0 sets every one to `values[0]`); false when the range
+    /// exceeds the collection.
+    bool set_seen(uint32_t start, const vect3f* values, uint32_t n, int64_t stride = sizeof(vect3f)) {
+        return ffi::decay_fars_set_seen_n(h_, start, reinterpret_cast<const float*>(values), n, stride);
+    }
+    /// Reads `seen` of elements `start..start + n` into `out`, `stride`
+    /// bytes apart; false when the range exceeds the collection.
+    bool get_seen(uint32_t start, vect3f* out, uint32_t n, int64_t stride = sizeof(vect3f)) const {
+        return ffi::decay_fars_get_seen_n(h_, start, reinterpret_cast<float*>(out), n, stride);
+    }
+    /// The refs of elements `start..start + n` into `out`, in index order;
+    /// false when the range exceeds the collection.
+    bool get_refs(uint32_t start, FarRef* out, uint32_t n) const {
+        return ffi::decay_fars_get_refs_n(h_, start, reinterpret_cast<uint32_t*>(out), n);
+    }
+private:
+    ffi::Decay* h_;
+};
+
 /// The `Decay` model. Owns the Rust-side object; move-only.
 class Decay {
 public:
@@ -1528,6 +1861,7 @@ public:
     DecayCellsVec cells() { return DecayCellsVec(h_); }
     DecayTiesVec ties() { return DecayTiesVec(h_); }
     DecayPartsVec parts() { return DecayPartsVec(h_); }
+    DecayFarsVec fars() { return DecayFarsVec(h_); }
 
     /// Ok(LmResult) for every healthy termination, Err(SolveError) for
     /// a solve failure (-1); a caught Rust panic throws PanicError.

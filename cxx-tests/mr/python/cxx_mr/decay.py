@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _decay_ffi as _f
-if getattr(_f, "_ABI", None) != b"1:57ebc9b68fab4a967cfb1ffef95ca090":
+if getattr(_f, "_ABI", None) != b"1:f3689cff014856ea6b5454a22887c0f9":
     raise ImportError("Decay and _decay_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols
@@ -393,6 +393,30 @@ class CellRef:
         return "CellRef(%s)" % (self.raw if self.valid else "null")
 
 
+class FarRef:
+    """Typed handle into the collection that issued it -- the Python
+    spelling of Rust's `Ref<Far>`. Default-constructed it is the null
+    sentinel."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw=0xFFFFFFFF):
+        self.raw = raw
+
+    @property
+    def valid(self):
+        return self.raw != 0xFFFFFFFF
+
+    def __eq__(self, o):
+        return isinstance(o, FarRef) and o.raw == self.raw
+
+    def __hash__(self):
+        return hash((FarRef, self.raw))
+
+    def __repr__(self):
+        return "FarRef(%s)" % (self.raw if self.valid else "null")
+
+
 class MountRef:
     """Typed handle into the collection that issued it -- the Python
     spelling of Rust's `Ref<Mount>`. Default-constructed it is the null
@@ -542,6 +566,119 @@ class Cell:
     @w.setter
     def w(self, v):
         _f.decay_cell_set_w(self._p, v)
+
+
+_far_rec = struct.Struct("=QdddQdddddddQQdddddd")
+_far_slots = (ctypes.c_uint64 * 20)()
+
+
+class Far:
+    """A `Far` in its owner's storage, addressed by key rather than by
+    pointer: the pointer is re-resolved on every access, so growing the
+    collection cannot leave this wrapper dangling."""
+
+    __slots__ = ("_at", "_key")
+    param_count = 9
+
+    def __init__(self, at, key=None):
+        # Zero-argument callable returning a currently-valid pointer, and
+        # the key it resolves by (a FarRef or an index; None for a
+        # nested element).
+        self._at = at
+        self._key = key
+
+    @property
+    def _p(self):
+        return self._at()
+
+    @property
+    def ref(self):
+        """The FarRef this wrapper was looked up by (TypeError when it
+        was an index)."""
+        k = self._key
+        if isinstance(k, FarRef):
+            return k
+        raise TypeError("Far addressed by index, not by ref")
+
+    @property
+    def index(self):
+        """The index this wrapper was looked up by (TypeError when it
+        was a FarRef)."""
+        k = self._key
+        if isinstance(k, int):
+            return k
+        raise TypeError("Far addressed by ref, not by index")
+
+    @property
+    def pos(self):
+        return _f.decay_far_pos(self._p)
+
+    @pos.setter
+    def pos(self, v):
+        _f.decay_far_set_pos(self._p, v if isinstance(v, _m.vect3d) else _m.vect3d(v))
+
+    @property
+    def pos_optimize(self):
+        return _f.decay_far_pos_optimize(self._p)
+
+    @pos_optimize.setter
+    def pos_optimize(self, v):
+        _f.decay_far_pos_set_optimize(self._p, bool(v))
+
+    @property
+    def frame_translation(self):
+        return _f.decay_far_frame_translation(self._p)
+
+    @frame_translation.setter
+    def frame_translation(self, v):
+        _f.decay_far_frame_set_translation(self._p, v if isinstance(v, _m.vect3d) else _m.vect3d(v))
+
+    @property
+    def frame_rotation(self):
+        return _f.decay_far_frame_rotation(self._p)
+
+    @frame_rotation.setter
+    def frame_rotation(self, v):
+        _f.decay_far_frame_set_rotation(self._p, v if isinstance(v, _m.quaternd) else _m.quaternd(v))
+
+    @property
+    def frame_optimize_translation(self):
+        return _f.decay_far_frame_optimize_translation(self._p)
+
+    @frame_optimize_translation.setter
+    def frame_optimize_translation(self, v):
+        _f.decay_far_frame_set_optimize_translation(self._p, v)
+
+    @property
+    def frame_optimize_rotation(self):
+        return _f.decay_far_frame_optimize_rotation(self._p)
+
+    @frame_optimize_rotation.setter
+    def frame_optimize_rotation(self, v):
+        _f.decay_far_frame_set_optimize_rotation(self._p, v)
+
+    @property
+    def frame(self):
+        """`frame` as a live transform: `.translation`, `.rotation` and
+        the optimize flags read and write through, and it acts like a
+        transform (`frame * x`, `frame.inv() * y`, `a.frame.inv() * b.frame`)."""
+        return _tf.TransformParamView(self, "frame", _tf.transform3d)
+
+    @property
+    def goal(self):
+        return _f.decay_far_goal(self._p)
+
+    @goal.setter
+    def goal(self, v):
+        _f.decay_far_set_goal(self._p, v if isinstance(v, _m.vect3d) else _m.vect3d(v))
+
+    @property
+    def seen(self):
+        return _f.decay_far_seen(self._p)
+
+    @seen.setter
+    def seen(self, v):
+        _f.decay_far_set_seen(self._p, v if isinstance(v, _m.vect3f) else _m.vect3f(v))
 
 
 _mount_rec = struct.Struct("=QdddddddQQdQ")
@@ -1040,6 +1177,8 @@ class Covariance:
         """The entity's marginal covariance block."""
         if isinstance(e, Cell):
             return (_shape_1)(_cov_query(self._h, _f.decay_cell_marginal_cov, e._p, 1))
+        if isinstance(e, Far):
+            return (lambda b: _shape_n(b, 9))(_cov_query(self._h, _f.decay_far_marginal_cov, e._p, 81))
         if isinstance(e, Part):
             return (lambda b: _shape_n(b, 29))(_cov_query(self._h, _f.decay_part_marginal_cov, e._p, 841))
         raise TypeError("no marginal for %r" % (e,))
@@ -1048,6 +1187,8 @@ class Covariance:
         """Conditional covariance (all other parameters fixed)."""
         if isinstance(e, Cell):
             return (_shape_1)(_cov_query(self._h, _f.decay_cell_conditional_cov, e._p, 1))
+        if isinstance(e, Far):
+            return (lambda b: _shape_n(b, 9))(_cov_query(self._h, _f.decay_far_conditional_cov, e._p, 81))
         if isinstance(e, Part):
             return (lambda b: _shape_n(b, 29))(_cov_query(self._h, _f.decay_part_conditional_cov, e._p, 841))
         raise TypeError("no conditional for %r" % (e,))
@@ -1057,6 +1198,8 @@ class Covariance:
         TriDiagonal)."""
         if isinstance(e, Cell):
             return list(_cov_query(self._h, _f.decay_cell_std_dev, e._p, 1))
+        if isinstance(e, Far):
+            return list(_cov_query(self._h, _f.decay_far_std_dev, e._p, 9))
         if isinstance(e, Part):
             return list(_cov_query(self._h, _f.decay_part_std_dev, e._p, 29))
         raise TypeError("no std_dev for %r" % (e,))
@@ -1068,9 +1211,41 @@ class Covariance:
                 rows, (_f.decay_cov_error(self._h) or b"").decode())
         return tuple(tuple(buf[r * 1 + c] for c in range(1))
                      for r in range(rows))
+    def _cross_cell_far(self, a, b):
+        buf = (ctypes.c_double * 9)()
+        rows = _f.decay_cell_far_cross_cov(self._h, a._p, b._p, buf, 9)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 9 + c] for c in range(9))
+                     for r in range(rows))
     def _cross_cell_part(self, a, b):
         buf = (ctypes.c_double * 29)()
         rows = _f.decay_cell_part_cross_cov(self._h, a._p, b._p, buf, 29)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 29 + c] for c in range(29))
+                     for r in range(rows))
+    def _cross_far_cell(self, a, b):
+        buf = (ctypes.c_double * 9)()
+        rows = _f.decay_far_cell_cross_cov(self._h, a._p, b._p, buf, 9)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 1 + c] for c in range(1))
+                     for r in range(rows))
+    def _cross_far_far(self, a, b):
+        buf = (ctypes.c_double * 81)()
+        rows = _f.decay_far_far_cross_cov(self._h, a._p, b._p, buf, 81)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 9 + c] for c in range(9))
+                     for r in range(rows))
+    def _cross_far_part(self, a, b):
+        buf = (ctypes.c_double * 261)()
+        rows = _f.decay_far_part_cross_cov(self._h, a._p, b._p, buf, 261)
         if rows < 0:
             raise AraelError(
                 rows, (_f.decay_cov_error(self._h) or b"").decode())
@@ -1083,6 +1258,14 @@ class Covariance:
             raise AraelError(
                 rows, (_f.decay_cov_error(self._h) or b"").decode())
         return tuple(tuple(buf[r * 1 + c] for c in range(1))
+                     for r in range(rows))
+    def _cross_part_far(self, a, b):
+        buf = (ctypes.c_double * 261)()
+        rows = _f.decay_part_far_cross_cov(self._h, a._p, b._p, buf, 261)
+        if rows < 0:
+            raise AraelError(
+                rows, (_f.decay_cov_error(self._h) or b"").decode())
+        return tuple(tuple(buf[r * 9 + c] for c in range(9))
                      for r in range(rows))
     def _cross_part_part(self, a, b):
         buf = (ctypes.c_double * 841)()
@@ -1097,10 +1280,20 @@ class Covariance:
         """Row-major cross-covariance block between two entities."""
         if isinstance(a, Cell) and isinstance(b, Cell):
             return self._cross_cell_cell(a, b)
+        if isinstance(a, Cell) and isinstance(b, Far):
+            return self._cross_cell_far(a, b)
         if isinstance(a, Cell) and isinstance(b, Part):
             return self._cross_cell_part(a, b)
+        if isinstance(a, Far) and isinstance(b, Cell):
+            return self._cross_far_cell(a, b)
+        if isinstance(a, Far) and isinstance(b, Far):
+            return self._cross_far_far(a, b)
+        if isinstance(a, Far) and isinstance(b, Part):
+            return self._cross_far_part(a, b)
         if isinstance(a, Part) and isinstance(b, Cell):
             return self._cross_part_cell(a, b)
+        if isinstance(a, Part) and isinstance(b, Far):
+            return self._cross_part_far(a, b)
         if isinstance(a, Part) and isinstance(b, Part):
             return self._cross_part_part(a, b)
         raise TypeError("no cross-covariance for %r x %r" % (a, b))
@@ -2148,6 +2341,311 @@ class DecayPartsVec:
         return _cols.column_finish(buf, "I", 1, n)
 
 
+class DecayFarsVec:
+    """View of `fars` (vec of Far); element wrappers re-resolve
+    their pointer by key on every access, so growing the collection
+    cannot leave them dangling. Mutating while iterating is undefined.
+
+    Construction and bulk edits cross the FFI once per call: push(**fields)
+    fills the new element's fields in the same call as the push;
+    push_many(**arrays) appends many; set_<field>(values) / get_<field>()
+    move one column of the whole collection."""
+
+    __slots__ = ("_p",)
+
+    def __init__(self, p):
+        self._p = p
+
+    def __len__(self):
+        return _f.decay_fars_len(self._p)
+
+    def reserve(self, additional):
+        _f.decay_fars_reserve(self._p, additional)
+
+    def __getitem__(self, i):
+        if isinstance(i, FarRef):
+            return Far(lambda r=i.raw: _f.decay_fars_get(self._p, r), i)
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(i)
+        return Far(lambda i=i: _f.decay_fars_at(self._p, i), i)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield Far(lambda i=i: _f.decay_fars_at(self._p, i), i)
+
+    def clear(self):
+        _f.decay_fars_clear(self._p)
+
+    def truncate(self, n):
+        _f.decay_fars_truncate(self._p, n)
+
+    def push(self, *, pos=None, pos_optimize=None, frame_translation=None,
+                 frame_rotation=None, frame_optimize_translation=None,
+                 frame_optimize_rotation=None, goal=None, seen=None):
+        """Appends one element and returns it; each keyword sets that
+        field in the same call, an omitted one keeps the Rust default."""
+        m = 0
+        if pos is None: pos = _Z3
+        else:
+            m |= 1 << 0; pos = tuple(pos)
+            if len(pos) != 3: pos = _cols.flat(pos, 3)
+        if pos_optimize is None: pos_optimize = 0
+        else: m |= 1 << 1; pos_optimize = 1 if pos_optimize else 0
+        if frame_translation is None: frame_translation = _Z3
+        else:
+            m |= 1 << 2; frame_translation = tuple(frame_translation)
+            if len(frame_translation) != 3: frame_translation = _cols.flat(frame_translation, 3)
+        if frame_rotation is None: frame_rotation = _Z4
+        else:
+            m |= 1 << 3; frame_rotation = tuple(frame_rotation)
+            if len(frame_rotation) != 4: frame_rotation = _cols.flat(frame_rotation, 4)
+        if frame_optimize_translation is None: frame_optimize_translation = 0
+        else: m |= 1 << 4; frame_optimize_translation = 1 if frame_optimize_translation else 0
+        if frame_optimize_rotation is None: frame_optimize_rotation = 0
+        else: m |= 1 << 5; frame_optimize_rotation = 1 if frame_optimize_rotation else 0
+        if goal is None: goal = _Z3
+        else:
+            m |= 1 << 6; goal = tuple(goal)
+            if len(goal) != 3: goal = _cols.flat(goal, 3)
+        if seen is None: seen = _Z3
+        else:
+            m |= 1 << 7; seen = tuple(seen)
+            if len(seen) != 3: seen = _cols.flat(seen, 3)
+        _far_rec.pack_into(_far_slots, 0,
+            m, *pos, pos_optimize, *frame_translation, *frame_rotation,
+            frame_optimize_translation, frame_optimize_rotation, *goal,
+            *seen)
+        r = FarRef(_f.decay_fars_push_n(self._p, _far_slots, 1))
+        return Far(lambda k=r.raw: _f.decay_fars_get(self._p, k), r)
+
+    def pop(self):
+        """Drops the last element; False when already empty."""
+        return _f.decay_fars_pop(self._p)
+
+    def push_many(self, n=None, *, pos=None, pos_optimize=None,
+                  frame_translation=None, frame_rotation=None,
+                  frame_optimize_translation=None,
+                  frame_optimize_rotation=None, goal=None, seen=None):
+        """Appends `n` elements in one call. Each keyword is one value
+        for all of them or a sequence with one per element (a numpy
+        array of the matching dtype is read in place); `n` may be
+        omitted when some keyword is a sequence. Returns the index of
+        the first new element."""
+        n = _cols.count(n, (("pos", pos), ("pos_optimize", pos_optimize),
+                        ("frame_translation", frame_translation),
+                        ("frame_rotation", frame_rotation),
+                        ("frame_optimize_translation", frame_optimize_translation),
+                        ("frame_optimize_rotation", frame_optimize_rotation),
+                        ("goal", goal), ("seen", seen)))
+        i0 = len(self)
+        _f.decay_fars_push_n(self._p, None, n)
+        if pos is not None:
+            self._set_pos(i0, n, pos)
+        if pos_optimize is not None:
+            self._set_pos_optimize(i0, n, pos_optimize)
+        if frame_translation is not None:
+            self._set_frame_translation(i0, n, frame_translation)
+        if frame_rotation is not None:
+            self._set_frame_rotation(i0, n, frame_rotation)
+        if frame_optimize_translation is not None:
+            self._set_frame_optimize_translation(i0, n, frame_optimize_translation)
+        if frame_optimize_rotation is not None:
+            self._set_frame_optimize_rotation(i0, n, frame_optimize_rotation)
+        if goal is not None:
+            self._set_goal(i0, n, goal)
+        if seen is not None:
+            self._set_seen(i0, n, seen)
+        return i0
+
+    def _set_pos(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 3, n, "pos")
+        if not _f.decay_fars_set_pos_n(self._p, start, ptr, n, stride):
+            raise IndexError("pos: %d + %d exceeds the collection" % (start, n))
+
+    def set_pos(self, v):
+        """Sets `pos` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pos(0, len(self), v)
+
+    def get_pos(self):
+        """`pos` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 3, n)
+        _f.decay_fars_get_pos_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 3, n)
+
+    def _set_pos_optimize(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "pos_optimize")
+        if not _f.decay_fars_set_pos_optimize_n(self._p, start, ptr, n, stride):
+            raise IndexError("pos_optimize: %d + %d exceeds the collection" % (start, n))
+
+    def set_pos_optimize(self, v):
+        """Sets `pos_optimize` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_pos_optimize(0, len(self), v)
+
+    def get_pos_optimize(self):
+        """`pos_optimize` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_fars_get_pos_optimize_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_frame_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 3, n, "frame_translation")
+        if not _f.decay_fars_set_frame_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("frame_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_frame_translation(self, v):
+        """Sets `frame_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_frame_translation(0, len(self), v)
+
+    def get_frame_translation(self):
+        """`frame_translation` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 3, n)
+        _f.decay_fars_get_frame_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 3, n)
+
+    def _set_frame_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 4, n, "frame_rotation")
+        if not _f.decay_fars_set_frame_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("frame_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_frame_rotation(self, v):
+        """Sets `frame_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_frame_rotation(0, len(self), v)
+
+    def get_frame_rotation(self):
+        """`frame_rotation` of every element in one call, as an (n, 4) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 4, n)
+        _f.decay_fars_get_frame_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 4, n)
+
+    def _set_frame_optimize_translation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "frame_optimize_translation")
+        if not _f.decay_fars_set_frame_optimize_translation_n(self._p, start, ptr, n, stride):
+            raise IndexError("frame_optimize_translation: %d + %d exceeds the collection" % (start, n))
+
+    def set_frame_optimize_translation(self, v):
+        """Sets `frame_optimize_translation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_frame_optimize_translation(0, len(self), v)
+
+    def get_frame_optimize_translation(self):
+        """`frame_optimize_translation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_fars_get_frame_optimize_translation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_frame_optimize_rotation(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "B", 1, n, "frame_optimize_rotation")
+        if not _f.decay_fars_set_frame_optimize_rotation_n(self._p, start, ptr, n, stride):
+            raise IndexError("frame_optimize_rotation: %d + %d exceeds the collection" % (start, n))
+
+    def set_frame_optimize_rotation(self, v):
+        """Sets `frame_optimize_rotation` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_frame_optimize_rotation(0, len(self), v)
+
+    def get_frame_optimize_rotation(self):
+        """`frame_optimize_rotation` of every element in one call, as an (n,) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("B", 1, n)
+        _f.decay_fars_get_frame_optimize_rotation_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "B", 1, n)
+
+    def _set_goal(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "d", 3, n, "goal")
+        if not _f.decay_fars_set_goal_n(self._p, start, ptr, n, stride):
+            raise IndexError("goal: %d + %d exceeds the collection" % (start, n))
+
+    def set_goal(self, v):
+        """Sets `goal` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_goal(0, len(self), v)
+
+    def get_goal(self):
+        """`goal` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("d", 3, n)
+        _f.decay_fars_get_goal_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "d", 3, n)
+
+    def _set_seen(self, start, n, v):
+        ptr, stride, _keep = _cols.column_in(v, "f", 3, n, "seen")
+        if not _f.decay_fars_set_seen_n(self._p, start, ptr, n, stride):
+            raise IndexError("seen: %d + %d exceeds the collection" % (start, n))
+
+    def set_seen(self, v):
+        """Sets `seen` on every element in one call: one value for
+        all of them, or a sequence with one per element (a numpy array
+        of the matching dtype is read in place)."""
+        self._set_seen(0, len(self), v)
+
+    def get_seen(self):
+        """`seen` of every element in one call, as an (n, 3) array
+        (numpy when importable, else a flat ctypes array)."""
+        n = len(self)
+        buf, ptr, stride = _cols.column_out("f", 3, n)
+        _f.decay_fars_get_seen_n(self._p, 0, ptr, n, stride)
+        return _cols.column_finish(buf, "f", 3, n)
+
+    def get(self, r):
+        r = r if isinstance(r, FarRef) else FarRef(int(r))
+        return Far(lambda k=r.raw: _f.decay_fars_get(self._p, k), r)
+
+    def __contains__(self, r):
+        return _f.decay_fars_contains(self._p, _raw(r))
+
+    def try_get(self, r):
+        """The element, or None for a stale or foreign ref."""
+        r = r if isinstance(r, FarRef) else FarRef(int(r))
+        p = _f.decay_fars_try_get(self._p, r.raw)
+        return Far(lambda k=r.raw: _f.decay_fars_get(self._p, k), r) if p else None
+
+    def ref_at(self, i):
+        return FarRef(_f.decay_fars_ref_at(self._p, i))
+
+    def first_ref(self):
+        """Ref of the first element; null when empty."""
+        return FarRef(_f.decay_fars_first_ref(self._p))
+
+    def last_ref(self):
+        """Ref of the last element; null when empty."""
+        return FarRef(_f.decay_fars_last_ref(self._p))
+
+    def get_refs(self):
+        """The ref of every element in one call, as a uint32 array of
+        raw handles in index order (numpy when importable, else a ctypes
+        array) -- what the ref keywords of push_many take."""
+        n = len(self)
+        buf, ptr, _stride = _cols.column_out("I", 1, n)
+        _f.decay_fars_get_refs_n(self._p, 0, ptr, n)
+        return _cols.column_finish(buf, "I", 1, n)
+
+
 class Decay:
     """The model. Owns the underlying Rust instance; free() (or GC)
     releases it. One model, one thread."""
@@ -2244,4 +2742,8 @@ class Decay:
     @property
     def parts(self):
         return DecayPartsVec(self._p)
+
+    @property
+    def fars(self):
+        return DecayFarsVec(self._p)
 

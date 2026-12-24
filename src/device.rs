@@ -53,7 +53,7 @@ pub struct DeviceShape {
 
 /// One referenced parameter field of a [`DeviceShape`]: a parameter whose
 /// step is measured from a reference that moves to it after every accepted
-/// step.
+/// step, or whose values the device computes or keeps apart from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceReference {
     /// Its entity array.
@@ -62,17 +62,70 @@ pub struct DeviceReference {
     pub step: usize,
     /// The parameter's type: how its reference composes with its step.
     pub kind: ReferenceKind,
+    /// Whether the parameter is of the wide scalar in a narrower root: its
+    /// reference is kept and composed in it.
+    pub wide: bool,
+}
+
+impl DeviceReference {
+    /// The values of its reference, zero where the parameters are the value
+    /// themselves.
+    pub fn reference_len(&self) -> usize {
+        match self.kind {
+            ReferenceKind::Euler => 9,
+            ReferenceKind::Quaternion | ReferenceKind::UnitVec => 4,
+            ReferenceKind::Transform => 7,
+            ReferenceKind::SimpleEuler => if self.wide { 3 } else { 0 },
+            ReferenceKind::Value(n) | ReferenceKind::Held(n) => n,
+        }
+    }
+
+    /// Whether an accepted step moves the reference and zeroes the step.
+    pub fn recentres(&self) -> bool {
+        !matches!(self.kind, ReferenceKind::SimpleEuler | ReferenceKind::Held(_))
+    }
+
+    /// The scalar its reference is kept and composed in on a route of
+    /// `values`: the root's, as the host's parameter keeps it, or the wide
+    /// one.
+    ///
+    /// ```
+    /// use arael::__gpu::{DeviceReference, ReferenceKind, Values, Wide};
+    /// let f32s = Values::f32(Wide::Df32);
+    /// let of = |wide| DeviceReference { entity: 0, step: 0, kind: ReferenceKind::Euler, wide };
+    /// assert_eq!(of(false).scalar(f32s), f32s);
+    /// assert_eq!(of(true).scalar(f32s), Values::from(Wide::Df32));
+    /// ```
+    pub fn scalar(&self, values: Values) -> Values {
+        if self.wide { values.wide().into() } else { values }
+    }
+
+    /// The kernels of its kind and scalar.
+    fn kernels(&self) -> Option<&'static ReferenceSource> {
+        self.kind.kernels(self.wide)
+    }
+
+    /// Its reference `v` as the model takes it back, of a kind that
+    /// [`recentres`](Self::recentres).
+    fn reference<'a>(&self, v: &'a [f64]) -> crate::model::Reference<'a> {
+        use crate::model::Reference;
+        match self.kind {
+            ReferenceKind::Euler => Reference::Matrix(v.try_into().unwrap()),
+            ReferenceKind::Quaternion | ReferenceKind::UnitVec => Reference::Quaternion(v.try_into().unwrap()),
+            ReferenceKind::Transform => Reference::Transform(v.try_into().unwrap()),
+            ReferenceKind::Value(_) => Reference::Value(v),
+            ReferenceKind::SimpleEuler | ReferenceKind::Held(_) => unreachable!("{:?} is never re-centred", self.kind),
+        }
+    }
 }
 
 /// The kinds of referenced parameters, each with kernels that compose its
 /// reference with its step and move the reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferenceKind {
-    /// `EulerAngleParam`: a rotation matrix (row-major) and Euler angles.
+    /// `EulerAngleParam` and `MixedEulerAngleParam` (always wide): a
+    /// rotation matrix (row-major) and Euler angles.
     Euler,
-    /// `MixedEulerAngleParam`: [`Euler`](Self::Euler)'s, its reference
-    /// kept in the wide scalar.
-    MixedEuler,
     /// `QuaternionParam`: a unit quaternion (w, x, y, z) and a rotation
     /// vector.
     Quaternion,
@@ -81,101 +134,111 @@ pub enum ReferenceKind {
     Transform,
     /// `UnitVecParam`: a unit quaternion and a 2D tangent step.
     UnitVec,
-    /// `SimpleEulerAngleParam`: no reference, the angles the parameters
-    /// themselves; computed, never re-centred.
+    /// `SimpleEulerAngleParam`: its angles are the parameters themselves,
+    /// never re-centred. A wide one keeps its angles as a
+    /// [`Held`](Self::Held) does.
     SimpleEuler,
+    /// `RecenteredParam` of this many components: a value, and the step added
+    /// to it, which the constraint kernels sum where they read it.
+    Value(usize),
+    /// A wide `Param` of this many components, never re-centred: the value
+    /// where it is fixed, which its entry in the root's scalar would round,
+    /// and zero where it is optimized. The constraint kernels add the entry.
+    Held(usize),
+}
+
+/// The kernels of a [`ReferenceKind`] over references of one scalar: their
+/// source and entry points.
+pub struct ReferenceSource {
+    /// Compiled after [`ASSEMBLY`](arael_gpu::ASSEMBLY), whose functions
+    /// they call.
+    pub source: &'static str,
+    pub values: &'static str,
+    pub derivatives: &'static str,
+    /// `None` for a kind that is not re-centred.
+    pub advance: Option<&'static str>,
+}
+
+/// The kernels `k_<name>_values`, `_derivatives` and with `advance`
+/// `_advance` over references of `T` (the C++ type `V` or `W`), calling the
+/// functions of `kind`.
+macro_rules! reference_source {
+    ($name:literal, $kind:literal, $t:literal $(, $advance:ident)?) => {{
+        &ReferenceSource {
+            source: concat!(
+                "KERNEL_THREADS(256) void k_", $name, "_values(GLOBAL const ", $t, "* RESTRICT refr, GLOBAL const F* RESTRICT ev, ",
+                "GLOBAL const u32* RESTRICT at, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n) {\n    ",
+                $kind, "_values(refr, ev, at, wide, val, n, global_x());\n}\n",
+                "KERNEL_THREADS(256) void k_", $name, "_derivatives(GLOBAL const ", $t, "* RESTRICT refr, GLOBAL const F* RESTRICT ev, ",
+                "GLOBAL const u32* RESTRICT at, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n) {\n    ",
+                $kind, "_derivs(refr, ev, at, wide, val, der, n, global_x());\n}\n",
+                $(reference_source!(@$advance $name, $kind, $t))?
+            ),
+            values: concat!("k_", $name, "_values"),
+            derivatives: concat!("k_", $name, "_derivatives"),
+            advance: [$(reference_source!(@name $advance $name),)? None][0],
+        }
+    }};
+    (@advance $name:literal, $kind:literal, $t:literal) => {
+        concat!(
+            "KERNEL_THREADS(256) void k_", $name, "_advance(GLOBAL ", $t, "* RESTRICT refr, GLOBAL const F* RESTRICT ev, ",
+            "GLOBAL const u32* RESTRICT at, u32 n) {\n    ", $kind, "_advance(refr, ev, at, n, global_x());\n}\n",
+        )
+    };
+    (@name advance $name:literal) => { Some(concat!("k_", $name, "_advance")) };
 }
 
 impl ReferenceKind {
-    /// The values of one reference.
-    pub fn reference_len(self) -> usize {
-        match self {
-            ReferenceKind::Euler | ReferenceKind::MixedEuler => 9,
-            ReferenceKind::Quaternion | ReferenceKind::UnitVec => 4,
-            ReferenceKind::Transform => 7,
-            ReferenceKind::SimpleEuler => 0,
-        }
-    }
-
-    /// Whether an accepted step moves the reference and zeroes the step.
-    pub fn recentres(self) -> bool {
-        self != ReferenceKind::SimpleEuler
-    }
-
-    /// The scalar its reference is kept and composed in on a route of
-    /// `values`: the root's, as the host's parameter keeps it, the wide one
-    /// for a [`MixedEuler`](Self::MixedEuler).
-    ///
-    /// ```
-    /// use arael::__gpu::{ReferenceKind, Values, Wide};
-    /// let f32s = Values::f32(Wide::Df32);
-    /// assert_eq!(ReferenceKind::Euler.scalar(f32s), f32s);
-    /// assert_eq!(ReferenceKind::MixedEuler.scalar(f32s), Values::from(Wide::Df32));
-    /// ```
-    pub fn scalar(self, values: Values) -> Values {
-        if self == ReferenceKind::MixedEuler { values.wide().into() } else { values }
-    }
-
     /// The parameters of one step.
     pub fn step_len(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 3,
+            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 3,
             ReferenceKind::Transform => 6,
             ReferenceKind::UnitVec => 2,
+            ReferenceKind::Value(n) | ReferenceKind::Held(n) => n,
         }
     }
 
-    /// The values a constraint reads of one entity: a rotation matrix (9),
-    /// a rotation matrix and a translation (12), a direction (3).
+    /// The values a constraint reads of one entity that are computed ahead
+    /// of it: a rotation matrix (9), a rotation matrix and a translation
+    /// (12), a direction (3).
     pub fn values(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 9,
+            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 9,
             ReferenceKind::Transform => 12,
             ReferenceKind::UnitVec => 3,
+            ReferenceKind::Value(_) | ReferenceKind::Held(_) => 0,
         }
     }
 
     /// The derivatives of the values by the step a linearization reads.
     pub fn derivatives(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 27,
+            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 27,
             ReferenceKind::Transform => 45,
             ReferenceKind::UnitVec => 6,
+            ReferenceKind::Value(_) | ReferenceKind::Held(_) => 0,
         }
     }
 
-    /// Its kernels' name in `arael-gpu/kernels/assembly.cpp`
-    /// (`k_<name>_values`, `_derivatives`, `_advance`).
-    fn kernel_name(self) -> &'static str {
-        match self {
-            ReferenceKind::Euler => "euler",
-            ReferenceKind::MixedEuler => "mixed_euler",
-            ReferenceKind::Quaternion => "quat",
-            ReferenceKind::Transform => "transform",
-            ReferenceKind::UnitVec => "unitvec",
-            ReferenceKind::SimpleEuler => "simple_euler",
-        }
+    /// Its kernels over references of the root's scalar, or `wide` of the
+    /// wide one; `None` for a [`Value`](Self::Value) and a
+    /// [`Held`](Self::Held), which have nothing to compute ahead.
+    pub fn kernels(self, wide: bool) -> Option<&'static ReferenceSource> {
+        Some(match (self, wide) {
+            (ReferenceKind::Euler, false) => reference_source!("euler", "euler", "V", advance),
+            (ReferenceKind::Euler, true) => reference_source!("wide_euler", "euler", "W", advance),
+            (ReferenceKind::Quaternion, false) => reference_source!("quat", "quat", "V", advance),
+            (ReferenceKind::Quaternion, true) => reference_source!("wide_quat", "quat", "W", advance),
+            (ReferenceKind::Transform, false) => reference_source!("transform", "transform", "V", advance),
+            (ReferenceKind::Transform, true) => reference_source!("wide_transform", "transform", "W", advance),
+            (ReferenceKind::UnitVec, false) => reference_source!("unitvec", "unitvec", "V", advance),
+            (ReferenceKind::UnitVec, true) => reference_source!("wide_unitvec", "unitvec", "W", advance),
+            (ReferenceKind::SimpleEuler, false) => reference_source!("simple_euler", "simple_euler", "V"),
+            (ReferenceKind::SimpleEuler, true) => reference_source!("wide_simple_euler", "kept_euler", "W"),
+            (ReferenceKind::Value(_) | ReferenceKind::Held(_), _) => return None,
+        })
     }
-
-    /// The reference as the model takes it back.
-    fn reference(self, v: &[f64]) -> crate::model::Reference {
-        use crate::model::Reference;
-        match self {
-            ReferenceKind::Euler | ReferenceKind::MixedEuler => Reference::Matrix(v.try_into().unwrap()),
-            ReferenceKind::Quaternion | ReferenceKind::UnitVec => Reference::Quaternion(v.try_into().unwrap()),
-            ReferenceKind::Transform => Reference::Transform(v.try_into().unwrap()),
-            ReferenceKind::SimpleEuler => unreachable!("a SimpleEulerAngleParam has no reference"),
-        }
-    }
-
-    const ALL: [ReferenceKind; 6] = [
-        ReferenceKind::Euler,
-        ReferenceKind::MixedEuler,
-        ReferenceKind::Quaternion,
-        ReferenceKind::Transform,
-        ReferenceKind::UnitVec,
-        ReferenceKind::SimpleEuler,
-    ];
 }
 
 /// One constraint of a [`DeviceShape`]: its entities (its sides), each of
@@ -185,12 +248,14 @@ impl ReferenceKind {
 /// ```ignore
 /// // three lines, a cross tile per pair: an instance is the words
 /// // [s0, s1, s2, x01, x02, x12]
-/// DeviceConstraint { data: 0, rows: 3, sides: vec![0, 0, 0], pairs: vec![(0, 1, 0), (0, 2, 1), (1, 2, 2)] }
+/// DeviceConstraint { data: 0, wide_data: 0, rows: 3, sides: vec![0, 0, 0], pairs: vec![(0, 1, 0), (0, 2, 1), (1, 2, 2)] }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConstraint {
-    /// Its instance data columns.
+    /// Its instance data columns in the root's scalar.
     pub data: usize,
+    /// Its instance data columns in the wide scalar.
+    pub wide_data: usize,
     /// Its residual rows.
     pub rows: usize,
     /// Per side, its entity array, in the order of an instance's slots and
@@ -774,12 +839,15 @@ struct ValueColumns {
     /// Per entity table: the data records' offset and record bytes.
     data: Vec<(usize, usize)>,
     /// Per referenced field: offset, values per slot, owning entity table
-    /// and scalar ([`ReferenceKind::scalar`]).
+    /// and scalar ([`DeviceReference::scalar`]).
     refr: Vec<(usize, usize, usize, Values)>,
     /// The root's record: offset and bytes.
     root: (usize, usize),
-    /// Per constraint: its instance columns' offsets and its rows.
-    inst: Vec<(Vec<usize>, usize)>,
+    /// Per constraint: its instance columns' offsets, in the root's scalar
+    /// and in the wide one, and its rows.
+    inst: Vec<(Vec<usize>, Vec<usize>, usize)>,
+    /// The wide scalar.
+    wide: Wide,
 }
 
 /// Where one part of the values walk writes, in the image's staging buffer
@@ -852,6 +920,20 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
         l.device_leaf()
     }
 
+    /// The leaf `l` as a value of the wide scalar is stored, its type's bits
+    /// counted.
+    #[inline]
+    pub fn wide_leaf<L: DeviceLeaf>(&mut self, l: L) -> u64 {
+        let v = self.leaf(l);
+        self.wide_bits(v)
+    }
+
+    /// `v` as a value of the wide scalar is stored.
+    #[inline]
+    pub fn wide_bits(&self, v: f64) -> u64 {
+        self.cols.wide.bits(v)
+    }
+
     /// The values `v` from byte `at` on, back to back.
     #[inline]
     fn run<V: arael_gpu::bytemuck::NoUninit>(&mut self, at: usize, v: &[V]) {
@@ -876,7 +958,7 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     }
 
     /// The reference of referenced field `r` of the entity at `slot`, in
-    /// its kind's scalar ([`ReferenceKind::scalar`]).
+    /// its scalar ([`DeviceReference::scalar`]).
     #[inline]
     pub fn reference<const K: usize>(&mut self, r: usize, slot: usize, v: [f64; K]) {
         let (at, len, e, scalar) = self.cols.refr[r];
@@ -907,20 +989,40 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
         self.run(at, core::slice::from_ref(&rec));
     }
 
-    /// The instance data of constraint `c` at `row`, one value per column.
+    /// The instance data of constraint `c` at `row`, one value per column:
+    /// `v` in the root's scalar, `wide` in the wide one
+    /// ([`wide_leaf`](Self::wide_leaf)).
     #[inline]
-    pub fn instance<const N: usize>(&mut self, c: usize, row: usize, v: [T; N])
+    pub fn instance<const N: usize, const M: usize>(&mut self, c: usize, row: usize, v: [T; N], wide: [u64; M])
     where
         T: arael_gpu::bytemuck::NoUninit,
     {
-        let (cols, rows) = &self.cols.inst[c];
-        assert!(self.rows[c].contains(&row) && row < *rows && cols.len() == N, "constraint {c}: {N} columns at row {row}, {} over {rows} rows, the part's {:?}", cols.len(), self.rows[c]);
-        let (base, size) = (self.bytes.ptr(), core::mem::size_of::<T>());
-        for (&at, &x) in cols.iter().zip(&v) {
+        let (cols, wides, rows) = &self.cols.inst[c];
+        assert!(
+            self.rows[c].contains(&row) && row < *rows && cols.len() == N && wides.len() == M,
+            "constraint {c}: {N} and {M} columns at row {row}, {} and {} over {rows} rows, the part's {:?}", cols.len(), wides.len(), self.rows[c]
+        );
+        // SAFETY: each column holds `rows` values of its scalar within the
+        // buffer (the layout's), and `row < rows` is the part's own.
+        unsafe {
+            self.column(cols, row, &v);
+            self.column(wides, row, &wide);
+        }
+    }
+
+    /// The values `v` at `row` of the columns at `cols`.
+    ///
+    /// # Safety
+    ///
+    /// Each column holds more than `row` values of `V` within the buffer,
+    /// and no other writer touches the row.
+    #[inline(always)]
+    unsafe fn column<V: arael_gpu::bytemuck::NoUninit>(&mut self, cols: &[usize], row: usize, v: &[V]) {
+        let (base, size) = (self.bytes.ptr(), core::mem::size_of::<V>());
+        for (&at, &x) in cols.iter().zip(v) {
             debug_assert!(at + (row + 1) * size <= self.len);
-            // SAFETY: column `j` holds `rows` values of `T` within the
-            // buffer (the layout's), and `row < rows` is the part's own.
-            unsafe { (base.add(at + row * size) as *mut T).write_unaligned(x) }
+            // SAFETY: the caller's.
+            unsafe { (base.add(at + row * size) as *mut V).write_unaligned(x) }
         }
     }
 }
@@ -970,7 +1072,7 @@ pub trait DeviceRoot<T> {
     /// Set the references of the model's optimized referenced parameters
     /// from `refs`, keyed by the first live index of the step, and zero
     /// their steps: a device solve's re-centring handed back.
-    fn device_restore(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference>);
+    fn device_restore<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>);
 }
 
 /// What [`device_check`] found: the host's and the device's cost, and the
@@ -1235,13 +1337,12 @@ fn columns(
         v.push(col(format!("E{e}_DATA"), shape.entity_data[e], s));
     }
     for (r, rf) in shape.references.iter().enumerate() {
-        v.push(col(format!("R{r}_REFR"), rf.kind.scalar(route).bytes(), rf.kind.reference_len() * slots[rf.entity]));
+        v.push(col(format!("R{r}_REFR"), rf.scalar(route).bytes(), rf.reference_len() * slots[rf.entity]));
     }
     v.push(col("ROOT".to_string(), shape.root_data, 1));
     for (c, k) in shape.constraints.iter().enumerate() {
-        for j in 0..k.data {
-            v.push(col(format!("C{c}_D{j}"), ts, counts[c]));
-        }
+        v.extend((0..k.data).map(|j| col(format!("C{c}_D{j}"), ts, counts[c])));
+        v.extend((0..k.wide_data).map(|j| col(format!("C{c}_DW{j}"), 8, counts[c])));
     }
     let values = v.len();
     for (e, &n) in shape.entities.iter().enumerate() {
@@ -1647,8 +1748,12 @@ struct ReferenceKernels<K> {
 /// of slots.
 struct Kernels<K> {
     gather: K,
-    /// Per [`ReferenceKind`], in [`ReferenceKind::ALL`]'s order.
-    references: Vec<ReferenceKernels<K>>,
+    /// Per kind and scalar of the root's references that has kernels
+    /// ([`reference_kinds`]).
+    references: Vec<((ReferenceKind, bool), ReferenceKernels<K>)>,
+    /// Moves the references that are values, in the root's scalar and in
+    /// the wide one, where the root has them.
+    value_advance: [Option<K>; 2],
     /// Zeroes the cost (W), and H and the gradient (V, the root's scalar).
     zero: K,
     zero_values: K,
@@ -1658,9 +1763,21 @@ struct Kernels<K> {
 }
 
 impl<K> Kernels<K> {
-    fn reference(&self, kind: ReferenceKind) -> &ReferenceKernels<K> {
-        &self.references[ReferenceKind::ALL.iter().position(|&k| k == kind).expect("every kind has kernels")]
+    fn reference(&self, rf: &DeviceReference) -> Option<&ReferenceKernels<K>> {
+        self.references.iter().find(|(of, _)| *of == (rf.kind, rf.wide)).map(|(_, k)| k)
     }
+}
+
+/// The kinds and scalars of a root's references that have kernels, each
+/// once, with those kernels.
+fn reference_kinds(references: &[DeviceReference]) -> Vec<((ReferenceKind, bool), &'static ReferenceSource)> {
+    let mut kinds: Vec<((ReferenceKind, bool), &'static ReferenceSource)> = Vec::new();
+    for rf in references {
+        if let Some(k) = rf.kernels() && !kinds.iter().any(|(of, _)| *of == (rf.kind, rf.wide)) {
+            kinds.push(((rf.kind, rf.wide), k));
+        }
+    }
+    kinds
 }
 
 /// Where the host writes the device image before it is copied over.
@@ -2950,19 +3067,23 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
         let scalar = if ts == 8 { "double" } else { "float" };
         let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
-        let sources = [WIDE, arael_gpu::ASSEMBLY, root.device_cpp()];
+        let kinds = reference_kinds(&shape.references);
+        // the scalars of the values an accepted step is added to: the
+        // root's, the wide one
+        let moves = [false, true].map(|wide| shape.references.iter().any(|rf| matches!(rf.kind, ReferenceKind::Value(_)) && rf.wide == wide));
+        let mut sources = vec![WIDE, arael_gpu::ASSEMBLY];
+        sources.extend(kinds.iter().map(|(_, k)| k.source));
+        sources.push(root.device_cpp());
         if let Some(dir) = std::env::var_os(KERNEL_DUMP_VAR) {
             dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, wide, &dev.unit(&sources.join("\n"), &defines))?;
         }
         // every entry point in one lookup of the source, in the order the
         // kernels take them below
         let mut entries: Vec<String> = ["k_gather_params", "k_zero_wide", "k_zero_values", "k_zero_steps"].map(String::from).to_vec();
-        for kind in ReferenceKind::ALL {
-            entries.extend(["values", "derivatives"].map(|e| format!("k_{}_{e}", kind.kernel_name())));
-            if kind.recentres() {
-                entries.push(format!("k_{}_advance", kind.kernel_name()));
-            }
+        for (_, k) in &kinds {
+            entries.extend([Some(k.values), Some(k.derivatives), k.advance].into_iter().flatten().map(String::from));
         }
+        entries.extend(["k_value_advance", "k_wide_value_advance"].into_iter().zip(moves).filter(|m| m.1).map(|m| m.0.to_string()));
         for (c, k) in shape.constraints.iter().enumerate() {
             entries.extend(["gh", "csum", "cost"].map(|e| format!("__dk{c}_{e}")));
             entries.extend((0..k.sides.len()).map(|i| format!("__dk{c}_r{i}")));
@@ -2985,10 +3106,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             zero: k(),
             zero_values: k(),
             zero_steps: k(),
-            references: ReferenceKind::ALL
+            references: kinds
                 .iter()
-                .map(|kind| ReferenceKernels { values: k(), derivatives: k(), advance: kind.recentres().then(&mut k) })
+                .map(|(of, s)| (*of, ReferenceKernels { values: k(), derivatives: k(), advance: s.advance.map(|_| k()) }))
                 .collect(),
+            value_advance: moves.map(|m| m.then(&mut k)),
             constraints: shape
                 .constraints
                 .iter()
@@ -3079,7 +3201,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .references
                 .iter()
                 .enumerate()
-                .map(|(r, rf)| (at(&format!("R{r}_REFR")), rf.kind.reference_len(), rf.entity, rf.kind.scalar(self.route)))
+                .map(|(r, rf)| (at(&format!("R{r}_REFR")), rf.reference_len(), rf.entity, rf.scalar(self.route)))
                 .collect(),
             root: (at("ROOT"), self.shape.root_data),
             inst: self
@@ -3087,8 +3209,12 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .constraints
                 .iter()
                 .enumerate()
-                .map(|(c, k)| ((0..k.data).map(|j| at(&format!("C{c}_D{j}"))).collect(), self.counts[c]))
+                .map(|(c, k)| {
+                    let columns = |kind: &str, n: usize| (0..n).map(|j| at(&format!("C{c}_{kind}{j}"))).collect();
+                    (columns("D", k.data), columns("DW", k.wide_data), self.counts[c])
+                })
                 .collect(),
+            wide: self.wide,
         };
         let len = self.layout.host_bytes - base;
         let bytes = arael_faer::pool::SharedMut(self.staged.bytes_mut(&*self.dev)?[..len].as_mut_ptr());
@@ -3131,11 +3257,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             let (ty, role, doc): (&str, &str, &str) = match (c.name.as_bytes()[0], kind) {
                 (b'E', "IDX") => ("u32", "", "per entity parameter: its global index in x, FIXED when not optimized"),
                 (b'E', "TILE") => ("u32", "", "per entity: its diagonal tile in H's values (base, stride with TILE_STORE when its kernel stores it, first live index)"),
-                (b'E', "FIXED") => (f, "F", "per entity parameter: its value where fixed"),
-                (b'E', "DATA") => (f, "F", "per entity: the record of its data the constraints read (F values)"),
+                (b'E', "FIXED") => (f, "F", "per entity parameter: its value where fixed (zero, no step, where a reference holds the value)"),
+                (b'E', "DATA") => (f, "F", "per entity: the record of its data the constraints read (W values first, then F values)"),
                 (b'E', "EV") => (f, "F", "per entity parameter: its value at the current x, gathered"),
                 (b'R', "AT") => ("u32", "", "per entity: where the referenced field's step starts among its parameters"),
-                (b'R', "REFR") => (number(&c.name).map_or(w, |r| self.shape.references[r].kind.scalar(self.route).ty()), "", "per entity: the referenced field's reference (rotation or quaternion)"),
+                (b'R', "REFR") => (number(&c.name).map_or(w, |r| self.shape.references[r].scalar(self.route).ty()), "", "per entity: the referenced field's reference (rotation, quaternion or value)"),
                 (b'R', "VAL") => (f, "F", "per entity: the referenced field's composed values"),
                 (b'R', "VALW") => (w, "W", "per entity: the referenced field's composed values in the wide scalar"),
                 (b'R', "DER") => (f, "F", "per entity: the composed values' derivatives by the step"),
@@ -3148,10 +3274,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'C', "XLIVE") => ("u32", "", "per pair: its cross tiles' entries some slot writes, i | j << 16 (parameters live in some entity of each side)"),
                 (b'C', "ELIVE") => ("u32", "", "per side: its entities' tile and gradient entries some slot writes (parameters live in some entity)"),
                 (b'C', "D") => (f, "F", "per instance: one datum of the constraint"),
+                (b'C', "DW") => (w, "W", "per instance: one datum of the constraint in the wide scalar"),
                 (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and each side's partials up to its last parameter live in some entity (RGEO); then a tail of the widest entity's partials"),
                 (b'C', "RGEO") => ("u32", "", "the record's geometry: the values of a row, then per side the offset of its partials in a row and their count"),
                 (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64), an 8-byte slot each"),
-                (b'R', "ROOT") => (f, "F", "the root's record of data the constraints read (F values)"),
+                (b'R', "ROOT") => (f, "F", "the root's record of data the constraints read (W values first, then F values)"),
                 _ if c.elem == 4 && group == "structure" => ("u32", "", "structure words"),
                 _ => ("bytes", "", ""),
             };
@@ -3249,7 +3376,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             self.run(&self.kernels.gather, len, &args)?;
         }
         for (r, rf) in self.shape.references.iter().enumerate() {
-            let (e, s, k) = (rf.entity, self.slots[rf.entity], self.kernels.reference(rf.kind));
+            let Some(k) = self.kernels.reference(rf) else { continue };
+            let (e, s) = (rf.entity, self.slots[rf.entity]);
             let (refr, ev, at, valw, val) =
                 (self.col(&format!("R{r}_REFR")), self.col(&format!("E{e}_EV")), self.col(&format!("R{r}_AT")), self.col(&format!("R{r}_VALW")), self.col(&format!("R{r}_VAL")));
             if derivatives {
@@ -3392,7 +3520,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// The referenced fields' steps of the parameters `x` zeroed, as
     /// re-centring after [`advance`](Self::advance) leaves them.
     pub fn zero_steps(&self, x: Target<'_, D::Block>) -> Result<(), GpuError> {
-        for (r, rf) in self.shape.references.iter().enumerate().filter(|(_, rf)| rf.kind.recentres()) {
+        for (r, rf) in self.shape.references.iter().enumerate().filter(|(_, rf)| rf.recentres()) {
             let (e, s) = (rf.entity, self.slots[rf.entity]);
             let args = [
                 Arg::Block(x.0, x.1),
@@ -3409,11 +3537,16 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// The references moved by the steps of the last gathered `x` (an
     /// accepted step's), as the model's `advance_params` moves its own.
     pub fn advance(&self) -> Result<(), GpuError> {
-        for (r, rf) in self.shape.references.iter().enumerate() {
-            let Some(advance) = &self.kernels.reference(rf.kind).advance else { continue };
+        for (r, rf) in self.shape.references.iter().enumerate().filter(|(_, rf)| rf.recentres()) {
             let (e, s) = (rf.entity, self.slots[rf.entity]);
-            let args = [self.col(&format!("R{r}_REFR")), self.col(&format!("E{e}_EV")), self.col(&format!("R{r}_AT")), Arg::U32(s as u32)];
-            self.run(advance, s, &args)?;
+            let (refr, ev, at, n) = (self.col(&format!("R{r}_REFR")), self.col(&format!("E{e}_EV")), self.col(&format!("R{r}_AT")), Arg::U32(s as u32));
+            match self.kernels.reference(rf).and_then(|k| k.advance.as_ref()) {
+                Some(advance) => self.run(advance, s, &[refr, ev, at, n])?,
+                None => {
+                    let advance = self.kernels.value_advance[usize::from(rf.wide)].as_ref().expect("the kernel of a reference that is a value");
+                    self.run(advance, s, &[refr, ev, at, Arg::U32(rf.reference_len() as u32), n])?
+                }
+            }
         }
         Ok(())
     }
@@ -3432,31 +3565,37 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     pub fn restore(&self, root: &mut dyn DeviceRoot<T>) -> Result<(), GpuError> {
         let mut refr: Vec<Vec<f64>> = Vec::new();
         for (r, rf) in self.shape.references.iter().enumerate() {
-            let n = rf.kind.reference_len() * self.slots[rf.entity];
-            let scalar = rf.kind.scalar(self.route);
+            let n = rf.reference_len() * self.slots[rf.entity];
+            let scalar = rf.scalar(self.route);
             let mut bytes = vec![0u8; scalar.bytes() * n];
             self.dev.read(&self.block, self.offset[&format!("R{r}_REFR")], &mut bytes)?;
             let mut v = vec![0f64; n];
             scalar.decode(&bytes, &mut v);
             refr.push(v);
         }
-        let mut at = HashMap::new();
-        for (r, ix) in self.ref_index.iter().enumerate().filter(|(r, _)| self.shape.references[*r].kind.recentres()) {
-            for (s, &g) in ix.iter().enumerate() {
-                if g != FIXED {
-                    at.insert(g, (r, s));
-                }
-            }
+        // by global index the referenced field and the slot whose step
+        // starts there, with a reference to hand back once
+        let steps = || {
+            let recentred = self.ref_index.iter().enumerate().filter(|(r, _)| self.shape.references[*r].recentres());
+            recentred.flat_map(|(r, ix)| ix.iter().enumerate().filter(|(_, g)| **g != FIXED).map(move |(s, &g)| (g, (r as u32, s as u32))))
+        };
+        const NONE: (u32, u32) = (u32::MAX, u32::MAX);
+        let mut at = vec![NONE; steps().map(|(g, _)| g as usize + 1).max().unwrap_or(0)];
+        let mut left = 0usize;
+        for (g, to) in steps() {
+            left += usize::from(core::mem::replace(&mut at[g as usize], to) == NONE);
         }
-        let mut found = std::collections::HashSet::new();
         root.device_restore(&mut |g| {
-            let &(r, s) = at.get(&g)?;
-            found.insert(g);
-            let kind = self.shape.references[r].kind;
-            let n = kind.reference_len();
-            Some(kind.reference(&refr[r][n * s..n * s + n]))
+            let (r, s) = core::mem::replace(at.get_mut(g as usize)?, NONE);
+            if (r, s) == NONE {
+                return None;
+            }
+            left -= 1;
+            let (rf, s) = (&self.shape.references[r as usize], s as usize);
+            let n = rf.reference_len();
+            Some(rf.reference(&refr[r as usize][n * s..n * s + n]))
         });
-        assert_eq!(found.len(), at.len(), "the model's walk reaches every reference the device re-centred");
+        assert_eq!(left, 0, "the model's walk reaches every reference the device re-centred");
         Ok(())
     }
 
@@ -4177,8 +4316,8 @@ mod tests {
             references: Vec::new(),
             crosses: 2,
             constraints: vec![
-                DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
-                DeviceConstraint { data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
             ],
             entity_data: vec![0, 0],
             root_data: 0,
@@ -4226,8 +4365,8 @@ mod tests {
             references: Vec::new(),
             crosses: 2,
             constraints: vec![
-                DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
-                DeviceConstraint { data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![1, 0], pairs: vec![(0, 1, 1)] },
             ],
             entity_data: vec![0, 0],
             root_data: 0,
@@ -4294,8 +4433,8 @@ mod tests {
                 references: Vec::new(),
                 crosses: 0,
                 constraints: vec![
-                    DeviceConstraint { data: 1, rows: 1, sides: vec![0, 0], pairs: Vec::new() },
-                    DeviceConstraint { data: 0, rows: 1, sides: vec![0], pairs: Vec::new() },
+                    DeviceConstraint { data: 1, wide_data: 0, rows: 1, sides: vec![0, 0], pairs: Vec::new() },
+                    DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0], pairs: Vec::new() },
                 ],
                 entity_data: vec![0],
                 root_data: 0,
@@ -4342,7 +4481,7 @@ mod tests {
             let all: Vec<(u32, bool)> = under.into_iter().flat_map(|(_, e)| e.iter().copied()).collect();
             assert_eq!(keep, all.iter().map(|o| o.1).collect::<Vec<_>>());
             for (word, _) in all.into_iter().filter(|o| o.1) {
-                w.instance(0, row, [word as f64]);
+                w.instance(0, row, [word as f64], []);
                 row += 1;
             }
         }
@@ -4360,7 +4499,7 @@ mod tests {
         fn device_name(&self) -> &'static str {
             "Nested"
         }
-        fn device_restore(&mut self, _: &mut dyn FnMut(u32) -> Option<crate::model::Reference>) {}
+        fn device_restore<'r>(&mut self, _: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>) {}
     }
 
     /// `marks` entities in the arena, a free slot after every fifth, and 200
@@ -4440,6 +4579,7 @@ mod tests {
             refr: vec![(48, 4, 0, Wide::F64.into()), (80, 4, 1, Wide::F64.into())],
             root: (0, 0),
             inst: Vec::new(),
+            wide: Wide::F64,
         }
     }
 
@@ -4491,7 +4631,7 @@ mod tests {
         let values = |root: &Nested, st: &DeviceStructure| -> Vec<f64> {
             let (slots, rows) = (st.idx[0].len() / 2, st.rows[0].len() / 2);
             let mut out = vec![f64::NAN; 2 * slots + rows];
-            let cols = ValueColumns { fixed: vec![(0, 2, slots)], data: vec![(0, 0)], refr: Vec::new(), root: (0, 0), inst: vec![(vec![16 * slots], rows), (Vec::new(), 0)] };
+            let cols = ValueColumns { fixed: vec![(0, 2, slots)], data: vec![(0, 0)], refr: Vec::new(), root: (0, 0), inst: vec![(vec![16 * slots], Vec::new(), rows), (Vec::new(), Vec::new(), 0)], wide: Wide::F64 };
             let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr() as *mut u8);
             let len = 8 * out.len();
             let mut parts: Vec<&WalkPart> = st.parts.parts.iter().collect();
@@ -4547,7 +4687,7 @@ mod tests {
             entities: vec![6, 3, 2],
             references: Vec::new(),
             crosses: 3,
-            constraints: vec![DeviceConstraint { data: 0, rows: 2, sides: vec![0, 1, 2], pairs: vec![(0, 1, 0), (0, 2, 1), (1, 2, 2)] }],
+            constraints: vec![DeviceConstraint { data: 0, wide_data: 0, rows: 2, sides: vec![0, 1, 2], pairs: vec![(0, 1, 0), (0, 2, 1), (1, 2, 2)] }],
             entity_data: vec![0; 3],
             root_data: 0,
         };
@@ -4595,8 +4735,8 @@ mod tests {
             references: Vec::new(),
             crosses: 1,
             constraints: vec![
-                DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
-                DeviceConstraint { data: 0, rows: 1, sides: vec![1], pairs: Vec::new() },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![1], pairs: Vec::new() },
             ],
             entity_data: vec![0, 0],
             root_data: 0,
@@ -4844,8 +4984,8 @@ mod tests {
             references: Vec::new(),
             crosses: 0,
             constraints: vec![
-                DeviceConstraint { data: 0, rows: 2, sides: vec![0, 1, 2], pairs: Vec::new() },
-                DeviceConstraint { data: 0, rows: 1, sides: vec![2, 0], pairs: Vec::new() },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 2, sides: vec![0, 1, 2], pairs: Vec::new() },
+                DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![2, 0], pairs: Vec::new() },
             ],
             entity_data: vec![0, 0, 0],
             root_data: 0,
@@ -5021,7 +5161,7 @@ mod tests {
             entities: vec![3, 2],
             references: Vec::new(),
             crosses: 1,
-            constraints: vec![DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] }],
+            constraints: vec![DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] }],
             entity_data: vec![0, 0],
             root_data: 0,
         };
@@ -5065,14 +5205,14 @@ mod tests {
             let named = if unused { 19 } else { 20 };
             let pairs: Vec<(u32, u32)> = (0..n as u32).map(|k| (k * 7 % named, k * 11 % s1 as u32)).collect();
             let rows: Vec<u32> = pairs.iter().enumerate().flat_map(|(k, &(a, b))| [a, b, k as u32]).collect();
-            let mut constraints = vec![DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] }];
+            let mut constraints = vec![DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 0)] }];
             let mut all_rows = vec![rows];
             if prior {
-                constraints.push(DeviceConstraint { data: 0, rows: 1, sides: vec![1], pairs: vec![] });
+                constraints.push(DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![1], pairs: vec![] });
                 all_rows.push((0..10).collect());
             }
             if second {
-                constraints.push(DeviceConstraint { data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 1)] });
+                constraints.push(DeviceConstraint { data: 0, wide_data: 0, rows: 1, sides: vec![0, 1], pairs: vec![(0, 1, 1)] });
                 all_rows.push(pairs[..5].iter().enumerate().flat_map(|(k, &(a, b))| [a, b, k as u32]).collect());
             }
             let keep = all_rows.iter().zip(&constraints).map(|(r, k)| vec![true; r.len() / k.words()]).collect();

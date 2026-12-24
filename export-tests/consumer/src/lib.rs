@@ -5,7 +5,7 @@
 use arael::model::{CrossBlock, Param, SelfBlock, VarCrossBlock, VarSelfBlock};
 use arael::refs::{self, Ref};
 use arael::utils::Float;
-use export_models::{Beacon, Cal, Mark, Spring, Trio};
+use export_models::{Beacon, Cal, Far, Mark, Spring, Trio};
 
 export_models::arael_import!();
 // A second import of the same bundle must be harmless (diamond imports:
@@ -107,6 +107,13 @@ pub struct CalWorld64 {
 #[arael(root, f32)]
 pub struct CalWorld32 {
     pub cals: refs::Vec<Cal<f32>>,
+}
+
+/// An imported entity whose fields are f64, in an f32 root.
+#[arael::model]
+#[arael(root, f32)]
+pub struct FarWorld {
+    pub fars: refs::Vec<Far>,
 }
 
 /// A local parent owns a cross block between an imported beacon and a bias.

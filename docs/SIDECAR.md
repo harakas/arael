@@ -57,9 +57,9 @@ Each field has `name`, a `kind`, and kind-specific keys:
 | `kind` | Extra keys | Meaning |
 |---|---|---|
 | `data` | `of` (type spelling), `symbolic` (optional, `true`) | plain scalar or math value (`f64`, `bool`, `vect3f`, `matrix3f`, `quaternd`, ...). Symbolic fields are computed reads in constraint bodies but stay settable data |
-| `param` | `of` (inner type), `params` (scalar count) | `Param<T>` -- optimized value |
+| `param` | `of` (inner type), `params` (scalar count) | `Param<T>` or `RecenteredParam<T>` -- optimized value |
 | `euler_param` | `variant` (`simple` / `universal` / `mixed` / `rotvec`), `scalar`, `params`; for `mixed` also `wide`, the scalar of its `value` (`f64`, or `df32`, which the generators do not map) | rotation parameter (`SimpleEulerAngleParam`, `EulerAngleParam`, `MixedEulerAngleParam<T, H>`, `QuaternionParam`) |
-| `component` | `of`, optional `scalar` | compound parameter field. Its parameters count towards the containing struct. For built-ins with a float argument, `scalar` gives the resolved `f32` or `f64` |
+| `component` | `of`, optional `scalar` | compound parameter field. Its parameters count towards the containing struct. For built-ins with a float argument, `scalar` gives the resolved `f32`, `f64` or `df32` (which the generators do not export) |
 | `struct` | `of` | direct-composed sub-model |
 | `optional` | `of` | `Option<Entity>` -- zero or one instance |
 | `collection` | `container` (`vec` / `deque` / `arena`), `of` (element type), `spelled` (full spelling) | entity collection |

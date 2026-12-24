@@ -2,13 +2,13 @@
 // from ONE C++ translation unit (nested namespaces, one capi
 // staticlib), compared exactly against the same solves in Rust.
 
-use arael::model::{CrossBlock, Param, SelfBlock};
+use arael::model::{CrossBlock, Param, RecenteredParam, SelfBlock};
 use arael::simple_lm::{LmConfig, LmProblem, LmStatus};
 use arael::quatern::quatern;
 use arael::transform::{ScaledTransformParam, TransformParam};
 use arael::unitvec::UnitVecParam;
 use arael::vect::{vect2, vect3};
-use cxx_mr::{Cell, Decay, Line, Ob, Part, Tie};
+use cxx_mr::{Cell, Decay, Far, Line, Ob, Part, Tie};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -144,6 +144,17 @@ fn verify_mr(got: &HashMap<String, f64>) {
     }
     assert_eq!(g("part_columns_set"), 1.0);
     assert_eq!(g("part_from"), 0.5f32 as f64);
+    // f64 parameters and data in the f32 root.
+    let goal = vect3::new(4500000.1f64, -2200000.7, 1.3);
+    let mut far = Far {
+        pos: RecenteredParam::new(vect3::new(4500000.25, -2200000.5, 1.0)),
+        goal,
+        seen: vect3::new(0.5, -0.25, 1.0),
+        frame: TransformParam::new(vect3::new(4500001.0, -2200001.0, 0.0), quatern::new(0.6, vect3::new(0.0, 0.8, 0.0))),
+        ..Default::default()
+    };
+    far.frame.optimize_rotation = false;
+    decay.fars.push(far);
 
     let dc = LmConfig::<f32> { max_iters: 30, ..Default::default() };
     let dr = decay.solve_dense(&dc).unwrap();
@@ -176,6 +187,17 @@ fn verify_mr(got: &HashMap<String, f64>) {
         assert!((part.dir.unit.y - 0.8).abs() < 1e-3, "dir {:?}", part.dir.unit);
         assert!((part.heading.angle.value - part.turn).abs() < 1e-3, "heading {}", part.heading.angle.value);
     }
+    let far = &decay.fars[decay.fars.ref_at(0)];
+    let (pos, frame) = (far.pos.value, far.frame.translation);
+    for (name, want) in [
+        ("far_pos_x", pos.x), ("far_pos_y", pos.y), ("far_pos_z", pos.z),
+        ("far_frame_x", frame.x), ("far_frame_y", frame.y), ("far_frame_z", frame.z),
+    ] {
+        assert_eq!(g(name), want, "{name}");
+    }
+    // An f32 has steps of 0.5 at this distance.
+    let off = pos - goal;
+    assert!(off.x.abs().max(off.y.abs()).max(off.z.abs()) < 1e-5, "{off:?}");
 }
 
 #[test]

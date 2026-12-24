@@ -168,6 +168,21 @@ impl E {
         write_expr(&mut buf, self, &ctx)?;
         Ok(buf)
     }
+
+    /// As [`to_cpp_with`](Self::to_cpp_with), all of it computed in the C++
+    /// type `wide`: every value the map gives is of that type.
+    ///
+    /// ```
+    /// use arael_sym::{sin, symbols};
+    /// let (x,) = symbols!(x);
+    /// let code = (sin(x) * 0.5).to_cpp_wide("W", &|s| Some(s.to_string())).unwrap();
+    /// assert_eq!(code, "(ARAEL_WIDE(0.5, 0.5f, 0.0f) * sin(x))");
+    /// ```
+    pub fn to_cpp_wide(&self, wide: &str, map: &dyn Fn(&str) -> Option<String>) -> Result<String, CppError> {
+        let mut buf = String::new();
+        write_expr(&mut buf, self, &Ctx { ft: wide, base: wide, wide, map })?;
+        Ok(buf)
+    }
 }
 
 impl Intermediate {
@@ -408,6 +423,9 @@ fn write_expr(buf: &mut String, e: &E, ctx: &Ctx) -> Res {
                     write_expr(buf, &args[0], &leaf)?;
                     buf.push(')');
                 }
+            } else if name == "narrowed" && args.len() == 1 {
+                // a value kept in the wide scalar, rounded to the kernel's
+                narrow(buf, &args[0], &ctx.wide(), ctx.base)?;
             } else if name == "wide" && args.len() == 1 {
                 write_expr(buf, &args[0], ctx)?;
             } else if let Some(body) = kind.body() {

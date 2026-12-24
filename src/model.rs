@@ -171,6 +171,15 @@ impl<T: ParamType> Param<T> {
 
     /// Write this parameter's per-component indices into `out`, or `u32::MAX` if fixed.
     pub fn write_indices(&self, out: &mut [u32]) { ParamSlot::write_param_indices(self, out) }
+
+    /// Write the entries of an optimized parameter at its value.
+    #[doc(hidden)]
+    pub fn __store<F: crate::utils::Float>(&self, params: &mut [F]) {
+        if self.index != u32::MAX {
+            let i = self.index as usize;
+            self.value.write_to(&mut params[i..i + T::SIZE]);
+        }
+    }
 }
 
 impl<T: ParamType> ParamSlot for Param<T> {
@@ -286,29 +295,29 @@ pub trait Model {
     /// the call frees nothing and is safe at any time. Default: no-op.
     fn release_blocks(&mut self) {}
 
-    /// Fold accepted-step euler angle deltas into their reference rotations
-    /// and zero the delta entries in the parameter vector. A no-op for
-    /// everything except `EulerAngleParam`, which re-centers after every
-    /// accepted LM step (the property that avoids gimbal lock). Recurses
-    /// through the model tree like update/serialize, so params at any
-    /// nesting depth are advanced.
+    /// Fold the accepted step of every parameter that keeps a reference
+    /// into it, and zero the step's entries in the parameter vector: the
+    /// rotations and transforms, [`UnitVecParam`](crate::unitvec::UnitVecParam)
+    /// and [`RecenteredParam`]. A no-op for the others, whose entries are
+    /// their values. Recurses through the model tree like
+    /// update/serialize, so params at any nesting depth are advanced.
     fn advance_params<F: crate::utils::Float>(&mut self, _params: &mut [F]) {}
 
     /// Set the reference of each optimized `EulerAngleParam`,
-    /// `MixedEulerAngleParam`, `QuaternionParam`, `TransformParam` and
-    /// `UnitVecParam` that `refs` knows, keyed by the first live index of
-    /// its step, and zero its step:
+    /// `MixedEulerAngleParam`, `QuaternionParam`, `TransformParam`,
+    /// `UnitVecParam` and `RecenteredParam` that `refs` knows, keyed by the
+    /// first live index of its step, and zero its step:
     /// the device solve's re-centring handed back in place of
     /// `advance_params`. Recurses like `advance_params`.
     #[doc(hidden)]
-    fn set_references(&mut self, _refs: &mut dyn FnMut(u32) -> Option<Reference>) {}
+    fn set_references<'r>(&mut self, _refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {}
 }
 
-/// A rotation's reference as a device solve hands it back to
+/// A parameter's reference as a device solve hands it back to
 /// [`Model::set_references`].
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Reference {
+pub enum Reference<'a> {
     /// A rotation matrix, row-major: an Euler-angle parameter's.
     Matrix([f64; 9]),
     /// A unit quaternion (w, x, y, z): a `QuaternionParam`'s or a
@@ -317,9 +326,19 @@ pub enum Reference {
     /// A `TransformParam`'s rotation as a unit quaternion (w, x, y, z), then
     /// its translation (x, y, z).
     Transform([f64; 7]),
+    /// The components of a value: a `RecenteredParam`'s.
+    Value(&'a [f64]),
 }
 
-impl Reference {
+impl Reference<'_> {
+    /// The value of a `RecenteredParam`'s reference.
+    fn value<T: ParamType>(self) -> T {
+        match self {
+            Reference::Value(v) if v.len() == T::SIZE => T::read_from(v),
+            r => panic!("the reference is a value of {} components, not {r:?}", T::SIZE),
+        }
+    }
+
     /// The rotation matrix of an Euler-angle parameter's reference.
     fn matrix<T: crate::utils::Float>(self) -> matrix3<T> {
         match self {
@@ -651,6 +670,173 @@ impl<T: ParamType> Model for Param<T> {
                 out.push(format!("{}[{}]", base, i));
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecenteredParam<T> -- a parameter solved for by its step from a reference
+// ---------------------------------------------------------------------------
+
+/// Optimizable parameter whose entries in the solver's vector are its step
+/// from a reference, not its value: a [`Param`] that keeps the digits of a
+/// `T` wider than the solve's scalar.
+///
+/// The reference starts at `value`. Every accepted step re-centers it: the
+/// step is added to the reference and starts again from zero. Constraint
+/// bodies read reference plus step, as they read a `Param`.
+///
+/// ```ignore
+/// #[arael::model]
+/// struct Point {
+///     // an f32 model solves for it and it keeps its f64 digits
+///     pos: RecenteredParam<vect3<f64>>,
+///     hb: SelfBlock<Point, f32>,
+/// }
+/// point.pos.value.x = 4_500_000.25;
+/// ```
+///
+/// As with the rotation parameters, `value` is the start of a solve until
+/// `deserialize` reads the result back, and a parameter vector holds the
+/// step: to return to a state, set `value`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecenteredParam<T: ParamType> {
+    /// Whether the solver moves this parameter; `false` holds it at `value`.
+    #[serde(default = "default_true")]
+    pub optimize: bool,
+    /// The value: initial in, optimized out.
+    pub value: T,
+    /// What the step is measured from: `value` as a solve starts, moved by
+    /// every accepted step.
+    #[serde(skip)]
+    reference: T,
+    /// `reference + step`: what a constraint body reads.
+    #[serde(skip)]
+    work: T,
+    #[serde(skip, default = "inactive_index")]
+    index: u32,
+}
+
+impl<T: ParamType> Default for RecenteredParam<T> {
+    fn default() -> Self {
+        RecenteredParam::new(T::default())
+    }
+}
+
+impl<T: ParamType> RecenteredParam<T> {
+    /// Create a new optimizable parameter with the given initial value.
+    pub fn new(value: T) -> Self {
+        RecenteredParam { optimize: true, value, reference: value, work: T::default(), index: u32::MAX }
+    }
+
+    /// Create a fixed (non-optimizable) parameter with the given value.
+    pub fn fixed(value: T) -> Self {
+        RecenteredParam { optimize: false, ..Self::new(value) }
+    }
+
+    /// Return the current working value, the reference plus the step (set
+    /// during `update_params`).
+    pub fn work(&self) -> T { self.work }
+
+    /// Return what the step is measured from.
+    pub fn reference(&self) -> T { self.reference }
+
+    /// Return this parameter's index into the flat parameter vector, or `u32::MAX` if fixed.
+    pub fn index(&self) -> u32 { self.index }
+
+    /// Write this parameter's per-component indices into `out`, or `u32::MAX` if fixed.
+    pub fn write_indices(&self, out: &mut [u32]) { ParamSlot::write_param_indices(self, out) }
+}
+
+impl<T: ParamType + std::ops::Add<Output = T>> RecenteredParam<T> {
+    /// The reference moved by its step in the parameter vector.
+    #[inline(always)]
+    fn moved<F: crate::utils::Float>(&self, params: &[F]) -> T {
+        let i = self.index as usize;
+        self.reference + T::read_from(&params[i..i + T::SIZE])
+    }
+
+    /// Restart an optimized parameter at its value, its entries zero.
+    #[doc(hidden)]
+    pub fn __store<F: crate::utils::Float>(&mut self, params: &mut [F]) {
+        if self.index != u32::MAX {
+            self.reference = self.value;
+            let i = self.index as usize;
+            params[i..i + T::SIZE].fill(F::zero());
+        }
+    }
+}
+
+impl<T: ParamType> ParamSlot for RecenteredParam<T> {
+    const COUNT: usize = T::SIZE;
+    fn param_index(&self) -> u32 { self.index }
+}
+
+impl<T: ParamType + std::fmt::Debug> std::fmt::Debug for RecenteredParam<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.optimize {
+            write!(f, "RecenteredParam({:?}, reference={:?}, idx={})", self.value, self.reference, self.index)
+        } else {
+            write!(f, "RecenteredParam({:?}, fixed)", self.value)
+        }
+    }
+}
+
+impl<T: ParamType + std::ops::Add<Output = T>> Model for RecenteredParam<T> {
+    fn fold_param_span(&self, min: &mut u32, count: &mut u32) {
+        ParamSlot::fold_param_span(self, min, count)
+    }
+    fn collect_param_blocks(&self, out: &mut std::vec::Vec<(u32, u32)>) {
+        push_own_span(self, out)
+    }
+
+    fn serialize_params<F: crate::utils::Float>(&mut self, data: &mut std::vec::Vec<F>) {
+        self.reference = self.value;
+        if self.optimize {
+            self.index = data.len() as u32;
+            data.resize(data.len() + T::SIZE, F::zero());
+        } else {
+            self.index = u32::MAX;
+        }
+    }
+
+    fn deserialize_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        if self.index != u32::MAX {
+            self.reference = self.moved(data);
+            self.value = self.reference;
+        }
+    }
+
+    fn update_params<F: crate::utils::Float>(&mut self, data: &[F]) {
+        if self.index != u32::MAX {
+            self.work = self.moved(data);
+        } else {
+            self.work = self.value;
+        }
+    }
+
+    fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
+        if self.index != u32::MAX {
+            self.reference = self.moved(params);
+            let i = self.index as usize;
+            params[i..i + T::SIZE].fill(F::zero());
+        }
+    }
+
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
+        if self.index != u32::MAX && let Some(r) = refs(self.index) {
+            self.reference = r.value();
+        }
+    }
+
+    fn update_self(&mut self) {
+        self.reference = self.value;
+        self.work = self.value;
+    }
+
+    const PARAM_COUNT: u32 = T::SIZE as u32;
+    fn serialize_size(&self) -> u32 { if self.optimize { T::SIZE as u32 } else { 0 } }
+    fn param_symbols(base: &str, out: &mut std::vec::Vec<String>) {
+        <Param<T> as Model>::param_symbols(base, out)
     }
 }
 
@@ -1031,7 +1217,7 @@ impl<T: crate::utils::Float> Model for EulerAngleParam<T> where vect3<T>: ParamT
         }
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
         if self.index != u32::MAX && let Some(r) = refs(self.index) {
             self.ref_rotation = r.matrix();
             self.delta = vect3::<T>::default();
@@ -1328,7 +1514,7 @@ impl<T: crate::utils::Float, H: crate::utils::Wide<T>> Model for MixedEulerAngle
         }
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
         if self.index != u32::MAX && let Some(r) = refs(self.index) {
             self.ref_rotation = r.matrix();
             self.delta = vect3::<H>::default();
@@ -1573,7 +1759,7 @@ impl<T: crate::utils::Float> Model for QuaternionParam<T> where vect3<T>: ParamT
         }
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
         if self.index != u32::MAX && let Some(r) = refs(self.index) {
             self.ref_value = r.quaternion();
             self.ref_rotation = self.ref_value.rotation_matrix();
@@ -1601,7 +1787,7 @@ impl_model_noop!(
     bool, char, String,
     i8, i16, i32, i64, i128, isize,
     u8, u16, u32, u64, u128, usize,
-    f32, f64,
+    f32, f64, crate::df32,
 );
 
 macro_rules! impl_model_noop_generic {
@@ -1650,7 +1836,7 @@ macro_rules! impl_model_collection {
             fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
                 for item in self.$iter_mut() { item.advance_params(params); }
             }
-            fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+            fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
                 for item in self.$iter_mut() { item.set_references(refs); }
             }
             fn collect_param_blocks(&self, out: &mut std::vec::Vec<(u32, u32)>) {
@@ -1693,7 +1879,7 @@ impl<T: Model> Model for crate::refs::Arena<T> {
     fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
         for item in self.iter_mut() { item.advance_params(params); }
     }
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
         for item in self.iter_mut() { item.set_references(refs); }
     }
     fn collect_param_blocks(&self, out: &mut std::vec::Vec<(u32, u32)>) {
@@ -1729,7 +1915,7 @@ impl<T: Model> Model for Option<T> {
     fn advance_params<F: crate::utils::Float>(&mut self, params: &mut [F]) {
         if let Some(inner) = self { inner.advance_params(params); }
     }
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<Reference<'r>>) {
         if let Some(inner) = self { inner.set_references(refs); }
     }
     fn serialize_size(&self) -> u32 {
@@ -2734,7 +2920,7 @@ impl_scalar_model_sym!(
     bool, char, String,
     i8, i16, i32, i64, i128, isize,
     u8, u16, u32, u64, u128, usize,
-    f32, f64,
+    f32, f64, crate::df32,
 );
 
 // One impl per math type family: the sym twin carries names and shapes
@@ -2772,6 +2958,11 @@ impl<F: crate::utils::Float, const R: usize, const C: usize> ModelSym
 }
 
 impl<T: ParamType + ModelSym> ModelSym for Param<T> {
+    type Sym = T::Sym;
+    fn sym(base: &str) -> Self::Sym { T::sym(base) }
+}
+
+impl<T: ParamType + ModelSym> ModelSym for RecenteredParam<T> {
     type Sym = T::Sym;
     fn sym(base: &str) -> Self::Sym { T::sym(base) }
 }

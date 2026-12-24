@@ -70,6 +70,14 @@ int main() {
         && decay.parts().set_fine_translation(0, fine, 2)
         && decay.parts().set_scaled_scale(0, scale, 2) ? 1.0 : 0.0);
     p("part_from", double(decay.parts()[1].pose_translation().y));
+    // f64 parameters and data in the f32 root, 4500 km from the origin.
+    auto far = decay.fars().push();
+    far.set_pos({4500000.25, -2200000.5, 1.0});
+    far.set_goal({4500000.1, -2200000.7, 1.3});
+    far.set_seen({0.5f, -0.25f, 1.0f});
+    far.set_frame_translation({4500001.0, -2200001.0, 0.0});
+    far.set_frame_rotation(quaternd{0.6, {0.0, 0.8, 0.0}});
+    far.set_frame_optimize_rotation(false);
 
     cxx_mr::decay::LmConfig dc;
     dc.max_iters = 30;
@@ -104,5 +112,11 @@ int main() {
         pv("fine_x", part.fine_translation().x);
         pv("fine_z", fines[i].z);
     }
+    p("far_pos_x", far.pos().x);
+    p("far_pos_y", far.pos().y);
+    p("far_pos_z", far.pos().z);
+    p("far_frame_x", far.frame_translation().x);
+    p("far_frame_y", far.frame().translation().y);
+    p("far_frame_z", far.frame_translation().z);
     return 0;
 }

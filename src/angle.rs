@@ -150,7 +150,7 @@ where
         Model::advance_params(&mut self.angle, params);
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>) {
         Model::set_references(&mut self.angle, refs);
     }
 

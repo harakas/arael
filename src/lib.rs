@@ -59,7 +59,7 @@
 //! - Solving on NVIDIA, AMD and Apple silicon GPUs (see
 //!   [Solving on a GPU](#solving-on-a-gpu))
 //! - f32 and f64 models, and mixed precision: an f32 factor refined to f64,
-//!   wider arithmetic inside an f32 model where it is needed
+//!   wider values and arithmetic inside an f32 model where they are needed
 //! - Fast repeated solves of one problem: the analysis of its structure is
 //!   kept
 //! - Rotation, rigid and similarity transform, unit direction and 2D
@@ -393,6 +393,7 @@
 //! | [`Param<f32>`](model::Param) / [`Param<f64>`](model::Param) | 1 | scalar parameter |
 //! | [`Param<vect2<T>>`](vect::vect2) | 2 | 2D point / direction |
 //! | [`Param<vect3<T>>`](vect::vect3) | 3 | 3D position, velocity, linear vector |
+//! | [`RecenteredParam<...>`](model::RecenteredParam) | as `Param` | a `Param` solved for by its step from a reference: it keeps f64 digits in an f32 model |
 //! | [`AngleParam<T>`](angle::AngleParam) | 1 | a 2D rotation (heading): the angle is optimized directly and its rotation matrix is cached, so constraints that rotate through it read a cached constant instead of recomputing sin/cos per observation |
 //! | [`SimpleEulerAngleParam<T>`](model::SimpleEulerAngleParam) | 3 | three direct Euler angles (roll, pitch, yaw) |
 //! | [`EulerAngleParam<T>`](model::EulerAngleParam) | 3 | "universal" delta composed with a fixed reference rotation; avoids parameterisation singularities for large-angle motion |

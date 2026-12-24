@@ -404,6 +404,12 @@ struct ConstraintCtx {
     // Integer and bool data fields: symbol -> (body path, type). They may
     // only pick a `match` arm; see `check_integer_reads`.
     int_fields: HashMap<String, (String, String)>,
+    // The body's fields kept in the root's wide scalar, that scalar where
+    // the root's own is narrower, and whether the type parameter of the
+    // struct being bound stands for it.
+    wide_fields: WideFields,
+    wide_scalar: Option<String>,
+    param_is_wide: bool,
     // The atom caches' symbols (`a.rot.sin`) and the atoms they stand for,
     // in the parameters' symbols (`sin(a.rot.angle.work())`): the CPU reads
     // the cache, refreshed per iteration; the device computes the atom.
@@ -421,8 +427,34 @@ impl ConstraintCtx {
             typed_fn: Vec::new(),
             root: None,
             int_fields: HashMap::new(),
+            wide_fields: WideFields::default(),
+            wide_scalar: None,
+            param_is_wide: false,
             atom_caches: Vec::new(),
         }
+    }
+
+    /// Whether the field `field` of a struct of `layout` is kept in the
+    /// root's wide scalar. A built-in's fields have no spelling: they are
+    /// all in its one type parameter.
+    fn is_wide(&self, layout: &crate::SymLayout, field: &str) -> bool {
+        let Some(wide) = &self.wide_scalar else { return false };
+        match layout.spelled_types.iter().find(|(f, _)| f == field) {
+            None => self.param_is_wide,
+            Some((_, ty)) => {
+                let scalar = crate::scalar_of(ty);
+                if layout.scalar_generic.as_ref() == Some(&scalar) { self.param_is_wide } else { wide_is_scalar(&scalar, wide) }
+            }
+        }
+    }
+
+    /// `bind` with the type parameter of the struct it binds standing for
+    /// the wide scalar or not.
+    fn with_param_wide<R>(&mut self, is_wide: bool, bind: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.param_is_wide, is_wide);
+        let bound = bind(self);
+        self.param_is_wide = outer;
+        bound
     }
 
     /// The poison message for a path, if a poisoned prefix covers it.
@@ -2588,13 +2620,91 @@ fn check_wide_field(prefix: &str, field: &str, field_wide: &str, root_wide: &str
     Ok(())
 }
 
+/// What a body's symbol of a field kept in the wide scalar is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WideRead {
+    /// A value: its digits count where it is summed.
+    Value,
+    /// A cached derivative: rounded wherever it is read.
+    Derivative,
+}
+
+/// The fields a body reads that an f32 model keeps in its wide scalar, by
+/// the path their symbols start with (`point.pos` of `point.pos.work().x`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WideFields(HashMap<String, WideRead>);
+
+impl WideFields {
+    /// What `sym` reads of them, by the longest path it starts with.
+    pub(crate) fn read(&self, sym: &str) -> Option<WideRead> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut path = sym;
+        loop {
+            if let Some(&read) = self.0.get(path) {
+                return Some(read);
+            }
+            path = &path[..path.rfind(['.', '['])?];
+        }
+    }
+
+    /// `e`, a row or the loss before differentiation, computed in the wide
+    /// scalar where it reads one of them and rounded once, as the body's
+    /// own `with_wide` would. A branch is left standing: each of its arms
+    /// is an expression of its own. So is the condition of every branch,
+    /// wherever it stands: a derivative drops the scope of a value and
+    /// keeps that of a condition, so the row and its derivatives take the
+    /// same arm.
+    pub(crate) fn promote(&self, e: &E) -> E {
+        if self.0.is_empty() || !e.symbols().iter().any(|s| self.read(s).is_some()) {
+            return e.clone();
+        }
+        let e = e.map_nodes(&mut |n| match n.as_ref() {
+            arael_sym::Expr::Branch(q, a, b) => Some(arael_sym::branch(self.promote(q), a.clone(), b.clone())),
+            _ => None,
+        });
+        match e.as_ref() {
+            arael_sym::Expr::Branch(q, a, b) =>
+                arael_sym::branch(self.promote(q), self.promote(a), self.promote(b)),
+            arael_sym::Expr::Select { index, arms, default } => arael_sym::select(
+                index.clone(),
+                arms.iter().map(|a| self.promote(a)).collect(),
+                default.as_ref().map(|d| self.promote(d)),
+            ),
+            _ if arael_sym::with_wide_arg(&e).is_some() => e,
+            _ => arael_sym::with_wide(e),
+        }
+    }
+
+    /// `e`, an expression of the body after differentiation, reading them:
+    /// as it is in a `with_wide` scope; outside one, in a derivative, a
+    /// value kept wide in a sum and everything else rounded
+    /// ([`round_wide_values`](arael_sym::cse::round_wide_values)).
+    pub(crate) fn apply(&self, e: &E) -> E {
+        if self.0.is_empty() {
+            return e.clone();
+        }
+        let marked = e.map_nodes(&mut |n| match n.as_ref() {
+            arael_sym::Expr::Sym(s) => self.read(s).map(|read| match read {
+                WideRead::Value => arael_sym::wide(n.clone()),
+                WideRead::Derivative => arael_sym::narrowed(n.clone()),
+            }),
+            _ => None,
+        });
+        arael_sym::cse::round_wide_values(&marked)
+    }
+}
+
 /// The substitutions a constraint's expressions go through after
 /// differentiation: `subs` everywhere, `wide` only inside `with_wide`
-/// scopes, where a cached rotation entry reads its wide copy.
+/// scopes, where a cached rotation entry reads its wide copy; then `fields`
+/// says which symbols are of the wide scalar.
 #[derive(Default)]
 struct Substitutions {
     subs: Vec<(arael_sym::E, arael_sym::E)>,
     wide: Vec<(arael_sym::E, arael_sym::E)>,
+    fields: WideFields,
 }
 
 impl Substitutions {
@@ -2798,6 +2908,9 @@ fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions, drop
     for e in exprs.iter_mut() {
         *e = arael_sym::cse::substitute_in_with_wide(e, &subs.wide);
     }
+    for e in exprs.iter_mut() {
+        *e = subs.fields.apply(e);
+    }
 }
 
 /// `#[arael(root, fast_atan)]`: route every atan/atan2 in the generated
@@ -2999,11 +3112,12 @@ fn register_bindings_body(
                 format!("{}.{}", sym_prefix, field_name)
             };
             let binding_key = format!("{}.{}", key_prefix, field_name);
+            let is_wide = ctx.is_wide(&layout, field_name);
             match sft {
                 SymFieldType::Struct(inner_type) => {
                     let nested_key = format!("{}.{}", key_prefix, field_name);
                     let nested_sym = format!("{}.{}", sym_prefix, field_name);
-                    register_bindings_guarded(ctx, &nested_key, &nested_sym, inner_type, stack)?;
+                    ctx.with_param_wide(is_wide, |ctx| register_bindings_guarded(ctx, &nested_key, &nested_sym, inner_type, stack))?;
                 }
                 SymFieldType::OptionalStruct(inner_type) => {
                     // CONTRACT (documented in MODEL.md, "Guards and
@@ -3019,9 +3133,16 @@ fn register_bindings_body(
                         "{}.{}.as_ref().expect(\"optional `{}` is None -- guard the \
                          constraint reading it (see MODEL.md, Guards and optional data)\")",
                         sym_prefix, field_name, nested_key);
-                    register_bindings_guarded(ctx, &nested_key, &nested_sym, inner_type, stack)?;
+                    ctx.with_param_wide(is_wide, |ctx| register_bindings_guarded(ctx, &nested_key, &nested_sym, inner_type, stack))?;
                 }
                 _ => {
+                    if is_wide {
+                        let path = format!("{}.{}", sym_prefix, field_name);
+                        if is_param {
+                            ctx.wide_fields.0.insert(format!("{path}.rotation_matrix_deriv"), WideRead::Derivative);
+                        }
+                        ctx.wide_fields.0.insert(path, WideRead::Value);
+                    }
                     // The mixed Euler param binds like the universal one:
                     // the same composition, read from the same T caches.
                     let is_universal_ea = is_param
@@ -3198,6 +3319,9 @@ fn register_bindings_body(
                         }
                         for (dfield, of, by) in &layout.deriv_fields {
                             if of != fname { continue; }
+                            if ctx.is_wide(&layout, dfield) {
+                                ctx.wide_fields.0.insert(format!("{}.{}", sym_prefix, dfield), WideRead::Derivative);
+                            }
                             let dvars = dvars_for(by)?;
                             for (k, dvar) in dvars.iter().enumerate() {
                                 for (suffix, e) in &comps {
@@ -3725,14 +3849,18 @@ fn register_parent_data_bindings(
         }
         let key = format!("{}.{}", key_root, fname);
         let sym = format!("{}.{}", accessor, fname);
+        let is_wide = ctx.is_wide(&playout, fname);
         match sft {
             SymFieldType::Struct(inner) => {
-                register_bindings_recursive(ctx, &key, &sym, inner)?;
+                ctx.with_param_wide(is_wide, |ctx| register_bindings_recursive(ctx, &key, &sym, inner))?;
             }
             // Optional data on the parent: out of scope; read it through
             // per-instance data instead.
             SymFieldType::OptionalStruct(_) => {}
             _ => {
+                if is_wide {
+                    ctx.wide_fields.0.insert(sym.clone(), WideRead::Value);
+                }
                 ctx.bindings.insert(key, ConstraintCtx::make_sym_val(&sym, sft));
             }
         }
@@ -6581,18 +6709,20 @@ pub fn generate_root_methods(
         // Re-process constraint body to get residual-only code and full code
         // We need the symbolic expressions again
         let root_name_str = root_name.to_string();
-        let (residual_exprs, param_symbols, loss_expr, component_subs, atom_caches) = interpret_constraint_body(
+        let (residual_exprs, param_symbols, loss_expr, mut all_subs, atom_caches) = interpret_constraint_body(
             &struct_ident, &fields.named, &constraint, &root_name_str,
-            parent_cross.as_ref(), &parent_binding, mixed.as_ref(), cross_prefix.len())
+            parent_cross.as_ref(), &parent_binding, mixed.as_ref(), cross_prefix.len(),
+            (precision == "f32" && !drop_wide).then_some(wide))
             .map_err(|e| syn::Error::new(e.span(),
                 format!("{}:{}: {}", sc.attr_file, sc.attr_line, e)))?;
         check_residual_coverage(sc, &struct_ident, &residual_exprs, &param_symbols)?;
+        // A row that reads a field of the wide scalar is computed in it.
+        let residual_exprs: Vec<arael_sym::E> = residual_exprs.iter().map(|r| all_subs.fields.promote(r)).collect();
+        let loss_expr = loss_expr.map(|l| all_subs.fields.promote(&l));
 
-        // Apply euler_angles substitutions from all referenced types
-        let mut all_subs = Substitutions::default();
-        // Symbolic component-field units (values + declared deriv caches),
-        // collected while the bindings were registered.
-        all_subs.subs.extend(component_subs);
+        // The body comes with the substitutions collected while its bindings
+        // were registered: symbolic component-field units (values + declared
+        // deriv caches). Add the rotations' of all referenced types.
         // Build var_infos to know which variables reference which types
         let struct_layout_for_subs = registry_lookup(&sc.struct_name);
         let ref_paths_for_subs = struct_layout_for_subs.as_ref()
@@ -8134,6 +8264,7 @@ pub fn generate_root_methods(
                     (&cost_intermediates, &cost_simplified),
                     device_loss.as_ref(),
                     &atom_caches,
+                    &all_subs.fields,
                     (&root_var_name, &root_name.to_string()),
                 )?;
                 dc.filter = guard_expr.as_ref().map(|g| quote! { #g });
@@ -10841,11 +10972,11 @@ pub fn generate_root_methods(
         device_unsupported = Some("the root has no constraints".to_string());
     }
     // A complete device description lists every reference the constraints
-    // read, even in a CPU build. Simple Euler angles store absolute values.
+    // read, even in a CPU build. Some of them hold absolute values.
     // Be conservative for custom hooks and incomplete descriptions.
     let recentres = device_unsupported.is_some() || device_constraints.iter()
         .flat_map(|c| &c.refs)
-        .any(|r| r.kind != crate::device::RefKind::SimpleEuler);
+        .any(|r| r.kind.recentres());
     let (device_items, device_why, device_accessor) = match &device_unsupported {
         Some(why) => {
             crate::device::dump_kernels(&root_name.to_string(), Err(why)).map_err(|e| syn::Error::new(root_name.span(), e))?;
@@ -11052,9 +11183,9 @@ pub const LOSS_ARG_SYM: &str = "__block_cost";
 
 /// A constraint body interpreted: its residual expressions, its parameter
 /// symbols, its robust loss rho(s) in terms of [`LOSS_ARG_SYM`], its
-/// components' substitutions and its atom caches (see
+/// components' substitutions with its wide fields, and its atom caches (see
 /// `ConstraintCtx::atom_caches`).
-type BodyParts = (Vec<E>, Vec<String>, Option<E>, Vec<(E, E)>, Vec<(String, E)>);
+type BodyParts = (Vec<E>, Vec<String>, Option<E>, Substitutions, Vec<(String, E)>);
 
 /// Interpret a constraint body into its [`BodyParts`].
 fn interpret_constraint_body(
@@ -11073,6 +11204,8 @@ fn interpret_constraint_body(
     // collection below the root (the ancestor binds as `__seg{depth-2}`).
     mixed: Option<&MixedParent>,
     prefix_len: usize,
+    // The root's wide scalar, where the root's own is narrower.
+    wide_scalar: Option<&str>,
 ) -> syn::Result<BodyParts> {
     // `root.<selfblock>` primary: the entity supplies only data, every param
     // is the root's. Deep validation lives in the traversal side (which sees
@@ -11259,6 +11392,7 @@ fn interpret_constraint_body(
 
     // Setup context — recursively register all fields including nested structs
     let mut ctx = ConstraintCtx::new();
+    ctx.wide_scalar = wide_scalar.map(str::to_string);
     ctx.root = Some((root_type_name.to_string(), root_type_name.to_lowercase()));
     for (var_name, type_name) in &var_infos {
         if parent_ref_names.contains(var_name) { continue; }
@@ -11627,7 +11761,8 @@ fn interpret_constraint_body(
     check_integer_reads(struct_name,
         residuals.iter().chain(loss_expr.iter()), &ctx.int_fields)?;
 
-    Ok((residuals, param_symbols, loss_expr, ctx.subs, ctx.atom_caches))
+    let subs = Substitutions { subs: ctx.subs, wide: Vec::new(), fields: ctx.wide_fields };
+    Ok((residuals, param_symbols, loss_expr, subs, ctx.atom_caches))
 }
 
 /// An integer or bool type, by the last segment of its spelling.
@@ -12357,6 +12492,7 @@ mod wide_scope_tests {
         let subs = Substitutions {
             subs: vec![(entry.clone(), plain.clone())],
             wide: vec![(plain, wide(symbol("cam.ea.rotation_matrix_wide[0].x")))],
+            fields: WideFields::default(),
         };
         (with_wide(entry.clone() * symbol("p") - symbol("d")) + entry * symbol("q"), subs)
     }
@@ -12397,5 +12533,73 @@ mod wide_scope_tests {
         assert!(!wide_is_scalar("f32", "f64"));
         assert!(!wide_is_scalar("f32", "arael::df32"));
         assert!(!wide_is_scalar("f64", "df32"));
+    }
+
+    #[test]
+    fn a_fields_scalar_is_read_off_its_spelling() {
+        for (ty, scalar) in [
+            ("f64", "f64"), ("df32", "df32"), ("arael::df32", "df32"), ("u32", "u32"),
+            ("vect3d", "f64"), ("vect3<f32>", "f32"), ("arael::vect::vect<f64, 4>", "f64"), ("matrixf<2, 3>", "f32"),
+            ("Param<vect3<f64>>", "f64"), ("Param<vect2f>", "f32"), ("Option<vect3<arael::df32>>", "df32"),
+            ("TransformParam", "f64"), ("TransformParam<f32>", "f32"), ("UnitVecParamF", "f32"),
+            ("MixedEulerAngleParam<f32, f64>", "f32"), ("Param<vect3<T>>", "T"), ("Unregistered", "Unregistered"),
+        ] {
+            assert_eq!(crate::scalar_of(ty), scalar, "{ty}");
+        }
+    }
+
+    /// A symbol is of the field whose path it starts with, a derivative
+    /// cache of a wide parameter a derivative; a name that only begins
+    /// alike is another field.
+    #[test]
+    fn a_symbol_reads_the_field_its_path_starts_with() {
+        let fields = WideFields(HashMap::from([
+            ("p.pos".to_string(), WideRead::Value),
+            ("c.q".to_string(), WideRead::Value),
+            ("c.q.rotation_matrix_deriv".to_string(), WideRead::Derivative),
+        ]));
+        assert_eq!(fields.read("p.pos.work().x"), Some(WideRead::Value));
+        assert_eq!(fields.read("p.pos"), Some(WideRead::Value));
+        assert_eq!(fields.read("c.q.rotation_matrix[0].x"), Some(WideRead::Value));
+        assert_eq!(fields.read("c.q.rotation_matrix_deriv[1][0].x"), Some(WideRead::Derivative));
+        assert_eq!(fields.read("p.position.x"), None);
+        assert_eq!(fields.read("q"), None);
+        let e = symbol("p.pos.work().x") * symbol("g") - symbol("c.q.rotation_matrix_deriv[1][0].x");
+        assert_eq!(fields.apply(&e).to_string(),
+            "g * narrowed(p.pos.work().x) - narrowed(c.q.rotation_matrix_deriv[1][0].x)");
+        assert_eq!(WideFields::default().apply(&e).to_string(), e.to_string());
+    }
+
+    #[test]
+    fn a_row_that_reads_a_wide_field_is_wide_and_its_derivative_is_not() {
+        let fields = WideFields(HashMap::from([("a".to_string(), WideRead::Value), ("b".to_string(), WideRead::Value)]));
+        let (a, b, x, y) = (symbol("a"), symbol("b"), symbol("x"), symbol("y"));
+        let row = |e: &E| fields.apply(&fields.promote(e)).to_string();
+        assert_eq!(row(&(a.clone() * b.clone())), "with_wide(wide(a) * wide(b))");
+        assert_eq!(row(&(a.clone() * x.clone())), "with_wide(wide(a) * x)");
+        assert_eq!(row(&(x.clone() * y.clone())), "x * y");
+        // the derivative by x of a * b * x, in the body's scalar
+        let d = fields.promote(&(a.clone() * b.clone() * x.clone())).diff("x").simplify();
+        assert_eq!(fields.apply(&d).to_string(), "narrowed(a) * narrowed(b)");
+        // the arms and the condition of a branch apart, an f32 arm as it is
+        let e = arael_sym::branch(a.clone() - b.clone(), a * x.clone(), x * y);
+        let promoted = fields.promote(&e);
+        let arael_sym::Expr::Branch(q, one, other) = promoted.as_ref() else { panic!("{promoted}") };
+        assert!([q, one].iter().all(|e| with_wide_arg(e).is_some()) && with_wide_arg(other).is_none(), "{promoted}");
+        // which its derivative keeps, so both take the same arm
+        let derivative = promoted.diff("x");
+        let arael_sym::Expr::Branch(same, ..) = derivative.as_ref() else { panic!("{derivative}") };
+        assert_eq!(q, same);
+        // and of a branch inside a row, also one in a scope of the body's own
+        for scaled in [symbol("g") * e.clone(), with_wide(symbol("g") * e)] {
+            let promoted = fields.promote(&scaled);
+            assert!(with_wide_arg(&promoted).is_some_and(|row| with_wide_arg(row).is_none()), "{promoted}");
+            let (mut conditions, derivative) = (0, promoted.diff("x"));
+            derivative.for_each_node(&mut |n| if let arael_sym::Expr::Branch(same, ..) = n.as_ref() {
+                assert_eq!(q, same);
+                conditions += 1;
+            });
+            assert_eq!(conditions, 1, "{derivative}");
+        }
     }
 }

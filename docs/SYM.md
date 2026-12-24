@@ -413,6 +413,8 @@ assert_eq!(e.to_cpp_in("f32", "W", &|s| Some(s.to_string())).unwrap(),
     "((float)((ARAEL_WIDE(0.1, 0.1f, (-1.4901161e-9f)) * ((W)x)) - ARAEL_WIDE(1.0, 1.0f, 0.0f)))");
 ```
 
+`to_cpp_wide(wide, map)` computes the whole expression in the C++ type `wide`; the map gives values of that type.
+
 arael's own external functions print as calls of their helpers in arael's kernel library (`EXTERN_CPP`): `rad_diff` as `arael_rad_diff(a, b)`, `rad_sum`, `safe_sqrt`, `epsilon_for`, `fast_atan` and `fast_atan2` likewise (the fast ones with `arael::utils`' folds, polynomial and constants), `exp_m1` as `expm1` and `ln_1p` as `log1p`.
 
 A `select` on an index takes the arm the library's `arael_select_index(index, n)` names: an integer in `0..n`, -1 for an integer outside the arms (the default arm), -2 for a NaN, an infinity or a fraction. Where the Rust form panics (no integer; an integer outside the arms with no default) the kernel's values are NaN (`arael_nan_of`). Printed directly a select is a `?:` chain over the arms; after CSE it is a `switch` assigning the names declared before it:
@@ -784,6 +786,21 @@ which rewrites inside scopes only, after differentiation (a derivative
 drops the scope and reads the rounded copy). The result is narrowed to the
 type of the first bare symbol of the scope in name order, and to f32 when the
 scope holds `wide` leaves and constants alone. `wide` is not a parsed built-in.
+
+`narrowed(symbol)` is such a leaf read rounded to the surrounding scalar.
+`cse::round_wide_values(e)` rounds the `wide` leaves outside a scope: a sum
+with one as a term becomes a `with_wide`, so it is rounded once, and any other
+becomes `narrowed`. The arael macro reads the fields an f32 model keeps in its
+wide scalar this way in the derivatives; a residual that reads one is a
+`with_wide` as a whole.
+
+```rust
+use arael_sym::{cse::round_wide_values, symbols, wide};
+let (far, origin, gain) = symbols!(far, origin, gain);
+let e = (wide(far.clone()) - wide(origin)) * gain * wide(far);
+assert_eq!(round_wide_values(&e).to_string(),
+    "gain * with_wide(wide(far) - wide(origin)) * narrowed(far)");
+```
 
 ## Switching and Clamping: `heaviside`, `clamp`, `branch`, `multibranch`, `piecewise`, `select`, `min`, `max`, `sign`
 

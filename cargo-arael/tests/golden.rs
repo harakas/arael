@@ -232,6 +232,13 @@ fn an_export_names_every_field_it_cannot_represent() {
             "the type is written `arael::vect::vect3f`; import it and write `vect3f`"),
         (serde_json::json!({"name": "h", "kind": "euler_param", "variant": "mixed", "scalar": "f32", "wide": "df32", "params": 3}),
             "a MixedEulerAngleParam with the wide scalar `df32`"),
+        (serde_json::json!({"name": "i", "kind": "component", "of": "TransformParam", "scalar": "df32"}),
+            "the built-in `TransformParam` at df32; use f32 or f64"),
+        (serde_json::json!({"name": "j", "kind": "euler_param", "variant": "rotvec", "scalar": "arael::df32", "params": 3}),
+            "a rotation parameter at df32; use f32 or f64"),
+        (serde_json::json!({"name": "k", "kind": "param", "of": "df32", "params": 1}), "a value of type `df32`"),
+        (serde_json::json!({"name": "l", "kind": "data", "of": "vect3<df32>"}), "a value of type `vect3<df32>`"),
+        (serde_json::json!({"name": "m", "kind": "param", "of": "vect<df32, 4>", "params": 4}), "a value of type `vect<df32, 4>`"),
     ];
     let fields = v["types"]["Cell"]["fields"].as_array_mut().unwrap();
     fields.extend(bad.iter().map(|(f, _)| f.clone()));

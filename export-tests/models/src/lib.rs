@@ -3,10 +3,11 @@
 // Everything importable is pub with pub fields; `Hidden` deliberately is
 // not, and rides the bundle as a tombstone.
 
-use arael::model::{Component, CrossBlock, Param, SelfBlock};
+use arael::model::{Component, CrossBlock, Param, RecenteredParam, SelfBlock};
 use arael::matrix::matrix3;
 use arael::quatern::quatern;
 use arael::refs::Ref;
+use arael::transform::TransformParam;
 use arael::utils::Float;
 use arael::matrix::matrix;
 use arael::vect::{vect, vect2, vect3};
@@ -132,6 +133,22 @@ pub struct Cal<T: Float> {
     pub wp: T,
     pub w: T,
     pub hb: SelfBlock<Cal<T>, T>,
+}
+
+/// f64 parameters and data for an f32 root.
+#[arael::model]
+#[arael(constraint(hb, {
+    let p = far.frame.rotation_matrix.transpose() * (far.pos - far.frame.translation);
+    let d = far.pos - far.goal;
+    [p.x - far.seen.x, p.y - far.seen.y, p.z - far.seen.z, d.x, d.y, d.z]
+}))]
+#[derive(Clone)]
+pub struct Far {
+    pub pos: RecenteredParam<vect3<f64>>,
+    pub frame: TransformParam<f64>,
+    pub goal: vect3<f64>,
+    pub seen: vect3<f32>,
+    pub hb: SelfBlock<Far, f32>,
 }
 
 /// Param-less record: a data-ref target riding the export bundle.

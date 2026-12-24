@@ -121,7 +121,7 @@ field is a property:
 | `vect2d`, `vect3d` | a plain object `{x, y}`, `{x, y, z}` |
 | `quaternd` | `{t, x, y, z}`, the scalar part first |
 | `matrix2d`, `matrix3d`, `vect<T, N>`, `matrix<T, R, C>` | an array, or an array of row arrays |
-| `Param<T>` | the value as above, plus `<name>Optimize` |
+| `Param<T>`, `RecenteredParam<T>` | the value as above, plus `<name>Optimize` |
 | rotation parameters | `<name>` (the vector or quaternion `.value`) and `<name>Optimize` |
 | `TransformParam` | `<name>Translation`, `<name>Rotation`, `<name>OptimizeTranslation`, `<name>OptimizeRotation`; `ScaledTransformParam` adds `<name>Scale`, `<name>OptimizeScale` |
 | `UnitVecParam` | `<name>Unit`, `<name>Optimize`, and the read-only `<name>UnitD0`, `<name>UnitD1` |

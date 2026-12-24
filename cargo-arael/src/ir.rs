@@ -162,6 +162,12 @@ impl Model {
             "euler_param" if f.variant.as_deref() == Some("mixed")
                 && !matches!(f.wide.as_deref(), None | Some("f32" | "f64")) => Some(format!(
                 "a MixedEulerAngleParam with the wide scalar `{}`; use f32 or f64", f.wide.as_deref()?)),
+            // a parameter in the two-f32 scalar of `wide = df32`
+            "euler_param" | "component" if f.scalar.as_deref().is_some_and(|s| s.rsplit("::").next() == Some("df32")) => Some(format!(
+                "{} at df32; use f32 or f64", match f.kind.as_str() {
+                    "component" => format!("the built-in `{of}`"),
+                    _ => "a rotation parameter".to_string(),
+                })),
             _ => None,
         }
     }

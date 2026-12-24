@@ -107,10 +107,10 @@ fn f32_quaternion_linearization_matches_the_rotation_at_a_nonzero_step() {
 #[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
 #[test]
 fn f32_quaternion_device_update_matches_the_wide_product() {
-    use arael::__gpu::{Arg, Device, Launch, Values, Wide, ASSEMBLY, WIDE, bytemuck};
+    use arael::__gpu::{Arg, Device, Launch, ReferenceKind, Values, Wide, ASSEMBLY, WIDE, bytemuck};
 
     fn check<D: Device>(dev: D) {
-        let source = format!("{WIDE}\n{ASSEMBLY}");
+        let source = format!("{WIDE}\n{ASSEMBLY}\n{}", ReferenceKind::Quaternion.kernels(false).unwrap().source);
         for wide in [Wide::F64, Wide::Df32] {
             if wide == Wide::F64 && !dev.arch().has_f64 { continue; }
             let defines = format!("{}#define SCALAR float\n", Values::f32(wide).defines());

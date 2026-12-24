@@ -426,14 +426,16 @@ fn a_zero_step_read_back_keeps_an_euler_reference() {
 #[cfg(any(feature = "gpu-cpu", feature = "gpu-cuda", feature = "gpu-hip", gpu_metal))]
 mod device {
     use super::*;
-    use arael::__gpu::{bytemuck, Arg, Device, Launch, Values, Wide, ASSEMBLY, WIDE};
+    use arael::__gpu::{bytemuck, Arg, Device, Launch, ReferenceKind, Values, Wide, ASSEMBLY, WIDE};
 
     fn each_device(check: impl Fn(&dyn Fn(&str, Values, &mut [&mut [u8]], &[u32], u32), bool)) {
         fn run<D: Device>(dev: D, check: &impl Fn(&dyn Fn(&str, Values, &mut [&mut [u8]], &[u32], u32), bool)) {
             // One launch of `kernel` over `n` entities: its buffers in
             // argument order (read back after it), then `at` and `n`.
             let launch = |kernel: &str, values: Values, buffers: &mut [&mut [u8]], at: &[u32], n: u32| {
-                let source = format!("{WIDE}\n{ASSEMBLY}");
+                let kinds = [ReferenceKind::Euler, ReferenceKind::Quaternion, ReferenceKind::Transform, ReferenceKind::UnitVec];
+                let kernels: String = kinds.iter().flat_map(|k| [false, true].map(|wide| k.kernels(wide).unwrap().source)).collect();
+                let source = format!("{WIDE}\n{ASSEMBLY}\n{kernels}");
                 let scalar = if values.is_f32() { "float" } else { "double" };
                 let defines = format!("{}#define SCALAR {scalar}\n", values.defines());
                 let k = dev.compile(&source, &defines, kernel).unwrap();
@@ -609,7 +611,7 @@ mod device {
                 // A MixedEulerAngleParam's reference in the wide scalar.
                 let stored: Vec<[u64; 9]> = matrices.iter().map(|m| m.map(|v| wide.bits(v))).collect();
                 let mut refs = stored.clone();
-                launch("k_mixed_euler_advance", Values::f32(wide), &mut [
+                launch("k_wide_euler_advance", Values::f32(wide), &mut [
                     bytemuck::cast_slice_mut(&mut refs), bytemuck::cast_slice_mut(&mut steps),
                 ], &at, n);
                 for (i, (moved, before)) in refs.iter().zip(&stored).enumerate() {

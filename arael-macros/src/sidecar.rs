@@ -258,7 +258,9 @@ fn field_kind(layout: &SymLayout, fname: &str, spelling: &str, spelled: &str, pr
                         held = Some(inner);
                         // The registry name omits the type argument. Two fields
                         // of the same built-in can have different precisions.
-                        if l.spelled_types.is_empty() && let scalar @ ("f32" | "f64") = generic_inner(bare) {
+                        let scalar = generic_inner(bare);
+                        let scalar = scalar.rsplit("::").next().unwrap_or(scalar);
+                        if l.spelled_types.is_empty() && matches!(scalar, "f32" | "f64" | "df32") {
                             parts.push(format!("\"scalar\": {}", q(scalar)));
                         }
                     }
@@ -440,6 +442,8 @@ mod tests {
             ("heading", "AngleParam", "AngleParam<T>"),
             ("wide", "TransformParam", "TransformParam<f64>"),
             ("single", "TransformParam", "TransformParam<f32>"),
+            ("two_f32", "UnitVecParam", "UnitVecParam<df32>"),
+            ("by_path", "AngleParam", "AngleParam<arael::df32>"),
         ];
         store("ScbPose", SymLayout {
             scalar_generic: Some("T".into()),
@@ -450,7 +454,7 @@ mod tests {
         for precision in ["f32", "f64"] {
             let json = build_json("ScbWorld", precision, false, false, &["ScbPose".into()]);
             for (name, ty, _) in fields {
-                let scalar = match name { "wide" => "f64", "single" => "f32", _ => precision };
+                let scalar = match name { "wide" => "f64", "single" => "f32", "two_f32" | "by_path" => "df32", _ => precision };
                 let row = format!(r#""name": "{name}", "kind": "component", "of": "{ty}", "scalar": "{scalar}""#);
                 assert!(json.contains(&row), "{json}");
             }

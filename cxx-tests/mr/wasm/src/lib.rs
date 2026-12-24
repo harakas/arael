@@ -500,6 +500,11 @@ impl DecayDecay {
     pub fn parts(&self) -> DecayDecayParts {
         DecayDecayParts { root: self.root.clone(), at: mk_at(move |o| { Some(o) }), see: mk_see(move |o| { Some(o) }) }
     }
+    /// The `fars` collection.
+    #[wasm_bindgen(js_name = "fars")]
+    pub fn fars(&self) -> DecayDecayFars {
+        DecayDecayFars { root: self.root.clone(), at: mk_at(move |o| { Some(o) }), see: mk_see(move |o| { Some(o) }) }
+    }
 }
 
 /// The `Decay.cells` collection, `refs::Vec<Cell<f32>>`.
@@ -1464,6 +1469,287 @@ impl DecayDecayParts {
     }
 }
 
+/// The `Decay.fars` collection, `refs::Vec<Far>`.
+#[wasm_bindgen]
+pub struct DecayDecayFars {
+    root: Rc<RefCell<m::Decay>>,
+    at: At<m::Decay>,
+    see: See<m::Decay>,
+}
+
+#[wasm_bindgen]
+impl DecayDecayFars {
+    fn with<R>(&self, f: impl FnOnce(&mut m::Decay) -> R) -> Result<R, JsValue> {
+        let mut g = self.root.borrow_mut();
+        let o = (self.at)(&mut *g).ok_or_else(stale)?;
+        Ok(f(o))
+    }
+    #[wasm_bindgen(getter)]
+    pub fn length(&self) -> Result<u32, JsValue> {
+        self.with(|o| o.fars.len() as u32)
+    }
+    pub fn reserve(&self, additional: u32) -> Result<(), JsValue> {
+        self.with(|o| o.fars.reserve(additional as usize))
+    }
+    pub fn clear(&self) -> Result<(), JsValue> {
+        self.with(|o| o.fars.clear())
+    }
+    /// Append a default `Far` and hand it back.
+    pub fn push(&self) -> Result<DecayFar, JsValue> {
+        let r = self.with(|o| o.fars.push(Default::default()).to_raw())?;
+        Ok(DecayFar { root: self.root.clone(), at: { let p = self.at.clone(); mk_at(move |g| p(g).and_then(|o| o.fars.get_mut(arael::refs::Ref::from_raw(r)))) }, see: { let p = self.see.clone(); mk_see(move |g| p(g).and_then(|o| o.fars.get(arael::refs::Ref::from_raw(r)))) } })
+    }
+    /// Append `n` default elements; returns the index of the first.
+    #[wasm_bindgen(js_name = "pushN")]
+    pub fn push_n(&self, n: u32) -> Result<u32, JsValue> {
+        self.with(|o| {
+            let first = o.fars.len();
+            o.fars.reserve(n as usize);
+            for _ in 0..n { o.fars.push(Default::default()); }
+            first as u32
+        })
+    }
+    /// The element at index `i`; throws past the end.
+    pub fn at(&self, i: u32) -> Result<DecayFar, JsValue> {
+        let r = self.with(|o| {
+            if (i as usize) < o.fars.len() { Some(o.fars.ref_at(i as usize).to_raw()) } else { None }
+        })?.ok_or_else(|| js_err("index past the end"))?;
+        Ok(DecayFar { root: self.root.clone(), at: { let p = self.at.clone(); mk_at(move |g| p(g).and_then(|o| o.fars.get_mut(arael::refs::Ref::from_raw(r)))) }, see: { let p = self.see.clone(); mk_see(move |g| p(g).and_then(|o| o.fars.get(arael::refs::Ref::from_raw(r)))) } })
+    }
+    /// Drops the last element; false when already empty.
+    pub fn pop(&self) -> Result<bool, JsValue> {
+        self.with(|o| o.fars.pop().is_some())
+    }
+    pub fn truncate(&self, len: u32) -> Result<(), JsValue> {
+        self.with(|o| o.fars.truncate(len as usize))
+    }
+    /// The ref of the element at `i` as a number; 4294967295 past the end.
+    #[wasm_bindgen(js_name = "refAt")]
+    pub fn ref_at(&self, i: u32) -> Result<u32, JsValue> {
+        self.with(|o| {
+            if (i as usize) < o.fars.len() { o.fars.ref_at(i as usize).to_raw() } else { u32::MAX }
+        })
+    }
+    /// The refs of the elements from `start`, `n` of them.
+    #[wasm_bindgen(js_name = "getRefsN")]
+    pub fn get_refs_n(&self, start: u32, n: u32) -> Result<js_sys::Uint32Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            Ok((s..s + n).map(|i| o.fars.ref_at(i).to_raw()).collect::<Vec<u32>>())
+        })??;
+        Ok(js_sys::Uint32Array::from(&v[..]))
+    }
+    /// The first_ref element's ref, or 4294967295 when empty.
+    #[wasm_bindgen(js_name = "firstRef")]
+    pub fn first_ref(&self) -> Result<u32, JsValue> {
+        self.with(|o| o.fars.first_ref().map_or(u32::MAX, |r| r.to_raw()))
+    }
+    /// The last_ref element's ref, or 4294967295 when empty.
+    #[wasm_bindgen(js_name = "lastRef")]
+    pub fn last_ref(&self) -> Result<u32, JsValue> {
+        self.with(|o| o.fars.last_ref().map_or(u32::MAX, |r| r.to_raw()))
+    }
+    /// The element a ref addresses; throws on a stale or foreign ref.
+    pub fn get(&self, r: u32) -> Result<DecayFar, JsValue> {
+        if !self.contains(r)? { return Err(js_err("ref does not address a live element")); }
+        Ok(DecayFar { root: self.root.clone(), at: { let p = self.at.clone(); mk_at(move |g| p(g).and_then(|o| o.fars.get_mut(arael::refs::Ref::from_raw(r)))) }, see: { let p = self.see.clone(); mk_see(move |g| p(g).and_then(|o| o.fars.get(arael::refs::Ref::from_raw(r)))) } })
+    }
+    /// The element a ref addresses, or undefined.
+    #[wasm_bindgen(js_name = "tryGet")]
+    pub fn try_get(&self, r: u32) -> Result<Option<DecayFar>, JsValue> {
+        Ok(self.contains(r)?.then(|| DecayFar { root: self.root.clone(), at: { let p = self.at.clone(); mk_at(move |g| p(g).and_then(|o| o.fars.get_mut(arael::refs::Ref::from_raw(r)))) }, see: { let p = self.see.clone(); mk_see(move |g| p(g).and_then(|o| o.fars.get(arael::refs::Ref::from_raw(r)))) } }))
+    }
+    /// True while `r` addresses a live element of this collection.
+    pub fn contains(&self, r: u32) -> Result<bool, JsValue> {
+        self.with(|o| o.fars.contains_ref(arael::refs::Ref::from_raw(r)))
+    }
+    /// `pos` of the elements from `start`, `n` of them, 3 value(s) each.
+    #[wasm_bindgen(js_name = "getPosN")]
+    pub fn get_pos_n(&self, start: u32, n: u32) -> Result<js_sys::Float64Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<f64> = Vec::with_capacity(n * 3);
+            for i in s..s + n { let e = &o.fars[i]; e.pos.value.flat(&mut out); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Float64Array::from(&v[..]))
+    }
+    /// Set `pos` of the elements from `start`, 3 value(s) each.
+    #[wasm_bindgen(js_name = "setPosN")]
+    pub fn set_pos_n(&self, start: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 3;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(3).enumerate() { let e = &mut o.fars[s + k]; e.pos.value = Flat::unflat(c); }
+            Ok(())
+        })?
+    }
+    /// `pos_optimize` of the elements from `start`, `n` of them, 1 value(s) each.
+    #[wasm_bindgen(js_name = "getPosOptimizeN")]
+    pub fn get_pos_optimize_n(&self, start: u32, n: u32) -> Result<js_sys::Uint8Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<u8> = Vec::with_capacity(n * 1);
+            for i in s..s + n { let e = &o.fars[i]; out.push(e.pos.optimize as u8); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Uint8Array::from(&v[..]))
+    }
+    /// Set `pos_optimize` of the elements from `start`, 1 value(s) each.
+    #[wasm_bindgen(js_name = "setPosOptimizeN")]
+    pub fn set_pos_optimize_n(&self, start: u32, values: &[u8]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 1;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(1).enumerate() { let e = &mut o.fars[s + k]; e.pos.optimize = c[0] != 0; }
+            Ok(())
+        })?
+    }
+    /// `frame_translation` of the elements from `start`, `n` of them, 3 value(s) each.
+    #[wasm_bindgen(js_name = "getFrameTranslationN")]
+    pub fn get_frame_translation_n(&self, start: u32, n: u32) -> Result<js_sys::Float64Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<f64> = Vec::with_capacity(n * 3);
+            for i in s..s + n { let e = &o.fars[i]; e.frame.translation.flat(&mut out); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Float64Array::from(&v[..]))
+    }
+    /// Set `frame_translation` of the elements from `start`, 3 value(s) each.
+    #[wasm_bindgen(js_name = "setFrameTranslationN")]
+    pub fn set_frame_translation_n(&self, start: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 3;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(3).enumerate() { let e = &mut o.fars[s + k]; e.frame.translation = Flat::unflat(c); }
+            Ok(())
+        })?
+    }
+    /// `frame_rotation` of the elements from `start`, `n` of them, 4 value(s) each.
+    #[wasm_bindgen(js_name = "getFrameRotationN")]
+    pub fn get_frame_rotation_n(&self, start: u32, n: u32) -> Result<js_sys::Float64Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<f64> = Vec::with_capacity(n * 4);
+            for i in s..s + n { let e = &o.fars[i]; e.frame.rotation.flat(&mut out); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Float64Array::from(&v[..]))
+    }
+    /// Set `frame_rotation` of the elements from `start`, 4 value(s) each.
+    #[wasm_bindgen(js_name = "setFrameRotationN")]
+    pub fn set_frame_rotation_n(&self, start: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 4;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(4).enumerate() { let e = &mut o.fars[s + k]; e.frame.rotation = Flat::unflat(c); }
+            Ok(())
+        })?
+    }
+    /// `frame_optimize_translation` of the elements from `start`, `n` of them, 1 value(s) each.
+    #[wasm_bindgen(js_name = "getFrameOptimizeTranslationN")]
+    pub fn get_frame_optimize_translation_n(&self, start: u32, n: u32) -> Result<js_sys::Uint8Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<u8> = Vec::with_capacity(n * 1);
+            for i in s..s + n { let e = &o.fars[i]; out.push(e.frame.optimize_translation as u8); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Uint8Array::from(&v[..]))
+    }
+    /// Set `frame_optimize_translation` of the elements from `start`, 1 value(s) each.
+    #[wasm_bindgen(js_name = "setFrameOptimizeTranslationN")]
+    pub fn set_frame_optimize_translation_n(&self, start: u32, values: &[u8]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 1;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(1).enumerate() { let e = &mut o.fars[s + k]; e.frame.optimize_translation = c[0] != 0; }
+            Ok(())
+        })?
+    }
+    /// `frame_optimize_rotation` of the elements from `start`, `n` of them, 1 value(s) each.
+    #[wasm_bindgen(js_name = "getFrameOptimizeRotationN")]
+    pub fn get_frame_optimize_rotation_n(&self, start: u32, n: u32) -> Result<js_sys::Uint8Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<u8> = Vec::with_capacity(n * 1);
+            for i in s..s + n { let e = &o.fars[i]; out.push(e.frame.optimize_rotation as u8); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Uint8Array::from(&v[..]))
+    }
+    /// Set `frame_optimize_rotation` of the elements from `start`, 1 value(s) each.
+    #[wasm_bindgen(js_name = "setFrameOptimizeRotationN")]
+    pub fn set_frame_optimize_rotation_n(&self, start: u32, values: &[u8]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 1;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(1).enumerate() { let e = &mut o.fars[s + k]; e.frame.optimize_rotation = c[0] != 0; }
+            Ok(())
+        })?
+    }
+    /// `goal` of the elements from `start`, `n` of them, 3 value(s) each.
+    #[wasm_bindgen(js_name = "getGoalN")]
+    pub fn get_goal_n(&self, start: u32, n: u32) -> Result<js_sys::Float64Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<f64> = Vec::with_capacity(n * 3);
+            for i in s..s + n { let e = &o.fars[i]; e.goal.flat(&mut out); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Float64Array::from(&v[..]))
+    }
+    /// Set `goal` of the elements from `start`, 3 value(s) each.
+    #[wasm_bindgen(js_name = "setGoalN")]
+    pub fn set_goal_n(&self, start: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 3;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(3).enumerate() { let e = &mut o.fars[s + k]; e.goal = Flat::unflat(c); }
+            Ok(())
+        })?
+    }
+    /// `seen` of the elements from `start`, `n` of them, 3 value(s) each.
+    #[wasm_bindgen(js_name = "getSeenN")]
+    pub fn get_seen_n(&self, start: u32, n: u32) -> Result<js_sys::Float64Array, JsValue> {
+        let v = self.with(|o| {
+            let (s, n) = (start as usize, n as usize);
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            let mut out: Vec<f64> = Vec::with_capacity(n * 3);
+            for i in s..s + n { let e = &o.fars[i]; e.seen.flat(&mut out); }
+            Ok(out)
+        })??;
+        Ok(js_sys::Float64Array::from(&v[..]))
+    }
+    /// Set `seen` of the elements from `start`, 3 value(s) each.
+    #[wasm_bindgen(js_name = "setSeenN")]
+    pub fn set_seen_n(&self, start: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.with(|o| {
+            let s = start as usize;
+            let n = values.len() / 3;
+            if s + n > o.fars.len() { return Err(js_err("range past the end")); }
+            for (k, c) in values.chunks_exact(3).enumerate() { let e = &mut o.fars[s + k]; e.seen = Flat::unflat(c); }
+            Ok(())
+        })?
+    }
+}
+
 /// A `Cell` in its owner's storage, addressed by key rather than by
 /// pointer: the element is re-resolved on every access, so growing the
 /// collection cannot leave this handle dangling.
@@ -1516,6 +1802,97 @@ impl DecayCell {
     pub fn set_w(&self, v: f64) -> Result<(), JsValue> {
         let v = v as f32;
         self.with(|e| { e.w = v; })
+    }
+}
+
+/// A `Far` in its owner's storage, addressed by key rather than by
+/// pointer: the element is re-resolved on every access, so growing the
+/// collection cannot leave this handle dangling.
+#[wasm_bindgen]
+pub struct DecayFar {
+    root: Rc<RefCell<m::Decay>>,
+    at: At<m::Far>,
+    see: See<m::Far>,
+}
+
+#[wasm_bindgen]
+impl DecayFar {
+    fn with<R>(&self, f: impl FnOnce(&mut m::Far) -> R) -> Result<R, JsValue> {
+        let mut g = self.root.borrow_mut();
+        let e = (self.at)(&mut *g).ok_or_else(stale)?;
+        Ok(f(e))
+    }
+    #[wasm_bindgen(getter, js_name = "pos")]
+    pub fn pos(&self) -> Result<JsValue, JsValue> {
+        self.with(|e| vect3_to_js(e.pos.value))
+    }
+    #[wasm_bindgen(setter, js_name = "pos")]
+    pub fn set_pos(&self, v: JsValue) -> Result<(), JsValue> {
+        let v = vect3_from_js(&v)?;
+        self.with(|e| { e.pos.value = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "posOptimize")]
+    pub fn pos_optimize(&self) -> Result<bool, JsValue> {
+        self.with(|e| e.pos.optimize)
+    }
+    #[wasm_bindgen(setter, js_name = "posOptimize")]
+    pub fn set_pos_optimize(&self, v: bool) -> Result<(), JsValue> {
+        let v = v;
+        self.with(|e| { e.pos.optimize = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "frameTranslation")]
+    pub fn frame_translation(&self) -> Result<JsValue, JsValue> {
+        self.with(|e| vect3_to_js(e.frame.translation))
+    }
+    #[wasm_bindgen(setter, js_name = "frameTranslation")]
+    pub fn set_frame_translation(&self, v: JsValue) -> Result<(), JsValue> {
+        let v = vect3_from_js(&v)?;
+        self.with(|e| { e.frame.translation = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "frameRotation")]
+    pub fn frame_rotation(&self) -> Result<JsValue, JsValue> {
+        self.with(|e| quat_to_js(e.frame.rotation))
+    }
+    #[wasm_bindgen(setter, js_name = "frameRotation")]
+    pub fn set_frame_rotation(&self, v: JsValue) -> Result<(), JsValue> {
+        let v = quat_from_js(&v)?;
+        self.with(|e| { e.frame.rotation = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "frameOptimizeTranslation")]
+    pub fn frame_optimize_translation(&self) -> Result<bool, JsValue> {
+        self.with(|e| e.frame.optimize_translation)
+    }
+    #[wasm_bindgen(setter, js_name = "frameOptimizeTranslation")]
+    pub fn set_frame_optimize_translation(&self, v: bool) -> Result<(), JsValue> {
+        let v = v;
+        self.with(|e| { e.frame.optimize_translation = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "frameOptimizeRotation")]
+    pub fn frame_optimize_rotation(&self) -> Result<bool, JsValue> {
+        self.with(|e| e.frame.optimize_rotation)
+    }
+    #[wasm_bindgen(setter, js_name = "frameOptimizeRotation")]
+    pub fn set_frame_optimize_rotation(&self, v: bool) -> Result<(), JsValue> {
+        let v = v;
+        self.with(|e| { e.frame.optimize_rotation = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "goal")]
+    pub fn goal(&self) -> Result<JsValue, JsValue> {
+        self.with(|e| vect3_to_js(e.goal))
+    }
+    #[wasm_bindgen(setter, js_name = "goal")]
+    pub fn set_goal(&self, v: JsValue) -> Result<(), JsValue> {
+        let v = vect3_from_js(&v)?;
+        self.with(|e| { e.goal = v; })
+    }
+    #[wasm_bindgen(getter, js_name = "seen")]
+    pub fn seen(&self) -> Result<JsValue, JsValue> {
+        self.with(|e| vect3_to_js(e.seen))
+    }
+    #[wasm_bindgen(setter, js_name = "seen")]
+    pub fn set_seen(&self, v: JsValue) -> Result<(), JsValue> {
+        let v = vect3_from_js(&v)?;
+        self.with(|e| { e.seen = v; })
     }
 }
 
@@ -2626,6 +3003,30 @@ impl DecayCovariance {
         let sd = self.cov.std_dev(x).map_err(|e| js_err(&e.to_string()))?;
         Ok(js_sys::Float64Array::from(&sd[..]))
     }
+    /// Row-major dim x dim marginal covariance of one `Far`.
+    #[wasm_bindgen(js_name = "marginalFar")]
+    pub fn marginal_far(&self, e: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let x = (e.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.marginal_cov(x).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
+    /// Row-major dim x dim conditional covariance of one `Far`.
+    #[wasm_bindgen(js_name = "conditionalFar")]
+    pub fn conditional_far(&self, e: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let x = (e.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.conditional_cov(x).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
+    /// Per-parameter standard deviations of one `Far`.
+    #[wasm_bindgen(js_name = "stdDevFar")]
+    pub fn std_dev_far(&self, e: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let x = (e.see)(&*g).ok_or_else(stale)?;
+        let sd = self.cov.std_dev(x).map_err(|e| js_err(&e.to_string()))?;
+        Ok(js_sys::Float64Array::from(&sd[..]))
+    }
     /// Row-major dim x dim marginal covariance of one `Part`.
     #[wasm_bindgen(js_name = "marginalPart")]
     pub fn marginal_part(&self, e: &DecayPart) -> Result<js_sys::Float64Array, JsValue> {
@@ -2659,6 +3060,15 @@ impl DecayCovariance {
         let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
         Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
     }
+    /// Row-major cross covariance between one `Cell` and one `Far`.
+    #[wasm_bindgen(js_name = "crossCellFar")]
+    pub fn cross_cell_far(&self, a: &DecayCell, b: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let xa = (a.see)(&*g).ok_or_else(stale)?;
+        let xb = (b.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
     /// Row-major cross covariance between one `Cell` and one `Part`.
     #[wasm_bindgen(js_name = "crossCellPart")]
     pub fn cross_cell_part(&self, a: &DecayCell, b: &DecayPart) -> Result<js_sys::Float64Array, JsValue> {
@@ -2668,9 +3078,45 @@ impl DecayCovariance {
         let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
         Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
     }
+    /// Row-major cross covariance between one `Far` and one `Cell`.
+    #[wasm_bindgen(js_name = "crossFarCell")]
+    pub fn cross_far_cell(&self, a: &DecayFar, b: &DecayCell) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let xa = (a.see)(&*g).ok_or_else(stale)?;
+        let xb = (b.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
+    /// Row-major cross covariance between one `Far` and one `Far`.
+    #[wasm_bindgen(js_name = "crossFarFar")]
+    pub fn cross_far_far(&self, a: &DecayFar, b: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let xa = (a.see)(&*g).ok_or_else(stale)?;
+        let xb = (b.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
+    /// Row-major cross covariance between one `Far` and one `Part`.
+    #[wasm_bindgen(js_name = "crossFarPart")]
+    pub fn cross_far_part(&self, a: &DecayFar, b: &DecayPart) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let xa = (a.see)(&*g).ok_or_else(stale)?;
+        let xb = (b.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
     /// Row-major cross covariance between one `Part` and one `Cell`.
     #[wasm_bindgen(js_name = "crossPartCell")]
     pub fn cross_part_cell(&self, a: &DecayPart, b: &DecayCell) -> Result<js_sys::Float64Array, JsValue> {
+        let g = self.root.borrow();
+        let xa = (a.see)(&*g).ok_or_else(stale)?;
+        let xb = (b.see)(&*g).ok_or_else(stale)?;
+        let m = self.cov.cross_cov(xa, xb).map_err(|e| js_err(&e.to_string()))?;
+        Ok(dense_to_js(m.nrows(), m.ncols(), |i, j| m[(i, j)]))
+    }
+    /// Row-major cross covariance between one `Part` and one `Far`.
+    #[wasm_bindgen(js_name = "crossPartFar")]
+    pub fn cross_part_far(&self, a: &DecayPart, b: &DecayFar) -> Result<js_sys::Float64Array, JsValue> {
         let g = self.root.borrow();
         let xa = (a.see)(&*g).ok_or_else(stale)?;
         let xb = (b.see)(&*g).ok_or_else(stale)?;

@@ -1,10 +1,12 @@
-use arael::model::{CrossBlock, Model, Param, SelfBlock, VarCrossBlock, VarSelfBlock};
+use arael::model::{CrossBlock, Model, Param, RecenteredParam, SelfBlock, VarCrossBlock, VarSelfBlock};
 use arael::refs;
 use arael::simple_lm::{LmConfig, LmProblem, LmStatus};
 use arael::matrix::matrixd;
+use arael::quatern::quatern;
+use arael::transform::TransformParam;
 use arael::vect::{vect2, vect3, vect3d, vectd};
-use export_consumer::{Bias, BiasLink, BiasVarLink, MarkLink, World32, World64};
-use export_models::{Beacon, Cal, Dir, Kind, Mark, Spring, Trio};
+use export_consumer::{Bias, BiasLink, BiasVarLink, FarWorld, MarkLink, World32, World64};
+use export_models::{Beacon, Cal, Dir, Far, Kind, Mark, Spring, Trio};
 
 fn target(k: usize) -> vect3d {
     vect3d::new(0.3, 1.0 + k as f64, -0.4 * k as f64).unit()
@@ -215,4 +217,27 @@ fn imported_data_ref() {
     let b2 = w2.biases.iter().next().unwrap().v.value;
     assert!((b1 - b2).abs() > 1e-3,
         "mark data not read through the ref: {} vs {}", b1, b2);
+}
+
+/// The f64 fields of an imported entity keep their digits in an f32 root:
+/// at 4500 km from the origin an f32 has steps of 0.5.
+#[test]
+fn imported_f64_fields_in_an_f32_root() {
+    let goal = vect3d::new(4500000.1, -2200000.7, 1.3);
+    let mut far = Far {
+        pos: RecenteredParam::new(goal + vect3d::new(0.15, 0.2, -0.3)),
+        frame: TransformParam::new(goal + vect3d::new(0.9, -0.3, -1.3), quatern::new(0.6, vect3d::new(0.0, 0.8, 0.0))),
+        goal,
+        seen: vect3::new(0.5, -0.25, 1.0),
+        hb: SelfBlock::new(),
+    };
+    far.frame.optimize_rotation = false;
+    let mut w = FarWorld { fars: refs::Vec::new() };
+    let r = w.fars.push(far);
+    let res = w.solve_dense(&LmConfig::<f32> { max_iters: 30, ..Default::default() }).unwrap();
+    assert!(res.status.is_success(), "{:?}", res.status);
+    let far = &w.fars[r];
+    assert!((far.pos.value - goal).norm() < 1e-5, "{:?}", far.pos.value - goal);
+    let seen = far.frame.rotation.conj().rotate(far.pos.value - far.frame.translation);
+    assert!((seen - vect3d::new(0.5, -0.25, 1.0)).norm() < 1e-5, "{seen:?}");
 }

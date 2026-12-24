@@ -1699,10 +1699,12 @@ fn register_model_layout(input: &syn::DeriveInput, site: Option<(String, u32)>) 
         if is_param_type(&field.ty) {
             param_count += param_type_size(&field.ty, scalar_generic.as_deref());
             param_field_names_for_reg.push(field_name.clone());
-            // `Param<T>` classifies by its inner type (a `vect<T, 5>`
-            // param must record VecN(5), not a size-keyed guess); the
-            // rotation param types keep the size mapping (3 -> Vec3).
-            let sft = if let Some((inner_ty, _)) = extract_wrapper_inner(&field.ty, "Param") {
+            // `Param<T>` and `RecenteredParam<T>` classify by their inner
+            // type (a `vect<T, 5>` param must record VecN(5), not a
+            // size-keyed guess); the rotation param types keep the size
+            // mapping (3 -> Vec3).
+            let inner = extract_wrapper_inner(&field.ty, "Param").or_else(|| extract_wrapper_inner(&field.ty, "RecenteredParam"));
+            let sft = if let Some((inner_ty, _)) = inner {
                 classify_field_sym_type(inner_ty, scalar_generic.as_deref())
             } else {
                 match param_type_size(&field.ty, scalar_generic.as_deref()) {
@@ -1916,7 +1918,7 @@ fn classify_field_sym_type(ty: &syn::Type, scalar_generic: Option<&str>) -> SymF
                 return SymFieldType::Scalar;
             }
             return match name.as_str() {
-                "f32" | "f64" | "bool"
+                "f32" | "f64" | "df32" | "bool"
                 | "u8" | "u16" | "u32" | "u64" | "usize"
                 | "i8" | "i16" | "i32" | "i64" | "isize" => SymFieldType::Scalar,
                 "vect2f" | "vect2d" | "vect2" => SymFieldType::Vec2,
@@ -1950,12 +1952,12 @@ fn classify_field_sym_type(ty: &syn::Type, scalar_generic: Option<&str>) -> SymF
     SymFieldType::Skip
 }
 
-/// Extract the SIZE of a Param<T> field's inner type.
+/// Extract the SIZE of a parameter field's inner type.
 fn param_type_size(ty: &syn::Type, scalar_generic: Option<&str>) -> u32 {
     if let syn::Type::Path(tp) = ty
         && let Some(seg) = tp.path.segments.last() {
             let name = seg.ident.to_string();
-            if name == "Param"
+            if (name == "Param" || name == "RecenteredParam")
                 && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
                     && let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
                         return inner_type_size(inner, scalar_generic);
@@ -2015,7 +2017,7 @@ fn inner_type_size(ty: &syn::Type, scalar_generic: Option<&str>) -> u32 {
                 return 1;
             }
             return match name.as_str() {
-                "f32" | "f64" => 1,
+                "f32" | "f64" | "df32" => 1,
                 "vect2f" | "vect2d" | "vect2" => 2,
                 "vect3f" | "vect3d" | "vect3" => 3,
                 "vect" => const_dims(seg, 1, 1)[0] as u32,
@@ -2399,11 +2401,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                             arael::model::Model::deserialize_params(&mut self.#ident, params);
                         });
                         comp_writeback.push(quote! {
-                            if self.#ident.index() != u32::MAX {
-                                let __i = self.#ident.index() as usize;
-                                let __n = <#ty as arael::model::Model>::PARAM_COUNT as usize;
-                                arael::model::ParamType::write_to(&self.#ident.value, &mut params[__i..__i + __n]);
-                            }
+                            self.#ident.__store(params);
                         });
                     }
                     span_fold_stmts.push(quote! {
@@ -2604,7 +2602,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 #(#advance_stmts)*
                 #comp_advance
             }
-            fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<arael::model::Reference>) {
+            fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<arael::model::Reference<'r>>) {
                 let _ = &refs;
                 #(#set_references_stmts)*
             }
@@ -2998,15 +2996,21 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Check if a type is `Param<...>` by looking at the last path segment.
+/// Check if a type is one of the parameter types, by the last path segment.
 fn is_param_type(ty: &syn::Type) -> bool {
     if let syn::Type::Path(tp) = ty
         && let Some(seg) = tp.path.segments.last() {
             let name = seg.ident.to_string();
-            return name == "Param" || name == "SimpleEulerAngleParam" || name == "EulerAngleParam"
+            return name == "Param" || name == "RecenteredParam" || name == "SimpleEulerAngleParam" || name == "EulerAngleParam"
                 || name == "MixedEulerAngleParam" || name == "QuaternionParam";
         }
     false
+}
+
+/// Whether a field's type is a `RecenteredParam`, by its spelling.
+fn is_recentered(spelling: &str) -> bool {
+    let head = spelling.split('<').next().unwrap_or(spelling);
+    head.rsplit("::").next().is_some_and(|name| name.trim() == "RecenteredParam")
 }
 
 /// The wide scalar of a `MixedEulerAngleParam<T, H>` field type: the last
@@ -3088,12 +3092,44 @@ fn type_spelling(ty: &syn::Type) -> String {
         .replace(" ,", ",")
 }
 
+/// The scalar of a field's type, from its spelling: `f64` of `vect3d`,
+/// `Param<vect3<f64>>` or `TransformParam`, `T` of `Param<vect3<T>>`; a
+/// struct's is its first type argument's or its parameter's default. The
+/// type's own name where it holds none.
+fn scalar_of(ty: &str) -> String {
+    let (head, args) = match ty.split_once('<') {
+        Some((head, args)) => (head, Some(args)),
+        None => (ty, None),
+    };
+    let name = head.rsplit("::").next().unwrap_or(head).trim();
+    match (name, args) {
+        ("vect2d" | "vect3d" | "vectd" | "matrix2d" | "matrix3d" | "matrixd" | "quaternd", _) => "f64".into(),
+        ("vect2f" | "vect3f" | "vectf" | "matrix2f" | "matrix3f" | "matrixf" | "quaternf", _)
+        | ("TransformParamF" | "ScaledTransformParamF" | "UnitVecParamF" | "AngleParamF", None) => "f32".into(),
+        ("TransformParam" | "ScaledTransformParam" | "UnitVecParam" | "AngleParam", None) => "f64".into(),
+        (_, None) => registry_lookup(name).and_then(|l| l.scalar_default).unwrap_or_else(|| name.into()),
+        (_, Some(args)) => {
+            // the first argument, whole
+            let mut depth = 0;
+            let end = args.find(|c| {
+                match c {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ => {}
+                }
+                depth < 0 || (depth == 0 && c == ',')
+            });
+            scalar_of(args[..end.unwrap_or(args.len())].trim())
+        }
+    }
+}
+
 /// Names that can never be a registered model type -- filtered out of
 /// suspect-wrapper recording so `Vec<Pose<f32>>` seen before `Pose`'s own
 /// expansion records no noise.
 fn is_never_model_name(name: &str) -> bool {
     matches!(name,
-        "f32" | "f64" | "bool" | "u8" | "u16" | "u32" | "u64" | "usize"
+        "f32" | "f64" | "df32" | "bool" | "u8" | "u16" | "u32" | "u64" | "usize"
         | "i8" | "i16" | "i32" | "i64" | "isize" | "char" | "String" | "str"
         | "vect2f" | "vect2d" | "vect2" | "vect3f" | "vect3d" | "vect3"
         | "matrix2f" | "matrix2d" | "matrix2" | "matrix3f" | "matrix3d" | "matrix3"
@@ -3153,7 +3189,7 @@ fn collect_wrapper_suspects(
             for t in type_args { collect_wrapper_suspects(t, scalar_generic, out); }
         }
         "SelfBlock" | "VarSelfBlock" | "CrossBlock" | "VarCrossBlock" | "BoxedSelfBlock" | "BoxedCrossBlock"
-        | "Param" | "SimpleEulerAngleParam" | "EulerAngleParam" | "MixedEulerAngleParam" | "QuaternionParam"
+        | "Param" | "RecenteredParam" | "SimpleEulerAngleParam" | "EulerAngleParam" | "MixedEulerAngleParam" | "QuaternionParam"
         | "PhantomData" => {}
         _ => {
             // A registered model type's own generics are its scalar

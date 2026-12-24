@@ -328,7 +328,7 @@ their rustdoc for the exact settings.
 | `driver` | `DefaultLambdaDriver` | how lambda moves from one attempt to the next (a [`LambdaDriver`](#damping-schedule-drivers)); `NielsenLambdaDriver` through `with_nielsen()`. Reads `initial_lambda` and `lambda_floor` when the solve starts |
 | `cost_threshold` | `0.0` | stop as soon as the cost is at or below this; `0.0` turns it off. For problems with a known target cost |
 | `gradient_tolerance` | `None` | `Option<T>`. Stop when `max_i \|g_i\| / sqrt(H_ii)` is at or below this. The division by the Hessian diagonal makes the value independent of the parameters' units. The only rule that tests for a stationary point: the cost rules only see the cost stop improving, which also happens while drifting along a gauge freedom. Respects `min_iters` |
-| `parameter_tolerance` | `None` | `Option<T>`. Stop when `\|step\|_2 <= tol * (\|x\|_2 + tol)`: the parameters have stopped moving. Checked on an accepted step, before `advance()` re-centers. Respects `min_iters` |
+| `parameter_tolerance` | `None` | `Option<T>`. Stop when `\|step\|_2 <= tol * (\|x\|_2 + tol)`: the parameters have stopped moving. Checked on an accepted step, before `advance()` re-centers. A rotation, a transform and a [`RecenteredParam`](MODEL.md#recenteredparam) count in `x` by their step, not their value. Respects `min_iters` |
 | `predicted_reduction_tolerance` | `None` | `Option<T>`. Stop when, after an accepted step, the model predicts less than this fraction of the cost as the next gain |
 | `min_diagonal` | `None` | `Option<T>`. Floor under the damping scale: `H[i,i] + lambda * max(H[i,i], min_diagonal)`. Without it a parameter of zero curvature fails the solve with `SolveFailureKind::DegenerateDiagonal`; with it that parameter is damped by `lambda * min_diagonal` and does not move. Such a parameter is unconstrained and its value means nothing, so fix the model first: constrain it, hold it fixed (`Param::fixed`), or leave the entity out. Use the floor only where a residual can switch itself off for an iteration (a `branch` guarding an undefined observation, a saturated robust loss). 1e-6 is a reasonable value. A negative or NaN diagonal still fails the solve |
 | `time_limit` | `None` | `Option<Duration>`, a wall-clock budget for the solve. When it is spent the solve returns the last accepted step (`LmStatus::TimeLimit`), whatever `min_iters` says. Checked before each assembly and each damped attempt, so one factorization can overrun it. `None`: no limit, and the clock is never read |
@@ -1250,7 +1250,9 @@ is in the GPU's wide scalar, chosen with `GpuDevice::with_wide`:
 
 In the wide scalar are an f64 root's values (with df32 they compute in
 48 bits instead of the host's 53), an f32 root's cost with `cost_f64`, a
-`MixedEulerAngleParam`'s reference, the `with_wide` scopes of an f32
+`MixedEulerAngleParam`'s reference, an f32 root's
+[fields in the wide scalar](MODEL.md#fields-in-the-wide-scalar-of-an-f32-model)
+and the residuals that read them, the `with_wide` scopes of an f32
 root's constraint bodies (an f64 root has none: the macro drops them, and
 the wrapped values compute in f64 with the rest of the body), the norms
 the stopping rules read and the refinement's residual.

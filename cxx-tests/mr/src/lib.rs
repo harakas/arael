@@ -8,10 +8,10 @@
 //! names the generic `Cell` at its root's precision: in a `Ref`, in a
 //! cross block and beside a math value spelled with the float. `Part`
 //! holds the built-in components, at the root's precision and at an
-//! explicit f64.
+//! explicit f64. `Far` solves for f64 parameters in the f32 root.
 
 use arael::angle::AngleParam;
-use arael::model::{Component, CrossBlock, Param, SelfBlock};
+use arael::model::{Component, CrossBlock, Param, RecenteredParam, SelfBlock};
 use arael::refs::{self, Ref};
 use arael::transform::{ScaledTransformParam, TransformParam};
 use arael::unitvec::UnitVecParam;
@@ -112,6 +112,22 @@ pub struct Part<T: Float> {
     pub hb: SelfBlock<Part<T>, T>,
 }
 
+/// Parameters and data in f64 in the f32 root, far from the origin.
+#[arael::model]
+#[arael(constraint(hb, {
+    let p = far.frame.rotation_matrix.transpose() * (far.pos - far.frame.translation);
+    let d = far.pos - far.goal;
+    [p.x - far.seen.x, p.y - far.seen.y, p.z - far.seen.z, d.x, d.y, d.z]
+}))]
+#[derive(Default)]
+pub struct Far {
+    pub pos: RecenteredParam<vect3<f64>>,
+    pub frame: TransformParam<f64>,
+    pub goal: vect3<f64>,
+    pub seen: vect3<f32>,
+    pub hb: SelfBlock<Far, f32>,
+}
+
 #[arael::model]
 #[arael(root, f32)]
 #[derive(Default)]
@@ -119,4 +135,5 @@ pub struct Decay {
     pub cells: refs::Vec<Cell<f32>>,
     pub ties: std::vec::Vec<Tie>,
     pub parts: refs::Vec<Part<f32>>,
+    pub fars: refs::Vec<Far>,
 }

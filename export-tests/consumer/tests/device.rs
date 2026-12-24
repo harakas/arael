@@ -5,12 +5,14 @@
 
 use arael::__gpu::Wide;
 use arael::matrix::matrixd;
-use arael::model::{Param, SelfBlock};
+use arael::model::{Param, RecenteredParam, SelfBlock};
 use arael::refs;
 use arael::simple_lm::{LmProblemInternals, RootProblem};
-use arael::vect::vectd;
-use export_consumer::{CalWorld32, CalWorld64};
-use export_models::Cal;
+use arael::quatern::quatern;
+use arael::transform::TransformParam;
+use arael::vect::{vect3, vect3d, vectd};
+use export_consumer::{CalWorld32, CalWorld64, FarWorld};
+use export_models::{Cal, Far};
 
 #[cfg(feature = "gpu-cuda")]
 fn device() -> std::sync::Arc<arael::__gpu::cuda::CudaDevice> {
@@ -69,5 +71,31 @@ fn imported_models_assemble_on_the_device_as_on_the_cpu() {
         let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
         assert!((chk.device_cost - chk.host_cost).abs() <= 1e-5 * chk.host_cost, "f32 {wide:?}: {chk:?}");
         assert!(chk.grad_err < 1e-4 && chk.hess_err < 1e-4, "f32 {wide:?}: {chk:?}");
+    }
+}
+
+/// An imported entity whose fields are f64, in an f32 root.
+#[test]
+fn imported_f64_fields_assemble_on_the_device_as_on_the_cpu() {
+    let mut w = FarWorld { fars: refs::Vec::new() };
+    for k in 0..5 {
+        let goal = vect3d::new(4500000.1 + k as f64, -2200000.7, 1.3);
+        w.fars.push(Far {
+            pos: RecenteredParam::new(goal + vect3d::new(0.15, 0.2, -0.3)),
+            frame: TransformParam::new(goal + vect3d::new(0.9, -0.3, -1.3), quatern::new(0.6, vect3d::new(0.0, 0.8, 0.0))),
+            goal,
+            seen: vect3::new(0.5, -0.25, 1.0),
+            hb: SelfBlock::new(),
+        });
+    }
+    assert_eq!(LmProblemInternals::<f32>::device_unsupported(&w), None);
+    let mut x = Vec::new();
+    w.serialize(&mut x);
+    assert!(x.iter().all(|&v| v == 0.0), "the vector holds steps: {x:?}");
+    let x1 = moved(&x);
+    for wide in [Wide::F64, Wide::Df32] {
+        let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
+        assert!((chk.device_cost - chk.host_cost).abs() <= 1e-5 * chk.host_cost, "{wide:?}: {chk:?}");
+        assert!(chk.grad_err < 1e-4 && chk.hess_err < 1e-4, "{wide:?}: {chk:?}");
     }
 }

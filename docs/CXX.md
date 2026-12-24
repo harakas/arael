@@ -120,7 +120,7 @@ kinds:
 | a collection of plain values: `std::vec::Vec<f32>` | a collection of structs |
 | an integer other than `i32` and `u32`: `usize`, `u8` | `i32` or `u32` |
 | a math type written with its path: `arael::vect::vect3d` | `use arael::vect::vect3d;` and `vect3d` |
-| `MixedEulerAngleParam<f32, df32>` | `MixedEulerAngleParam<f32, f64>` |
+| a field at df32: `RecenteredParam<vect3<df32>>`, `TransformParam<df32>`, `MixedEulerAngleParam<f32, df32>` | f64 |
 
 These fields are left out, and the rest of the struct is exported: a
 `String`, an `Option` of a plain value or of a `Param`, and a field

@@ -40,7 +40,7 @@ Instead of constructing a graph, you build a hierarchical data structure from pl
 - Dense, band and sparse backends in pure Rust; optional Eigen, CHOLMOD and LAPACK backends (CHOLMOD's supernodal module is GPL)
 - Multithreaded assembly and factorization ([docs/SOLVERS.md](docs/SOLVERS.md#threads))
 - Solving on NVIDIA, AMD and Apple silicon GPUs ([docs/SOLVERS.md](docs/SOLVERS.md#solving-on-a-gpu))
-- f32 and f64 models, and mixed precision: an f32 factor refined to f64, wider arithmetic inside an f32 model where it is needed
+- f32 and f64 models, and mixed precision: an f32 factor refined to f64, wider values and arithmetic inside an f32 model where they are needed
 - Fast repeated solves of one problem: the analysis of its structure is kept
 - Rotation, rigid and similarity transform, unit direction and 2D heading parameters, without gimbal lock
 - Typed references between entities, held in collections that keep them valid

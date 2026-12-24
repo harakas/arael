@@ -994,9 +994,10 @@ fn an_euler_scene_assembles_and_solves_on_the_device_as_on_the_cpu() {
 /// the references from their angles again.
 #[test]
 fn an_f32_euler_scene_assembles_and_solves_on_the_device_as_on_the_cpu() {
-    use arael::__gpu::{ReferenceKind, Values, Wide};
+    use arael::__gpu::{DeviceReference, ReferenceKind, Values, Wide};
     use arael::simple_lm::SparseFaer;
-    assert!(ReferenceKind::Euler.scalar(Values::f32(Wide::F64)).is_f32(), "the reference in f32");
+    let reference = DeviceReference { entity: 0, step: 0, kind: ReferenceKind::Euler, wide: false };
+    assert!(reference.scalar(Values::f32(Wide::F64)).is_f32(), "the reference in f32");
     let what = "the f32 Euler scene";
     f32_twin_assembles_and_solves(euler_scene, euler_scene_f32, |gpu| options(gpu, true), what);
     let routes: Vec<Option<GpuDevice>> = std::iter::once(None).chain(f32_devices().into_iter().map(Some)).collect();

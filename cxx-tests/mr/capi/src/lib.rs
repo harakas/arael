@@ -12,7 +12,7 @@ use arael::simple_lm::{
     LmConfig, LmProblem, LmSession, LmStatus, RootProblem, SparseFaer,
     SparseFaerOptions,
 };
-use cxx_mr::{Decay, Tie};
+use cxx_mr::{Decay, Far, Tie};
 type Cell = cxx_mr::Cell<f32>;
 type Mount = cxx_mr::Mount<f32>;
 type Part = cxx_mr::Part<f32>;
@@ -1646,7 +1646,7 @@ pub extern "C" fn decay_gpu_flush() {
 /// The solver ABI revision and model ID. Returns a static C string.
 #[no_mangle]
 pub extern "C" fn decay_arael_abi() -> *const c_char {
-    c"1:57ebc9b68fab4a967cfb1ffef95ca090".as_ptr()
+    c"1:f3689cff014856ea6b5454a22887c0f9".as_ptr()
 }
 
 /// The arael version the shim was built with; `pre` points at a static
@@ -2211,6 +2211,113 @@ pub unsafe extern "C" fn decay_cell_std_dev(
     }
 }
 
+/// Row-major dim x dim marginal covariance (f64) of one `Far`; returns
+/// dim, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_marginal_cov(
+    c: *mut DecayCov,
+    p: *const Far,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.marginal_cov(&*p))) {
+        Ok(Ok(m)) => {
+            let dim = m.nrows();
+            if (dim * dim) as u32 > cap {
+                cov_text(cc, "marginal_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..dim {
+                for c in 0..dim {
+                    *out.add(r * dim + c) = m[(r, c)];
+                }
+            }
+            dim as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+/// Row-major dim x dim conditional covariance (f64) of one `Far`
+/// (all other parameters held fixed); returns dim, or -1 (error) /
+/// -2 (panic) / -3 (no assembly or buffer too small), text via
+/// decay_last_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_conditional_cov(
+    c: *mut DecayCov,
+    p: *const Far,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.conditional_cov(&*p))) {
+        Ok(Ok(m)) => {
+            let dim = m.nrows();
+            if (dim * dim) as u32 > cap {
+                cov_text(cc, "conditional_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..dim {
+                for c in 0..dim {
+                    *out.add(r * dim + c) = m[(r, c)];
+                }
+            }
+            dim as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+/// Per-parameter standard deviations (sqrt of the marginal diagonal)
+/// of one `Far`; returns the count, or -1 (error) / -2 (panic) / -3
+/// (no assembly or buffer too small), text via decay_cov_error.
+/// Works on every CovMode, including TriDiagonal.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_std_dev(
+    c: *mut DecayCov,
+    p: *const Far,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.std_dev(&*p))) {
+        Ok(Ok(sd)) => {
+            if sd.len() as u32 > cap {
+                cov_text(cc, "std_dev: buffer too small");
+                return -3;
+            }
+            for (i, v) in sd.iter().enumerate() {
+                *out.add(i) = *v;
+            }
+            sd.len() as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
 /// Row-major dim x dim marginal covariance (f64) of one `Part`; returns
 /// dim, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
 #[no_mangle]
@@ -2356,11 +2463,159 @@ pub unsafe extern "C" fn decay_cell_cell_cross_cov(
 }
 
 /// Row-major pa x pb cross-covariance (f64) between a `Cell` and a
+/// `Far`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_cell_far_cross_cov(
+    c: *mut DecayCov,
+    a: *const Cell,
+    b: *const Far,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Cell` and a
 /// `Part`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
 #[no_mangle]
 pub unsafe extern "C" fn decay_cell_part_cross_cov(
     c: *mut DecayCov,
     a: *const Cell,
+    b: *const Part,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Far` and a
+/// `Cell`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_cell_cross_cov(
+    c: *mut DecayCov,
+    a: *const Far,
+    b: *const Cell,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Far` and a
+/// `Far`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_far_cross_cov(
+    c: *mut DecayCov,
+    a: *const Far,
+    b: *const Far,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Far` and a
+/// `Part`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_part_cross_cov(
+    c: *mut DecayCov,
+    a: *const Far,
     b: *const Part,
     out: *mut f64,
     cap: u32,
@@ -2399,6 +2654,43 @@ pub unsafe extern "C" fn decay_part_cell_cross_cov(
     c: *mut DecayCov,
     a: *const Part,
     b: *const Cell,
+    out: *mut f64,
+    cap: u32,
+) -> i32 {
+    let cc = &mut *c;
+    match catch_unwind(AssertUnwindSafe(|| cc.cov.cross_cov(&*a, &*b))) {
+        Ok(Ok(m)) => {
+            let (rows, cols) = (m.nrows(), m.ncols());
+            if (rows * cols) as u32 > cap {
+                cov_text(cc, "cross_cov: buffer too small");
+                return -3;
+            }
+            for r in 0..rows {
+                for c in 0..cols {
+                    *out.add(r * cols + c) = m[(r, c)];
+                }
+            }
+            rows as i32
+        }
+        Ok(Err(e)) => {
+            cov_text(cc, &format!("{}", e));
+            -1
+        }
+        Err(p2) => {
+            let msg = panic_text(p2);
+            cov_text(cc, &msg);
+            -2
+        }
+    }
+}
+
+/// Row-major pa x pb cross-covariance (f64) between a `Part` and a
+/// `Far`; returns the row count, or -1 (error) / -2 (panic) / -3 (buffer too small), text via decay_cov_error.
+#[no_mangle]
+pub unsafe extern "C" fn decay_part_far_cross_cov(
+    c: *mut DecayCov,
+    a: *const Part,
+    b: *const Far,
     out: *mut f64,
     cap: u32,
 ) -> i32 {
@@ -3725,6 +4017,370 @@ pub unsafe extern "C" fn decay_parts_get_refs_n(
     true
 }
 #[no_mangle]
+pub unsafe extern "C" fn decay_fars_len(p: *const DecayHandle) -> u32 {
+    (*p).model.fars.len() as u32
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_reserve(p: *mut DecayHandle, additional: u32) {
+    (*p).model.fars.reserve(additional as usize);
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_push(p: *mut DecayHandle) -> *mut Far {
+    let m = &mut (*p).model.fars;
+    let r = m.push(Default::default());
+    &mut m[r] as *mut Far
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_at(p: *mut DecayHandle, i: u32) -> *mut Far {
+    let m = &mut (*p).model.fars;
+    &mut m[i as usize] as *mut Far
+}
+/// Drops the last element; false when already empty.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_pop(p: *mut DecayHandle) -> bool {
+    (*p).model.fars.pop().is_some()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_clear(p: *mut DecayHandle) {
+    (*p).model.fars.clear();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_truncate(p: *mut DecayHandle, len: u32) {
+    (*p).model.fars.truncate(len as usize);
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_ref_at(p: *const DecayHandle, i: u32) -> u32 {
+    (*p).model.fars.ref_at(i as usize).to_raw()
+}
+/// Ref of the first/last element, or u32::MAX when empty.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_first_ref(p: *const DecayHandle) -> u32 {
+    match (*p).model.fars.first_ref() {
+        Some(r) => r.to_raw(),
+        None => u32::MAX,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_last_ref(p: *const DecayHandle) -> u32 {
+    match (*p).model.fars.last_ref() {
+        Some(r) => r.to_raw(),
+        None => u32::MAX,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get(p: *mut DecayHandle, r: u32) -> *mut Far {
+    let m = &mut (*p).model.fars;
+    &mut m[arael::refs::Ref::from_raw(r)] as *mut Far
+}
+/// True while `r` addresses a live element of this collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_contains(p: *const DecayHandle, r: u32) -> bool {
+    (*p).model.fars.contains_ref(arael::refs::Ref::from_raw(r))
+}
+/// Like get, but null for a stale or foreign ref instead of a panic.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_try_get(p: *mut DecayHandle, r: u32) -> *mut Far {
+    let m = &mut (*p).model.fars;
+    match m.get_mut(arael::refs::Ref::from_raw(r)) {
+        Some(e) => e as *mut Far,
+        None => std::ptr::null_mut(),
+    }
+}
+/// Appends `n` elements built from `n` slot records of 20 u64 each (mask
+/// word(s), then one slot per leaf), or `n` defaults when `slots` is null.
+/// Returns the first new element's key: its packed ref on a refs::Vec,
+/// its index on a std::vec::Vec.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_push_n(p: *mut DecayHandle, slots: *const u64, n: u32) -> u32 {
+    let m = &mut (*p).model.fars;
+    let first = m.len();
+    m.reserve(n as usize);
+    for i in 0..n as usize {
+        let mut e: Far = Default::default();
+        if !slots.is_null() {
+            assign_slots_far(&mut e, slots.add(i * 20));
+        }
+        m.push(e);
+    }
+    if n == 0 { u32::MAX } else { m.ref_at(first).to_raw() }
+}
+/// Sets `pos` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_pos_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].pos.value = std::mem::transmute::<[f64; 3], CVec3F64>(std::ptr::read_unaligned(src as *const [f64; 3])).into();
+    }
+    true
+}
+/// Reads `pos` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_pos_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CVec3F64 = m[start + i].pos.value.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 3], std::mem::transmute::<CVec3F64, [f64; 3]>(mv));
+    }
+    true
+}
+/// Sets `pos_optimize` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_pos_optimize_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].pos.optimize = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `pos_optimize` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_pos_optimize_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].pos.optimize as u8);
+    }
+    true
+}
+/// Sets `frame_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_frame_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].frame.translation = std::mem::transmute::<[f64; 3], CVec3F64>(std::ptr::read_unaligned(src as *const [f64; 3])).into();
+    }
+    true
+}
+/// Reads `frame_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_frame_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CVec3F64 = m[start + i].frame.translation.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 3], std::mem::transmute::<CVec3F64, [f64; 3]>(mv));
+    }
+    true
+}
+/// Sets `frame_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_frame_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].frame.rotation = std::mem::transmute::<[f64; 4], CQuatF64>(std::ptr::read_unaligned(src as *const [f64; 4])).into();
+    }
+    true
+}
+/// Reads `frame_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_frame_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CQuatF64 = m[start + i].frame.rotation.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 4], std::mem::transmute::<CQuatF64, [f64; 4]>(mv));
+    }
+    true
+}
+/// Sets `frame_optimize_translation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_frame_optimize_translation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].frame.optimize_translation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `frame_optimize_translation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_frame_optimize_translation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].frame.optimize_translation as u8);
+    }
+    true
+}
+/// Sets `frame_optimize_rotation` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_frame_optimize_rotation_n(
+    p: *mut DecayHandle, start: u32, v: *const u8, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const u8;
+        m[start + i].frame.optimize_rotation = std::ptr::read_unaligned(src) != 0;
+    }
+    true
+}
+/// Reads `frame_optimize_rotation` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_frame_optimize_rotation_n(
+    p: *const DecayHandle, start: u32, out: *mut u8, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut u8;
+        std::ptr::write_unaligned(dst, m[start + i].frame.optimize_rotation as u8);
+    }
+    true
+}
+/// Sets `goal` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_goal_n(
+    p: *mut DecayHandle, start: u32, v: *const f64, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f64;
+        m[start + i].goal = std::mem::transmute::<[f64; 3], CVec3F64>(std::ptr::read_unaligned(src as *const [f64; 3])).into();
+    }
+    true
+}
+/// Reads `goal` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_goal_n(
+    p: *const DecayHandle, start: u32, out: *mut f64, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f64;
+        let mv: CVec3F64 = m[start + i].goal.into();
+        std::ptr::write_unaligned(dst as *mut [f64; 3], std::mem::transmute::<CVec3F64, [f64; 3]>(mv));
+    }
+    true
+}
+/// Sets `seen` on elements `start..start + n` from values `stride` bytes
+/// apart (0 broadcasts one value); false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_set_seen_n(
+    p: *mut DecayHandle, start: u32, v: *const f32, n: u32, stride: i64) -> bool {
+    let m = &mut (*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let src = (v as *const u8).offset((i as i64 * stride) as isize) as *const f32;
+        m[start + i].seen = std::mem::transmute::<[f32; 3], CVec3F32>(std::ptr::read_unaligned(src as *const [f32; 3])).into();
+    }
+    true
+}
+/// Reads `seen` of elements `start..start + n` into slots `stride` bytes
+/// apart; false when the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_seen_n(
+    p: *const DecayHandle, start: u32, out: *mut f32, n: u32, stride: i64) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        let dst = (out as *mut u8).offset((i as i64 * stride) as isize) as *mut f32;
+        let mv: CVec3F32 = m[start + i].seen.into();
+        std::ptr::write_unaligned(dst as *mut [f32; 3], std::mem::transmute::<CVec3F32, [f32; 3]>(mv));
+    }
+    true
+}
+/// Packed refs of elements `start..start + n`, in index order; false when
+/// the range exceeds the collection.
+#[no_mangle]
+pub unsafe extern "C" fn decay_fars_get_refs_n(
+    p: *const DecayHandle, start: u32, out: *mut u32, n: u32) -> bool {
+    let m = &(*p).model.fars;
+    let (start, n) = (start as usize, n as usize);
+    if start + n > m.len() {
+        return false;
+    }
+    for i in 0..n {
+        *out.add(i) = m.ref_at(start + i).to_raw();
+    }
+    true
+}
+#[no_mangle]
 pub unsafe extern "C" fn decay_cell_v(p: *const Cell) -> f32 {
     (*p).v.value
 }
@@ -3755,6 +4411,70 @@ pub unsafe extern "C" fn decay_cell_w(p: *const Cell) -> f32 {
 #[no_mangle]
 pub unsafe extern "C" fn decay_cell_set_w(p: *mut Cell, v: f32) {
     (*p).w = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_pos(p: *const Far) -> CVec3F64 {
+    (*p).pos.value.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_set_pos(p: *mut Far, v: CVec3F64) {
+    (*p).pos.value = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_pos_optimize(p: *const Far) -> bool {
+    (*p).pos.optimize
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_pos_set_optimize(p: *mut Far, v: bool) {
+    (*p).pos.optimize = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_translation(p: *const Far) -> CVec3F64 {
+    (*p).frame.translation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_set_translation(p: *mut Far, v: CVec3F64) {
+    (*p).frame.translation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_rotation(p: *const Far) -> CQuatF64 {
+    (*p).frame.rotation.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_set_rotation(p: *mut Far, v: CQuatF64) {
+    (*p).frame.rotation = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_optimize_translation(p: *const Far) -> bool {
+    (*p).frame.optimize_translation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_set_optimize_translation(p: *mut Far, v: bool) {
+    (*p).frame.optimize_translation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_optimize_rotation(p: *const Far) -> bool {
+    (*p).frame.optimize_rotation
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_frame_set_optimize_rotation(p: *mut Far, v: bool) {
+    (*p).frame.optimize_rotation = v;
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_goal(p: *const Far) -> CVec3F64 {
+    (*p).goal.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_set_goal(p: *mut Far, v: CVec3F64) {
+    (*p).goal = v.into();
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_seen(p: *const Far) -> CVec3F32 {
+    (*p).seen.into()
+}
+#[no_mangle]
+pub unsafe extern "C" fn decay_far_set_seen(p: *mut Far, v: CVec3F32) {
+    (*p).seen = v.into();
 }
 #[no_mangle]
 pub unsafe extern "C" fn decay_mount_at_translation(p: *const Mount) -> CVec3F32 {
@@ -4053,6 +4773,36 @@ unsafe fn assign_slots_cell(e: &mut Cell, s: *const u64) {
     }
     if *s.add(0) & (1u64 << 3) != 0 {
         e.w = f64::from_bits(*s.add(4)) as f32;
+    }
+}
+
+/// Assigns a slot record's masked leaves onto a `Far`: 1 mask
+/// word(s), then 19 slot(s), one per leaf in field order.
+#[allow(dead_code)]
+unsafe fn assign_slots_far(e: &mut Far, s: *const u64) {
+    if *s.add(0) & (1u64 << 0) != 0 {
+        e.pos.value = std::mem::transmute::<[f64; 3], CVec3F64>([f64::from_bits(*s.add(1)), f64::from_bits(*s.add(2)), f64::from_bits(*s.add(3))]).into();
+    }
+    if *s.add(0) & (1u64 << 1) != 0 {
+        e.pos.optimize = *s.add(4) != 0;
+    }
+    if *s.add(0) & (1u64 << 2) != 0 {
+        e.frame.translation = std::mem::transmute::<[f64; 3], CVec3F64>([f64::from_bits(*s.add(5)), f64::from_bits(*s.add(6)), f64::from_bits(*s.add(7))]).into();
+    }
+    if *s.add(0) & (1u64 << 3) != 0 {
+        e.frame.rotation = std::mem::transmute::<[f64; 4], CQuatF64>([f64::from_bits(*s.add(8)), f64::from_bits(*s.add(9)), f64::from_bits(*s.add(10)), f64::from_bits(*s.add(11))]).into();
+    }
+    if *s.add(0) & (1u64 << 4) != 0 {
+        e.frame.optimize_translation = *s.add(12) != 0;
+    }
+    if *s.add(0) & (1u64 << 5) != 0 {
+        e.frame.optimize_rotation = *s.add(13) != 0;
+    }
+    if *s.add(0) & (1u64 << 6) != 0 {
+        e.goal = std::mem::transmute::<[f64; 3], CVec3F64>([f64::from_bits(*s.add(14)), f64::from_bits(*s.add(15)), f64::from_bits(*s.add(16))]).into();
+    }
+    if *s.add(0) & (1u64 << 7) != 0 {
+        e.seen = std::mem::transmute::<[f32; 3], CVec3F32>([f64::from_bits(*s.add(17)) as f32, f64::from_bits(*s.add(18)) as f32, f64::from_bits(*s.add(19)) as f32]).into();
     }
 }
 

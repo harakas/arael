@@ -272,7 +272,7 @@ where
         }
     }
 
-    fn set_references(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference>) {
+    fn set_references<'r>(&mut self, refs: &mut dyn FnMut(u32) -> Option<crate::model::Reference<'r>>) {
         if self.d.index() != u32::MAX && let Some(r) = refs(self.d.index()) {
             self.ref_q = r.quaternion();
             self.refresh();

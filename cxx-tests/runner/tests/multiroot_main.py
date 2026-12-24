@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "mr", "python"))
 
 from cxx_mr import decay, line  # noqa: E402
-from cxx_mr.arael.math import quaternf, vect2f, vect3f  # noqa: E402
+from cxx_mr.arael.math import quaternd, quaternf, vect2f, vect3d, vect3f  # noqa: E402
 
 
 def p(n, v):
@@ -63,6 +63,12 @@ parts.set_fine_translation([(1.0 / 3.0, 0.1, 1e-12), (2.0 / 3.0, 0.2, 2e-12)])
 parts.set_scaled_scale([1.25, 1.5])
 p("part_columns_set", 1.0)
 p("part_from", parts[1].pose_translation.y)
+# f64 parameters and data in the f32 root, 4500 km from the origin.
+far = dc_model.fars.push(
+    pos=(4500000.25, -2200000.5, 1.0), goal=(4500000.1, -2200000.7, 1.3),
+    seen=(0.5, -0.25, 1.0), frame_translation=(4500001.0, -2200001.0, 0.0),
+    frame_optimize_rotation=False)
+far.frame_rotation = quaternd(0.6, vect3d(0.0, 0.8, 0.0))
 
 dc = decay.LmConfig()
 dc.max_iters = 30
@@ -95,3 +101,9 @@ for i in range(2):
             ("fine_x", part.fine_translation.x),
             ("fine_z", fines[3 * i + 2])]:
         p("part%d_%s" % (i, name), value)
+p("far_pos_x", far.pos.x)
+p("far_pos_y", far.pos.y)
+p("far_pos_z", far.pos.z)
+p("far_frame_x", far.frame_translation.x)
+p("far_frame_y", far.frame.translation.y)
+p("far_frame_z", far.frame_translation.z)
