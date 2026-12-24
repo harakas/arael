@@ -21,24 +21,24 @@
 # minima over the rounds. Rows: arael first, then the rest by full-iter
 # ascending.
 PANELS = [
-    # Desktop panels: 2026-11-29, 32 rounds.
+    # Desktop panels: 2026-12-23, 32 rounds.
     ("60 poses, 1,080 params -- Apple M4 Pro", 1, (18.0, 6.0), [
-        ("arael (f32)", 1.41, 1.74, "arael"),
-        ("arael (f64)", 1.81, 2.13, "arael"),
-        ("g2o (LM)", 3.65, 7.35, "other"),
-        ("Ceres (LM)", 5.52, 11.46, "other"),
-        ("SymForce (f64)", 5.94, 15.49, "other"),
-        ("factrs (LM)", 8.90, 14.16, "other"),
-        ("GTSAM (LM)", 9.79, 11.61, "other"),
+        ("arael (f32)", 1.41, 1.69, "arael"),
+        ("arael (f64)", 1.80, 2.09, "arael"),
+        ("g2o (LM)", 3.66, 7.30, "other"),
+        ("Ceres (LM)", 5.49, 11.39, "other"),
+        ("SymForce (f64)", 5.91, 15.42, "other"),
+        ("factrs (LM)", 9.01, 15.08, "other"),
+        ("GTSAM (LM)", 9.72, 11.50, "other"),
     ]),
     ("300 poses, 5,400 params -- Apple M4 Pro", 1, (250.0, 50.0), [
-        ("arael (f32)", 25.95, 29.41, "arael"),
-        ("arael (f64)", 39.20, 42.87, "arael"),
-        ("g2o (LM)", 63.40, 114.98, "other"),
-        ("Ceres (LM)", 86.66, 167.12, "other"),
-        ("factrs (LM)", 129.72, 182.91, "other"),
-        ("SymForce (f64)", 131.63, 235.58, "other"),
-        ("GTSAM (LM)", 158.45, 168.30, "other"),
+        ("arael (f32)", 25.98, 29.14, "arael"),
+        ("arael (f64)", 39.16, 42.57, "arael"),
+        ("g2o (LM)", 63.28, 114.66, "other"),
+        ("Ceres (LM)", 86.87, 167.52, "other"),
+        ("factrs (LM)", 130.59, 184.64, "other"),
+        ("SymForce (f64)", 131.51, 234.45, "other"),
+        ("GTSAM (LM)", 159.91, 168.84, "other"),
     ]),
     # Pi 5 panel: 2026-12-01, 16 rounds.
     ("60 poses, 1,080 params -- Raspberry Pi 5", 1, (64.0, 16.0), [
