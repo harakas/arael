@@ -104,7 +104,7 @@ routes reach the same optimum by construction, so the rows compare linear solver
 directly; the CG routes stop when their tolerance says so, which is why they can
 land on a slightly different cost.
 
-## Results (2026-12-01, Apple M4 Pro, single core enforced by the harness; 32 interleaved rounds at Ladybug-49, 8 at 138, 4 at 372)
+## Results (2026-12-24, Apple M4 Pro, single core enforced by the harness; 32 interleaved rounds at Ladybug-49, 8 at 138, 4 at 372)
 
 full-norm is relative to `arael LM f64 schur`, the route arael's policy picks
 here. A run also prints two columns of its own, not in the tables below:
@@ -118,59 +118,59 @@ here. A run also prints two columns of its own, not in the tables below:
 
 | system                           | total ms |   iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB |  final cost |
 |----------------------------------|---------:|--------:|--------:|----------:|----:|----------:|------------:|--------:|------------:|
-| arael LM f64 sparse              |   307.56 |  21(21) |   14.65 |     14.24 | 0.1 |     1.473 |       30.14 |    37.9 |  26689.2948 |
-| arael LM f32 sparse              |   249.65 |  19(22) |   11.35 |     11.29 | 0.1 |     1.168 |       24.81 |    25.7 |  26690.4550 |
-| arael LM f64 schur               |   203.36 |  21(21) |    9.68 |      9.67 | 0.1 |     1.000 |       11.91 |    30.0 |  26689.2948 |
-| arael LM f32 schur               |   167.54 |  19(22) |    7.62 |      7.95 | 0.2 |     0.822 |       10.06 |    20.4 |  26690.4848 |
-| arael LM f64 schur-cg\*          |   214.62 |  22(22) |    9.76 |         - |   - |         - |       11.34 |    28.2 |  26689.2782 |
-| arael LM f32 schur-cg\*          |   164.20 |  20(20) |    8.21 |         - |   - |         - |        9.78 |    19.3 |  26689.6917 |
-| arael LM f64 schur-cg-implicit\* |   517.89 |  22(22) |   23.54 |         - |   - |         - |       14.99 |    27.5 |  26689.2782 |
-| arael LM f32 schur-cg-implicit\* |   426.39 |  21(21) |   20.30 |         - |   - |         - |       13.41 |    19.0 |  26689.4931 |
-| ceres dense_schur                |   454.04 |  22(22) |   20.64 |     20.41 | 0.4 |     2.112 |       44.44 |    38.5 |  26689.7174 |
-| ceres sparse_schur               |   469.08 |  22(22) |   21.32 |     20.65 | 0.3 |     2.137 |       51.62 |    41.7 |  26689.7174 |
-| ceres iterative_schur\*          |   679.86 |  24(24) |   28.33 |         - |   - |         - |       36.88 |    37.0 |  26689.5841 |
-| g2o LM (schur)                   |  1010.72 |  42(58) |   17.43 |     20.65 | 0.2 |     2.136 |       35.54 |    45.4 |  26714.5561 |
-| g2o LM (pcg)\*                   |  1364.23 |  46(70) |   19.49 |         - |   - |         - |       34.05 |    40.3 |  26735.3208 |
+| arael LM f64 sparse              |   299.51 |  21(21) |   14.26 |     13.93 | 0.2 |     1.449 |       28.95 |    38.0 |  26689.2948 |
+| arael LM f32 sparse              |   243.49 |  19(22) |   11.07 |     11.21 | 0.1 |     1.166 |       24.46 |    25.5 |  26690.4550 |
+| arael LM f64 schur               |   198.75 |  21(21) |    9.46 |      9.61 | 0.2 |     1.000 |       11.55 |    30.0 |  26689.2948 |
+| arael LM f32 schur               |   164.03 |  19(22) |    7.46 |      7.89 | 0.2 |     0.820 |        9.75 |    20.8 |  26690.4848 |
+| arael LM f64 schur-cg\*          |   213.83 |  22(22) |    9.72 |         - |   - |         - |       10.99 |    28.1 |  26689.2782 |
+| arael LM f32 schur-cg\*          |   162.09 |  20(20) |    8.10 |         - |   - |         - |        9.48 |    19.8 |  26689.6917 |
+| arael LM f64 schur-cg-implicit\* |   488.39 |  22(22) |   22.20 |         - |   - |         - |       14.25 |    27.5 |  26689.2782 |
+| arael LM f32 schur-cg-implicit\* |   403.67 |  21(21) |   19.22 |         - |   - |         - |       12.79 |    19.3 |  26689.4931 |
+| ceres dense_schur                |   450.99 |  22(22) |   20.50 |     20.51 | 0.3 |     2.133 |       40.26 |    38.4 |  26689.7174 |
+| ceres sparse_schur               |   487.12 |  22(22) |   22.14 |     21.49 | 0.2 |     2.235 |       51.91 |    41.6 |  26689.7174 |
+| ceres iterative_schur\*          |   668.06 |  24(24) |   27.84 |         - |   - |         - |       40.43 |    36.9 |  26689.5841 |
+| g2o LM (schur)                   |   991.87 |  42(58) |   17.10 |     20.41 | 0.3 |     2.123 |       34.91 |    45.3 |  26714.5561 |
+| g2o LM (pcg)\*                   |  1350.39 |  46(70) |   19.29 |         - |   - |         - |       33.20 |    40.2 |  26735.3208 |
 
 ### Ladybug-138 (60876 parameters)
 
 | system                           | total ms |   iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB |  final cost |
 |----------------------------------|---------:|--------:|--------:|----------:|----:|----------:|------------:|--------:|------------:|
-| arael LM f64 sparse              |  1233.24 |  21(24) |   51.39 |     50.77 | 0.2 |     1.408 |       97.26 |    99.3 | 119055.9244 |
-| arael LM f32 sparse              |   928.19 |  21(24) |   38.67 |     38.13 | 0.4 |     1.057 |       77.49 |    63.2 | 119055.0409 |
-| arael LM f64 schur               |   838.58 |  21(24) |   34.94 |     36.07 | 0.2 |     1.000 |       42.46 |    79.3 | 119055.9244 |
-| arael LM f32 schur               |   634.54 |  21(24) |   26.44 |     27.19 | 0.4 |     0.754 |       33.54 |    50.3 | 119054.5486 |
-| arael LM f64 schur-cg\*          |   797.88 |  21(25) |   31.92 |         - |   - |         - |       35.39 |    69.7 | 118752.9345 |
-| arael LM f32 schur-cg\*          |   646.14 |  21(25) |   25.85 |         - |   - |         - |       29.61 |    46.0 | 118751.5625 |
-| arael LM f64 schur-cg-implicit\* |  1725.32 |  21(25) |   69.01 |         - |   - |         - |       39.58 |    66.3 | 118752.9337 |
-| arael LM f32 schur-cg-implicit\* |  1583.06 |  23(27) |   58.63 |         - |   - |         - |       35.29 |    44.4 | 118751.8192 |
-| ceres dense_schur                |  1853.48 |  23(24) |   77.23 |     77.28 | 0.1 |     2.143 |      142.43 |    98.1 | 119056.6359 |
-| ceres sparse_schur               |  1716.15 |  23(24) |   71.51 |     70.69 | 0.6 |     1.960 |      171.66 |   105.7 | 119056.6359 |
-| ceres iterative_schur\*          |  2503.90 |  23(27) |   92.74 |         - |   - |         - |      115.74 |    85.3 | 118753.5023 |
-| g2o LM (schur)                   |  3522.91 |  40(59) |   59.71 |     70.20 | 0.2 |     1.946 |      125.24 |   120.6 | 118904.3429 |
-| g2o LM (pcg)\*                   | 10051.19 | 64(104) |   96.65 |         - |   - |         - |      113.50 |    97.9 | 118835.8811 |
+| arael LM f64 sparse              |  1224.83 |  21(24) |   51.03 |     50.58 | 0.3 |     1.413 |       95.88 |    99.4 | 119055.9244 |
+| arael LM f32 sparse              |   917.07 |  21(24) |   38.21 |     37.89 | 0.3 |     1.059 |       76.33 |    62.3 | 119055.0409 |
+| arael LM f64 schur               |   826.34 |  21(24) |   34.43 |     35.79 | 0.2 |     1.000 |       41.40 |    79.3 | 119055.9244 |
+| arael LM f32 schur               |   619.87 |  21(24) |   25.83 |     26.74 | 0.3 |     0.747 |       32.41 |    50.3 | 119054.5486 |
+| arael LM f64 schur-cg\*          |   776.32 |  21(25) |   31.05 |         - |   - |         - |       34.61 |    69.8 | 118752.9363 |
+| arael LM f32 schur-cg\*          |   634.38 |  21(25) |   25.38 |         - |   - |         - |       28.69 |    46.2 | 118751.5625 |
+| arael LM f64 schur-cg-implicit\* |  1592.97 |  21(25) |   63.72 |         - |   - |         - |       37.27 |    66.4 | 118752.9332 |
+| arael LM f32 schur-cg-implicit\* |  1518.41 |  23(27) |   56.24 |         - |   - |         - |       34.11 |    44.5 | 118751.8192 |
+| ceres dense_schur                |  1851.16 |  23(24) |   77.13 |     78.27 | 0.4 |     2.187 |      141.84 |    98.0 | 119056.6359 |
+| ceres sparse_schur               |  1676.51 |  23(24) |   69.85 |     70.41 | 0.4 |     1.967 |      169.85 |   105.6 | 119056.6359 |
+| ceres iterative_schur\*          |  2472.15 |  23(27) |   91.56 |         - |   - |         - |      112.99 |    85.2 | 118753.5023 |
+| g2o LM (schur)                   |  3484.67 |  40(59) |   59.06 |     69.90 | 0.2 |     1.953 |      123.26 |   120.5 | 118904.3429 |
+| g2o LM (pcg)\*                   |  9948.70 | 64(104) |   95.66 |         - |   - |         - |      111.86 |    97.8 | 118835.8811 |
 
 ### Ladybug-372 (145617 parameters)
 
 | system                           | total ms |   iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB |  final cost |
 |----------------------------------|---------:|--------:|--------:|----------:|----:|----------:|------------:|--------:|------------:|
-| arael LM f64 sparse              |  3958.57 |  10(19) |  208.35 |    212.20 | 0.4 |     1.133 |      328.90 |   266.2 | 225431.3936 |
-| arael LM f32 sparse              |  2486.10 |  10(18) |  138.12 |    141.60 | 0.2 |     0.756 |      247.23 |   154.1 | 225431.6925 |
-| arael LM f64 schur               |  3433.77 |  10(19) |  180.72 |    187.29 | 0.3 |     1.000 |      221.41 |   235.3 | 225431.3936 |
-| arael LM f32 schur               |  2029.83 |  10(18) |  112.77 |    119.46 | 0.5 |     0.638 |      143.84 |   137.3 | 225431.6906 |
-| arael LM f64 schur-cg\*          |  1485.69 |   9(16) |   92.86 |         - |   - |         - |      100.58 |   171.8 | 225347.2179 |
-| arael LM f32 schur-cg\*          |  1232.18 |  11(18) |   68.45 |         - |   - |         - |       77.45 |   110.6 | 225349.2734 |
-| arael LM f64 schur-cg-implicit\* |  2517.87 |   9(16) |  157.37 |         - |   - |         - |       98.46 |   154.8 | 225347.2179 |
-| arael LM f32 schur-cg-implicit\* |  1816.51 |   8(14) |  129.75 |         - |   - |         - |       83.36 |   102.1 | 225364.3398 |
-| ceres dense_schur                |  7444.54 |  10(17) |  437.91 |    461.56 | 0.6 |     2.464 |      662.60 |   285.6 | 225447.1709 |
-| ceres sparse_schur               |  4249.41 |  10(17) |  249.97 |    263.71 | 0.7 |     1.408 |      563.61 |   287.1 | 225447.1709 |
-| ceres iterative_schur\*          |  2290.14 |  13(17) |  134.71 |         - |   - |         - |      314.46 |   192.0 | 225696.1695 |
-| g2o LM (schur)                   |  9097.61 |  28(35) |  259.93 |    276.26 | 0.9 |     1.475 |      429.13 |   358.0 | 226586.4232 |
-| g2o LM (pcg)\*                   |  7867.60 |  28(35) |  224.79 |         - |   - |         - |      286.10 |   236.5 | 226586.6244 |
+| arael LM f64 sparse              |  3891.73 |  10(19) |  204.83 |    209.94 | 0.3 |     1.133 |      319.98 |   266.3 | 225431.3936 |
+| arael LM f32 sparse              |  2457.19 |  10(18) |  136.51 |    139.97 | 0.7 |     0.756 |      243.89 |   157.0 | 225431.6925 |
+| arael LM f64 schur               |  3360.40 |  10(19) |  176.86 |    185.21 | 0.7 |     1.000 |      221.68 |   234.4 | 225431.3936 |
+| arael LM f32 schur               |  1992.90 |  10(18) |  110.72 |    118.13 | 0.4 |     0.638 |      143.71 |   137.3 | 225431.6906 |
+| arael LM f64 schur-cg\*          |  1452.88 |   9(16) |   90.80 |         - |   - |         - |       98.65 |   172.0 | 225347.2179 |
+| arael LM f32 schur-cg\*          |  1227.49 |  11(18) |   68.19 |         - |   - |         - |       82.19 |   110.7 | 225349.2734 |
+| arael LM f64 schur-cg-implicit\* |  2380.60 |   9(16) |  148.79 |         - |   - |         - |       93.35 |   154.9 | 225347.2179 |
+| arael LM f32 schur-cg-implicit\* |  1741.89 |   8(14) |  124.42 |         - |   - |         - |       82.54 |   102.3 | 225364.3398 |
+| ceres dense_schur                |  7278.03 |  10(17) |  428.12 |    454.00 | 1.0 |     2.451 |      654.03 |   285.4 | 225447.1709 |
+| ceres sparse_schur               |  4247.01 |  10(17) |  249.82 |    266.30 | 1.4 |     1.438 |      567.73 |   287.4 | 225447.1709 |
+| ceres iterative_schur\*          |  2249.41 |  13(17) |  132.32 |         - |   - |         - |      312.29 |   192.1 | 225696.1695 |
+| g2o LM (schur)                   |  9068.76 |  28(35) |  259.11 |    275.84 | 1.3 |     1.489 |      426.40 |   357.9 | 226586.4232 |
+| g2o LM (pcg)\*                   |  7848.49 |  28(35) |  224.24 |         - |   - |         - |      283.89 |   236.4 | 226586.6244 |
 
 All thirteen rows validate on all three datasets.
 
-### Ladybug-1723-clean (485k parameters, exploratory: `BAL_ONLY=1723-clean`, measured 2026-12-05, one round)
+### Ladybug-1723-clean (485k parameters, exploratory: `BAL_ONLY=1723-clean`, measured 2026-12-25, one round)
 
 The raw Ladybug-1723 carries observations no solver can use: 199 points behind
 the camera and fourteen on the optical centre (`pc.z` down to 3.65e-9), where
@@ -190,18 +190,18 @@ different, arbitrary stopping point. One round, so the table has no `+-%`.
 
 | system                           |  total ms |    iters | ms/iter | full-iter | full-norm | 1st-iter ms | peak MB |  final cost |
 |----------------------------------|----------:|---------:|--------:|----------:|----------:|------------:|--------:|------------:|
-| arael LM f64 sparse              |  71479.85 |   18(27) | 2647.40 |   2653.78 |     1.488 |     3046.24 |  1166.7 | 771218.8250 |
-| arael LM f32 sparse              |  50110.65 |   26(33) | 1518.50 |   1511.88 |     0.848 |     1873.83 |   670.6 | 768701.0744 |
-| arael LM f64 schur               |  48292.56 |   18(27) | 1788.61 |   1783.25 |     1.000 |     1918.30 |   903.6 | 771218.8250 |
-| arael LM f32 schur               |  34905.78 |   27(34) | 1026.64 |   1028.68 |     0.577 |     1122.56 |   517.1 | 768690.0716 |
-| arael LM f64 schur-cg\*          |   8584.14 |   23(32) |  268.25 |         - |         - |      363.09 |   584.9 | 765600.3130 |
-| arael LM f32 schur-cg\*          |   5953.83 |   20(29) |  205.30 |         - |         - |      284.66 |   370.0 | 768649.3990 |
-| arael LM f64 schur-cg-implicit\* |   6809.68 |   23(32) |  212.80 |         - |         - |      308.23 |   510.9 | 765600.3130 |
-| arael LM f32 schur-cg-implicit\* |   4724.07 |   17(25) |  188.96 |         - |         - |      266.18 |   333.0 | 768689.8098 |
-| ceres sparse_schur               |  77007.86 |   18(26) | 2961.84 |   2968.86 |     1.665 |     4297.72 |  1244.0 | 765439.5587 |
-| ceres iterative_schur\*          |  10086.78 |   19(25) |  403.47 |         - |         - |     1216.93 |   618.9 | 769150.2812 |
-| g2o LM (schur)                   | 364129.49 |  92(142) | 2564.29 |   2403.70 |     1.348 |     3108.95 |  1539.7 | 779611.7031 |
-| g2o LM (pcg)\*                   | 170497.30 | 100(158) | 1079.10 |         - |         - |     1022.38 |   789.8 | 771546.7358 |
+| arael LM f64 sparse              |  71785.41 |   18(27) | 2658.72 |   2634.60 |     1.475 |     3056.60 |  1137.3 | 771218.8250 |
+| arael LM f32 sparse              |  50068.14 |   26(33) | 1517.22 |   1505.22 |     0.843 |     1869.74 |   654.2 | 768701.0744 |
+| arael LM f64 schur               |  48046.02 |   18(27) | 1779.48 |   1786.10 |     1.000 |     1926.10 |   894.4 | 771218.8250 |
+| arael LM f32 schur               |  35059.33 |   27(34) | 1031.16 |   1031.29 |     0.577 |     1139.15 |   521.6 | 768690.0716 |
+| arael LM f64 schur-cg\*          |   8613.30 |   23(32) |  269.17 |         - |         - |      367.44 |   575.6 | 765600.3130 |
+| arael LM f32 schur-cg\*          |   5911.60 |   20(29) |  203.85 |         - |         - |      292.30 |   361.2 | 768649.3990 |
+| arael LM f64 schur-cg-implicit\* |   6840.38 |   23(32) |  213.76 |         - |         - |      301.77 |   501.6 | 765600.3130 |
+| arael LM f32 schur-cg-implicit\* |   4721.04 |   17(25) |  188.84 |         - |         - |      269.07 |   324.3 | 768689.8098 |
+| ceres sparse_schur               |  76311.70 |   18(26) | 2935.07 |   3066.61 |     1.717 |     4203.98 |  1244.0 | 765439.5587 |
+| ceres iterative_schur\*          |   9241.61 |   19(25) |  369.66 |         - |         - |     1183.33 |   621.1 | 769150.2812 |
+| g2o LM (schur)                   | 384378.37 |  92(142) | 2706.89 |   2340.50 |     1.310 |     2957.22 |  1539.8 | 779611.7031 |
+| g2o LM (pcg)\*                   | 175612.31 | 100(158) | 1111.47 |         - |         - |     1025.26 |   789.8 | 771546.7358 |
 
 10/12 at the common optimum, anchored by two external systems. The two that
 miss are the g2o rows, whose camera centres land 6.9e-3 out against a 5e-3
@@ -211,22 +211,22 @@ gate -- the plateaus are close in cost and further apart in geometry. g2o
 Conjugate gradients is the whole story at this size. The ratios below are in
 ms/iter, the column the inexact rows are read on, taken on both sides.
 
-Arael's `schur-cg` iterates 6.7x cheaper than its own factorized Schur route
-(268 vs 1789 ms) and `schur-cg-implicit`, which never forms the reduced camera
-system at all, 8.4x cheaper (213 ms) on 511 MB against 904. Both reach a lower
+Arael's `schur-cg` iterates 6.6x cheaper than its own factorized Schur route
+(269 vs 1779 ms) and `schur-cg-implicit`, which never forms the reduced camera
+system at all, 8.3x cheaper (214 ms) on 502 MB against 894. Both reach a lower
 cost than either direct route. The crossover is visible across the suite --
 against arael's factorized Schur route, `schur-cg` costs the same at
-Ladybug-49, 1.1x less at 138, 1.9x less at 372 and 6.7x less here;
-`schur-cg-implicit` is 2.4x more expensive at 49 and only overtakes at 372.
+Ladybug-49, 1.1x less at 138, 1.9x less at 372 and 6.6x less here;
+`schur-cg-implicit` is 2.3x more expensive at 49 and only overtakes at 372.
 Forming the reduced system is worth it until it isn't, and the implicit route
 is for when it isn't.
 
 Ceres's `iterative_schur` shows the same crossover from the other side: 2.9x
 more expensive than arael's factorized Schur route at Ladybug-49, 2.7x at 138,
-then 1.3x cheaper at 372 and 4.4x cheaper here -- but 1.5x more expensive than
-arael's own CG route on this dataset, and 1.9x more than the implicit one.
+then 1.3x cheaper at 372 and 4.8x cheaper here -- but 1.4x more expensive than
+arael's own CG route on this dataset, and 1.7x more than the implicit one.
 
-The factorized Schur route still beats the full sparse solve (1783 vs 2654 ms),
+The factorized Schur route still beats the full sparse solve (1786 vs 2635 ms),
 on the largest reduced system in the suite -- 15,498 parameters. That holds only
 under nested dissection; see the section below.
 
@@ -247,8 +247,8 @@ The four tables above, drawn as one iteration plus the setup it pays once,
 one cell per dataset:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/bal-dark.svg">
-  <img alt="2x2 bar charts of bundle-adjustment solve time on the four Ladybug datasets: each system's bar split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/bal-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.11.0/bal-dark.svg">
+  <img alt="2x2 bar charts of bundle-adjustment solve time on the four Ladybug datasets: each system's bar split into one complete iteration and the setup it pays once" src="../charts/v0.11.0/bal-light.svg">
 </picture>
 
 `../make_bal_chart.py` (stdlib only) writes this 2x2 (`bal-*.svg`), one cell
@@ -288,8 +288,8 @@ ratio the policy decides on from 1.21 to 0.55, which is the difference between
 declining the reduction and taking it.
 
 With that ordering the Schur route has the cheaper iteration on every dataset in
-the suite, including the 1723-clean exploratory one (1783 ms against the full
-system's 2654). `schur_stats` reports S's size, density, fill and the split
+the suite, including the 1723-clean exploratory one (1786 ms against the full
+system's 2635). `schur_stats` reports S's size, density, fill and the split
 between forming it and factorizing it, per dataset.
 
 ## Covariance recovery (2026-08-06, Apple M4 Pro, single core)
