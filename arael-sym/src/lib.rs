@@ -2376,14 +2376,6 @@ pub fn wide(x: E) -> E {
     extern_func1("wide", "wide", grad1(|x| x), |a: &[f64]| a[0])(x)
 }
 
-/// A read of `x`, a symbol kept in the wide scalar, rounded to f32:
-/// emitted as `arael::utils::Wide::<f32>::narrow(x)`. The counterpart of
-/// [`wide`] for code outside a [`with_wide`] scope, and like it for code
-/// generators: [`cse::round_wide_values`] puts it in.
-pub fn narrowed(x: E) -> E {
-    extern_func1("narrowed", "narrowed", grad1(|x| x), |a: &[f64]| a[0])(x)
-}
-
 /// A value of the body's scalar read into a [`with_wide`] scope: emitted
 /// as `<H as arael::utils::Wide<_>>::widen(x)` for the scope's wide
 /// scalar `H`. What [`widen_leaves`] wraps every bare symbol in.
@@ -2396,19 +2388,14 @@ pub(crate) fn is_wide_leaf(e: &E) -> bool {
     matches!(e.as_ref(), Expr::Func { name, args, .. } if name == "wide" && args.len() == 1)
 }
 
-/// Whether `e` is a [`narrowed`] read.
-pub(crate) fn is_narrowed(e: &E) -> bool {
-    matches!(e.as_ref(), Expr::Func { name, args, .. } if name == "narrowed" && args.len() == 1)
-}
-
 /// Whether `e` is a [`widen`] node.
 pub(crate) fn is_widen(e: &E) -> bool {
     matches!(e.as_ref(), Expr::Func { name, args, .. } if name == "widen" && args.len() == 1)
 }
 
-/// `e` for emission inside a [`with_wide`] scope: every bare symbol and
-/// every [`narrowed`] read wrapped in [`widen`]; a [`wide`] leaf, and a
-/// symbol widened already, left as they are. A `select` index stays as it is, since it is an
+/// `e` for emission inside a [`with_wide`] scope: every bare symbol
+/// wrapped in [`widen`]; a [`wide`] leaf, and a symbol widened already,
+/// left as they are. A `select` index stays as it is, since it is an
 /// integer, not a value of the body's scalar.
 pub(crate) fn widen_leaves(e: &E) -> E {
     // One rewrite per node, by address: an expression is a DAG of shared
@@ -2420,7 +2407,6 @@ pub(crate) fn widen_leaves(e: &E) -> E {
         }
         let widened = match e.as_ref() {
             Expr::Sym(_) => widen(e.clone()),
-            _ if is_narrowed(e) => widen(e.clone()),
             _ if is_wide_leaf(e) || is_widen(e) => e.clone(),
             Expr::Select { index, arms, default } => E::new(Expr::Select {
                 index: index.clone(),
@@ -2437,17 +2423,17 @@ pub(crate) fn widen_leaves(e: &E) -> E {
 }
 
 /// The symbol a [`with_wide`] scope narrows its result through: the first,
-/// in name order, of the symbols in `e` that are not under a [`wide`] or
-/// a [`narrowed`] read, so a value of the body's scalar. `None` when there is none.
+/// in name order, of the symbols in `e` that are not under a [`wide`]
+/// leaf, so a value of the body's scalar. `None` when there is none.
 pub(crate) fn narrow_witness(e: &E) -> Option<String> {
     let mut out = std::collections::BTreeSet::new();
-    // each node once, and not below a read of a wide symbol
+    // each node once, and not below a `wide` leaf
     e.for_each_node_while(&mut |n| match n.as_ref() {
         Expr::Sym(name) => {
             out.insert(name.clone());
             false
         }
-        _ => !is_wide_leaf(n) && !is_narrowed(n),
+        _ => !is_wide_leaf(n),
     });
     out.into_iter().next()
 }

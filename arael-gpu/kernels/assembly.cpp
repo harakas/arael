@@ -24,10 +24,10 @@
 // holds the lower-numbered entity's span on its rows.
 //
 // A referenced parameter kind has three functions here, over T, its
-// reference's scalar (V or W): <kind>_values, <kind>_derivs and
-// <kind>_advance. The kernels calling them are compiled after this source,
-// for the kinds and scalars a model has (ReferenceKind::kernels,
-// src/device.rs).
+// reference's scalar (V or W): <kind>_values, <kind>_derivs, which writes
+// the derivatives in D (F or W), and <kind>_advance. The kernels calling
+// them are compiled after this source, for the kinds and scalars a model
+// has (ReferenceKind::kernels, src/device.rs).
 //
 // Defines: SCALAR (the model's scalar). Every kernel runs blocks of 256.
 
@@ -294,11 +294,11 @@ DEVICE void euler_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT
 }
 
 // One Euler-angle rotation per thread with its three derivatives
-// R_ref dR(delta)/d delta_k in F (drot, k-major): what a linearization
-// reads; T as euler_values'.
-template <typename T>
+// R_ref dR(delta)/d delta_k in D (drot, k-major): what a linearization
+// reads; T as euler_values', D F or for a parameter of the wide scalar W.
+template <typename T, typename D>
 DEVICE void euler_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                         GLOBAL W* RESTRICT rot_wide, GLOBAL F* RESTRICT rot, GLOBAL F* RESTRICT drot, u32 n, u32 e) {
+                         GLOBAL W* RESTRICT rot_wide, GLOBAL F* RESTRICT rot, GLOBAL D* RESTRICT drot, u32 n, u32 e) {
     if (e >= n) return;
     u32 a = at[e];
     euler_compose(refr, ev, a, e, rot_wide, rot);
@@ -314,7 +314,7 @@ DEVICE void euler_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT
                 T v = 0.0f;
 #pragma unroll
                 for (u32 k = 0; k < 3; k++) v += refr[r0 + i * 3 + k] * dd[m * 9 + k * 3 + j];
-                drot[q0 + m * 9 + i * 3 + j] = (F)v;
+                drot[q0 + m * 9 + i * 3 + j] = (D)v;
             }
         }
     }
@@ -379,9 +379,9 @@ DEVICE T simple_euler_angle(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTR
 
 // A SimpleEulerAngleParam: its values R(angles) (9) and their derivatives by
 // the angles (27, k-major), as the parameter's own precompute.
-template <bool KEPT, bool DERIVS, typename T>
+template <bool KEPT, bool DERIVS, typename T, typename D>
 DEVICE void simple_euler_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, u32 a, u32 e,
-                                 GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der) {
+                                 GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der) {
     T x = simple_euler_angle<KEPT>(refr, ev, a, e, 0), y = simple_euler_angle<KEPT>(refr, ev, a, e, 1),
       z = simple_euler_angle<KEPT>(refr, ev, a, e, 2);
     T d[9];
@@ -395,16 +395,16 @@ DEVICE void simple_euler_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* 
     T dd[27];
     euler_derivatives(x, y, z, dd);
 #pragma unroll
-    for (u32 i = 0; i < 27; i++) der[e * 27 + i] = (F)dd[i];
+    for (u32 i = 0; i < 27; i++) der[e * 27 + i] = (D)dd[i];
 }
 template <typename T>
 DEVICE void simple_euler_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
                                 GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n, u32 e) {
     if (e < n) simple_euler_compose<false, false>(refr, ev, at[e], e, wide, val, val);
 }
-template <typename T>
+template <typename T, typename D>
 DEVICE void simple_euler_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                                GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n, u32 e) {
+                                GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der, u32 n, u32 e) {
     if (e < n) simple_euler_compose<false, true>(refr, ev, at[e], e, wide, val, der);
 }
 template <typename T>
@@ -412,9 +412,9 @@ DEVICE void kept_euler_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* RES
                               GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n, u32 e) {
     if (e < n) simple_euler_compose<true, false>(refr, ev, at[e], e, wide, val, val);
 }
-template <typename T>
+template <typename T, typename D>
 DEVICE void kept_euler_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                              GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n, u32 e) {
+                              GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der, u32 n, u32 e) {
     if (e < n) simple_euler_compose<true, true>(refr, ev, at[e], e, wide, val, der);
 }
 
@@ -451,13 +451,13 @@ DEVICE void cross3(THREAD const T* a, THREAD const T* b, THREAD T* c) {
 }
 
 // m R(v), computed in T, into W (wide) and F (val), 9 values each, and with DERIVS
-// m dR(v)/dv_k in F (der, 27 values, k-major). R(v) is
+// m dR(v)/dv_k in D (der, 27 values, k-major). R(v) is
 // matrix3::from_rotation_vector_small: with (x, y, z) = v / 2 and
 // s = 2 / (1 + x^2 + y^2 + z^2), R(v) = I + s A and
 // dR/dv_k = (s dA/dk - k s^2 A) / 2.
-template <bool DERIVS, typename T>
+template <bool DERIVS, typename T, typename D>
 DEVICE void rotvec_apply(THREAD const T* m, T vx, T vy, T vz, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val,
-                         GLOBAL F* RESTRICT der) {
+                         GLOBAL D* RESTRICT der) {
     T one_half = 0.5f, one = 1.0f, two = 2.0f, zero = 0.0f;
     T x = vx * one_half, y = vy * one_half, z = vz * one_half;
     T s = two / (one + x * x + y * y + z * z);
@@ -501,7 +501,7 @@ DEVICE void rotvec_apply(THREAD const T* m, T vx, T vy, T vz, GLOBAL W* RESTRICT
                 T v = 0.0f;
 #pragma unroll
                 for (u32 k = 0; k < 3; k++) v += m[i * 3 + k] * dd[k * 3 + j];
-                der[c * 9 + i * 3 + j] = (F)v;
+                der[c * 9 + i * 3 + j] = (D)v;
             }
         }
     }
@@ -545,9 +545,9 @@ DEVICE void reference_advance(GLOBAL T* RESTRICT q, F vx, F vy, F vz) {
 // A QuaternionParam: its reference a unit quaternion (4 values), its step
 // a rotation vector, its values R(q_ref) R(v) (9) and their derivatives
 // (27).
-template <bool DERIVS, typename T>
+template <bool DERIVS, typename T, typename D>
 DEVICE void quat_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, u32 a, u32 e,
-                         GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der) {
+                         GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der) {
     T m[9];
     quat_matrix(refr + e * 4, m);
     rotvec_apply<DERIVS>(m, (T)ev[a], (T)ev[a + 1], (T)ev[a + 2], wide + e * 9, val + e * 9, der + e * 27);
@@ -557,9 +557,9 @@ DEVICE void quat_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT 
                         GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n, u32 e) {
     if (e < n) quat_compose<false>(refr, ev, at[e], e, wide, val, val);
 }
-template <typename T>
+template <typename T, typename D>
 DEVICE void quat_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                        GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n, u32 e) {
+                        GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der, u32 n, u32 e) {
     if (e < n) quat_compose<true>(refr, ev, at[e], e, wide, val, der);
 }
 template <typename T>
@@ -587,9 +587,9 @@ DEVICE void carry3(THREAD const T* w, THREAD const T* d, THREAD T* t) {
 // R(q_ref) R(w) and the translation t_ref + R(q_ref) carry(w, d) (12), its
 // derivatives the rotation's by w (27), the translation's by d (9) and by
 // w (9), k-major.
-template <bool DERIVS, typename T>
+template <bool DERIVS, typename T, typename D>
 DEVICE void transform_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, u32 a, u32 e,
-                              GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der) {
+                              GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der) {
     GLOBAL const T* r = refr + e * 7;
     T m[9];
     quat_matrix(r, m);
@@ -597,7 +597,7 @@ DEVICE void transform_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RES
     T d[3] = {(T)ev[a + 3], (T)ev[a + 4], (T)ev[a + 5]};
     GLOBAL W* ow = wide + e * 12;
     GLOBAL F* ov = val + e * 12;
-    GLOBAL F* od = der + e * 45;
+    GLOBAL D* od = der + e * 45;
     rotvec_apply<DERIVS>(m, w[0], w[1], w[2], ow, ov, od);
     T c[3], mc[3];
     carry3(w, d, c);
@@ -620,7 +620,7 @@ DEVICE void transform_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RES
         carry3(w, ek, t);
         mat_vec(m, t, mt);
 #pragma unroll
-        for (u32 i = 0; i < 3; i++) od[27 + k * 3 + i] = (F)mt[i];
+        for (u32 i = 0; i < 3; i++) od[27 + k * 3 + i] = (D)mt[i];
         // d(carry)/dw_k = (e_k x d) / 2 + (e_k x (w x d) + w x (e_k x d)) / 6
         T ed[3], ewd[3], wed[3];
         cross3(ek, d, ed);
@@ -630,7 +630,7 @@ DEVICE void transform_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RES
         for (u32 i = 0; i < 3; i++) t[i] = ed[i] * one_half + (ewd[i] + wed[i]) * sixth;
         mat_vec(m, t, mt);
 #pragma unroll
-        for (u32 i = 0; i < 3; i++) od[36 + k * 3 + i] = (F)mt[i];
+        for (u32 i = 0; i < 3; i++) od[36 + k * 3 + i] = (D)mt[i];
     }
 }
 
@@ -639,9 +639,9 @@ DEVICE void transform_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* REST
                              GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n, u32 e) {
     if (e < n) transform_compose<false>(refr, ev, at[e], e, wide, val, val);
 }
-template <typename T>
+template <typename T, typename D>
 DEVICE void transform_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                             GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n, u32 e) {
+                             GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der, u32 n, u32 e) {
     if (e < n) transform_compose<true>(refr, ev, at[e], e, wide, val, der);
 }
 
@@ -670,9 +670,9 @@ DEVICE void transform_advance(GLOBAL T* RESTRICT refr, GLOBAL const F* RESTRICT 
 // R(q_ref) local(d) (3) with local(d) = (1 - u / (2 s2), d.y / s2,
 // -d.x / s2), u = |d|^2 and s2 = 1 + u / 4, its derivatives by d.x and d.y
 // (6).
-template <bool DERIVS, typename T>
+template <bool DERIVS, typename T, typename D>
 DEVICE void unitvec_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, u32 a, u32 e,
-                            GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der) {
+                            GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der) {
     T m[9];
     quat_matrix(refr + e * 4, m);
     T dx = (T)ev[a], dy = (T)ev[a + 1];
@@ -696,8 +696,8 @@ DEVICE void unitvec_compose(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTR
     mat_vec(m, ly, oy);
 #pragma unroll
     for (u32 i = 0; i < 3; i++) {
-        der[e * 6 + i] = (F)ox[i];
-        der[e * 6 + 3 + i] = (F)oy[i];
+        der[e * 6 + i] = (D)ox[i];
+        der[e * 6 + 3 + i] = (D)oy[i];
     }
 }
 
@@ -706,9 +706,9 @@ DEVICE void unitvec_values(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRI
                            GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n, u32 e) {
     if (e < n) unitvec_compose<false>(refr, ev, at[e], e, wide, val, val);
 }
-template <typename T>
+template <typename T, typename D>
 DEVICE void unitvec_derivs(GLOBAL const T* RESTRICT refr, GLOBAL const F* RESTRICT ev, GLOBAL const u32* RESTRICT at,
-                           GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n, u32 e) {
+                           GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL D* RESTRICT der, u32 n, u32 e) {
     if (e < n) unitvec_compose<true>(refr, ev, at[e], e, wide, val, der);
 }
 

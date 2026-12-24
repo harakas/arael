@@ -423,9 +423,6 @@ fn write_expr(buf: &mut String, e: &E, ctx: &Ctx) -> Res {
                     write_expr(buf, &args[0], &leaf)?;
                     buf.push(')');
                 }
-            } else if name == "narrowed" && args.len() == 1 {
-                // a value kept in the wide scalar, rounded to the kernel's
-                narrow(buf, &args[0], &ctx.wide(), ctx.base)?;
             } else if name == "wide" && args.len() == 1 {
                 write_expr(buf, &args[0], ctx)?;
             } else if let Some(body) = kind.body() {

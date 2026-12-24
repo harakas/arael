@@ -745,11 +745,6 @@ impl Expr {
                     buf.push_str(" as arael::utils::Wide<_>>::widen(");
                     args[0].write_rust(buf, ft, 0);
                     buf.push(')');
-                } else if name == "narrowed" && args.len() == 1 {
-                    // A value kept in the wide scalar, rounded to the body's.
-                    buf.push_str("arael::utils::Wide::<f32>::narrow(");
-                    args[0].write_rust(buf, ft, 0);
-                    buf.push(')');
                 } else if name == "wide" && args.len() == 1 {
                     // A value already in the wide scalar.
                     args[0].write_rust(buf, ft, parent_prec);
@@ -834,8 +829,8 @@ use crate::cse::{Arm, Intermediate, Switch};
 /// Write a `with_wide` scope's value `v`, its leaves widened already
 /// ([`widen_leaves`](crate::widen_leaves)): in the wide scalar `wide_ft`,
 /// narrowed back to the body's scalar through the `witness` symbol. With
-/// no witness the scope reads values kept in the wide scalar alone
-/// (`reads_wide`) or is a constant. The first narrows to f32, the one body scalar a model keeps
+/// no witness the scope reads `wide` leaves alone (`reads_wide`) or is a
+/// constant. The first narrows to f32, the one body scalar a model keeps
 /// wide copies beside; a constant is written at the body's scalar and
 /// infers its type where it is used.
 fn write_narrowed(

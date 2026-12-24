@@ -74,8 +74,8 @@ the stored value until the step is accepted.
 ### Fields in the wide scalar of an f32 model
 
 Any parameter or data field of an f32 root can be of the root's wide
-scalar (f64, or `arael::df32` with `wide = arael::df32`). A residual that
-reads such a field is computed in the wide scalar; the derivatives, the
+scalar (f64, or `arael::df32` with `wide = arael::df32`). A residual or a
+derivative that reads such a field is computed in the wide scalar; the
 Hessian and the solve stay f32. Use it for coordinates far from the
 origin: at 1000 an f32 has steps of 6e-5.
 
@@ -102,19 +102,15 @@ struct Observation {
 The type of a field decides the arithmetic, as in ordinary code:
 
 - A residual that reads a wide field is computed in the wide scalar, its
-  f32 values widened first, and rounded once at the end. So are the
-  condition of a `branch` and a robust loss that read one.
-- A derivative is computed in f32 from rounded values, but for a sum with
-  a wide field as a term: `point.pos - pose.pos` is taken in the wide
-  scalar and rounded once.
-- A residual that reads no wide field is computed in f32, unless in
-  `with_wide`.
+  f32 values widened first, and rounded once at the end. So is each of its
+  derivatives that reads one, a robust loss, the condition of a `branch`
+  and the index of a `match`.
+- What reads no wide field is computed in f32, unless in `with_wide`.
 
 ```rust,ignore
-// a, b, c, d: f64 fields; x, y: f32
-[a * b - c * d,     // f64
- a * x - y,         // f64
- x * y]             // f32
+// a, b: f64 fields; x, y: f32 parameters
+[a * b * x - y,     // f64, and its derivative by x, a * b
+ x * y]             // f32, and its derivatives
 ```
 
 A field is recognised by the spelling of its type: `f64`, `vect3<f64>`,
@@ -1267,10 +1263,11 @@ code. The dialect:
   its N-way forms.
 - **Precision scope**: `with_wide(x)` computes `x` in f64 whatever the
   root's scalar and narrows the value back; the derivatives of `x` stay
-  in the root's scalar. On an f64 root, whose scalar is the wide scalar,
-  the macro drops the scope: the body generates the code it would
-  without it, so one body serves an f32 and an f64 root at no cost to
-  the f64 one.
+  in the root's scalar, but for those that read a [wide
+  field](#fields-in-the-wide-scalar-of-an-f32-model). On an f64 root,
+  whose scalar is the wide scalar, the macro drops the scope: the body
+  generates the code it would without it, so one body serves an f32 and
+  an f64 root at no cost to the f64 one.
   Use it in an f32 model around a residual whose intermediates are far
   larger than the residual itself, such as a projection at a focal
   length of 1000 whose predicted pixel rounds at 6e-5 px in f32:
@@ -1286,13 +1283,13 @@ code. The dialect:
   significand, f32 arithmetic only) for a target without f64. Inside the scope a
   `MixedEulerAngleParam`'s rotation is read from the wide rotation the
   parameter keeps beside its rounded `rotation_matrix` (above,
-  "Parameter types"); outside the scope, and in every derivative, the
-  body reads the rounded one. Every other precomputed value, the plain
-  rotation params' matrices, `symbolic =` fields and transforms, enters
-  the scope at its own precision: that of its field
+  "Parameter types"); in f32 arithmetic the body reads the rounded one.
+  Every other precomputed value, the plain rotation params' matrices,
+  `symbolic =` fields and transforms, enters the scope at its own
+  precision: that of its field
   ([Fields in the wide scalar](#fields-in-the-wide-scalar-of-an-f32-model)).
-  The cost on an f32 root is one wide
-  evaluation of the wrapped expressions per residual. Code generation: [SYM.md](SYM.md),
+  The cost on an f32 root is one wide evaluation of the wrapped
+  expressions per residual. Code generation: [SYM.md](SYM.md),
   "Precision: `with_wide`".
 - **`match`**: `match k { 0 => a, 1 => b, _ => d }` on a scalar picks
   an arm by an integer at runtime. It compiles to a `match` that

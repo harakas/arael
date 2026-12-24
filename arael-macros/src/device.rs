@@ -288,8 +288,10 @@ pub(crate) struct DevRef {
 /// (`arael::__gpu::ReferenceKind`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefKind {
-    /// An `EulerAngleParam` or a `MixedEulerAngleParam`.
     Euler,
+    /// A `MixedEulerAngleParam`: of the wide scalar only its reference and
+    /// its rotation's wide copy.
+    MixedEuler,
     Quaternion,
     Transform,
     UnitVec,
@@ -307,7 +309,7 @@ enum RefCol {
     Val,
     /// The values in W.
     ValW,
-    /// The derivatives by the step, in F.
+    /// The derivatives by the step, in W for a field of the wide scalar.
     Der,
 }
 
@@ -316,8 +318,11 @@ impl RefKind {
     /// values the device computes ahead of the constraints.
     fn of(ty: &str, field: &str) -> Option<RefKind> {
         let l = crate::registry_lookup(ty)?;
-        if l.universal_euler_angle_fields.iter().any(|f| f == field) || l.mixed_euler_angle_fields.iter().any(|(f, _)| f == field) {
+        if l.universal_euler_angle_fields.iter().any(|f| f == field) {
             return Some(RefKind::Euler);
+        }
+        if l.mixed_euler_angle_fields.iter().any(|(f, _)| f == field) {
+            return Some(RefKind::MixedEuler);
         }
         if l.universal_rotvec_fields.iter().any(|f| f == field) {
             return Some(RefKind::Quaternion);
@@ -341,7 +346,7 @@ impl RefKind {
     /// `values` and `derivatives`).
     fn widths(self) -> (usize, usize) {
         match self {
-            RefKind::Euler | RefKind::Quaternion | RefKind::SimpleEuler => (9, 27),
+            RefKind::Euler | RefKind::MixedEuler | RefKind::Quaternion | RefKind::SimpleEuler => (9, 27),
             RefKind::Transform => (12, 45),
             RefKind::UnitVec => (3, 6),
             RefKind::Value(_) | RefKind::Held(_) => (0, 0),
@@ -352,7 +357,7 @@ impl RefKind {
     /// suffixes: (the first's, the others' with their offsets).
     fn step(self) -> (&'static str, &'static [(&'static str, usize)]) {
         match self {
-            RefKind::Euler | RefKind::Quaternion => ("delta.x", &[("delta.y", 1), ("delta.z", 2)]),
+            RefKind::Euler | RefKind::MixedEuler | RefKind::Quaternion => ("delta.x", &[("delta.y", 1), ("delta.z", 2)]),
             RefKind::Transform => ("w.work().x", &[("w.work().y", 1), ("w.work().z", 2), ("d.work().x", 3), ("d.work().y", 4), ("d.work().z", 5)]),
             RefKind::UnitVec => ("d.work().x", &[("d.work().y", 1)]),
             RefKind::SimpleEuler => ("work().x", &[("work().y", 1), ("work().z", 2)]),
@@ -383,9 +388,9 @@ impl RefKind {
         let dvec = |r: &str| idx(r).and_then(|(k, r)| Some(k * 3 + comp(r)?));
         let (name, rest) = tail.split_at(tail.find(['[', '.']).unwrap_or(tail.len()));
         match (self, name) {
-            (RefKind::Euler | RefKind::Quaternion | RefKind::Transform | RefKind::SimpleEuler, "rotation_matrix") => Some((RefCol::Val, mat(rest)?)),
-            (RefKind::Euler, "rotation_matrix_wide") => Some((RefCol::ValW, mat(rest)?)),
-            (RefKind::Euler | RefKind::Quaternion | RefKind::SimpleEuler, "rotation_matrix_deriv") => Some((RefCol::Der, dmat(rest)?)),
+            (RefKind::Euler | RefKind::MixedEuler | RefKind::Quaternion | RefKind::Transform | RefKind::SimpleEuler, "rotation_matrix") => Some((RefCol::Val, mat(rest)?)),
+            (RefKind::MixedEuler, "rotation_matrix_wide") => Some((RefCol::ValW, mat(rest)?)),
+            (RefKind::Euler | RefKind::MixedEuler | RefKind::Quaternion | RefKind::SimpleEuler, "rotation_matrix_deriv") => Some((RefCol::Der, dmat(rest)?)),
             (RefKind::Transform, "translation") => Some((RefCol::Val, 9 + comp(rest)?)),
             (RefKind::Transform, "rotation_matrix_dw") => Some((RefCol::Der, dmat(rest)?)),
             (RefKind::Transform, "translation_dd") => Some((RefCol::Der, 27 + dvec(rest)?)),
@@ -404,6 +409,7 @@ impl RefKind {
     fn ident(self) -> TokenStream2 {
         match self {
             RefKind::Euler => quote! { Euler },
+            RefKind::MixedEuler => quote! { MixedEuler },
             RefKind::Quaternion => quote! { Quaternion },
             RefKind::Transform => quote! { Transform },
             RefKind::UnitVec => quote! { UnitVec },
@@ -435,7 +441,7 @@ impl DevRef {
             RefKind::SimpleEuler => return None,
             RefKind::Held(n) => held(n),
             RefKind::Value(n) => comps(n, quote! { #field.reference() }),
-            RefKind::Euler => quote! {
+            RefKind::Euler | RefKind::MixedEuler => quote! {
                 {
                     let __m = &#field.ref_rotation;
                     let __f = ::arael::__gpu::leaf_f64;
@@ -513,19 +519,6 @@ fn each_expr(inters: &[Intermediate], f: &mut dyn FnMut(&E)) {
             }
         }
     }
-}
-
-/// The fields of `fields` that `e` reads in the wide scalar: the symbols it
-/// takes as `wide(x)`.
-fn wide_reads(e: &E, fields: &WideFields, out: &mut BTreeSet<String>) {
-    e.map_nodes(&mut |n| {
-        if let arael_sym::Expr::Func { name, args, .. } = n.as_ref()
-            && name == "wide"
-        {
-            out.extend(args.iter().flat_map(|a| a.symbols()).filter(|s| fields.read(s).is_some()));
-        }
-        None
-    });
 }
 
 /// The value that `sym`, a parameter of the entity `sd`, is added to: a
@@ -784,25 +777,6 @@ pub(crate) fn device_constraint(
         syms.append(&mut more);
     }
     let all: BTreeSet<&String> = gh_syms.iter().chain(&cost_syms).collect();
-    // the leaves of the wide scalar a kernel holds in W: read as `wide(x)`,
-    // or by an atom computed in W
-    let mut wide = BTreeSet::new();
-    {
-        let mut read = |e: &E| wide_reads(e, fields, &mut wide);
-        [gh.0, cost.0, guard.map_or(&[], |g| g.0)].into_iter().for_each(|i| each_expr(i, &mut read));
-        gh.1.iter().chain(cost.1).chain(guard.map(|g| g.1)).for_each(&mut read);
-        if let Some(l) = loss {
-            [&l.gh.0, &l.cost.0].into_iter().chain(l.off.as_ref().map(|o| &o.0)).for_each(|i| each_expr(i, &mut read));
-            [&l.gh.1, &l.gh.2, &l.cost.1].into_iter().chain(l.off.as_ref().map(|o| &o.1)).for_each(&mut read);
-        }
-        for s in &all {
-            match atom(s) {
-                Some(e) if fields.read(s).is_some() => read(&arael_sym::wide(e.clone())),
-                Some(e) => read(&fields.apply(e)),
-                None => {}
-            }
-        }
-    }
     // classified, the data leaves and the referenced fields numbered in order
     let (mut inst, mut inst_wide): (Vec<String>, Vec<String>) = Default::default();
     let mut ent: Vec<Vec<(String, bool)>> = sides.iter().map(|_| Vec::new()).collect();
@@ -820,7 +794,7 @@ pub(crate) fn device_constraint(
             }
             Leaf::Atom(e.clone())
         } else if let Some((side, p)) = param(s) {
-            let wide = fields.read(s).is_some();
+            let wide = fields.reads(s);
             match kept_value(s, wide, &sides[side])? {
                 Some((path, step, kind, c)) => {
                     let r = refs.iter().position(|r| r.side == side && r.path == path).unwrap_or_else(|| {
@@ -845,8 +819,7 @@ pub(crate) fn device_constraint(
                     if let Some((p, _)) = rest.iter().find(|(p, k)| sd.params.get(step + k) != Some(&name(p))) {
                         return Err(format!("`{}.{}`'s step is not in order among its entity's parameters at `{p}`", sd.var, path));
                     }
-                    let mixed = crate::registry_lookup(&sd.ty).is_some_and(|l| l.mixed_euler_angle_fields.iter().any(|(f, _)| *f == path));
-                    refs.push(DevRef { side, path, step, kind, wide: mixed || fields.read(s).is_some() });
+                    refs.push(DevRef { side, path, step, kind, wide: kind == RefKind::MixedEuler || fields.reads(s) });
                     refs.len() - 1
                 }
             };
@@ -859,17 +832,17 @@ pub(crate) fn device_constraint(
             let side = sides.iter().position(|sd| sd.var == var);
             match side {
                 Some(side) if !path.is_empty() => {
-                    ent[side].push((path.to_string(), wide.contains(s)));
+                    ent[side].push((path.to_string(), fields.reads(s)));
                     Leaf::Ent(side, field_name(path))
                 }
                 _ if var == root_var && !path.is_empty() => {
-                    root.push((path.to_string(), wide.contains(s)));
+                    root.push((path.to_string(), fields.reads(s)));
                     Leaf::Root(field_name(path))
                 }
                 _ => {
-                    let to = if wide.contains(s) { &mut inst_wide } else { &mut inst };
+                    let to = if fields.reads(s) { &mut inst_wide } else { &mut inst };
                     to.push(s.clone());
-                    Leaf::Inst(to.len() - 1, wide.contains(s))
+                    Leaf::Inst(to.len() - 1, fields.reads(s))
                 }
             }
         };
@@ -877,7 +850,7 @@ pub(crate) fn device_constraint(
     }
     let names: std::collections::BTreeMap<String, String> = leaf.keys().enumerate().map(|(i, s)| (s.clone(), format!("__l{i}"))).collect();
     let pair_sides: Vec<(usize, usize)> = pairs.iter().map(|p| (p.i, p.j)).collect();
-    let cpp = cpp_kernels(cid, ft, &holder, (&ns, &pair_sides), rows, &leaf, &names, &refs, (&gh_syms, &cost_syms), gh, guard, cost, loss, (fields, &wide))?;
+    let cpp = cpp_kernels(cid, ft, &holder, (&ns, &pair_sides), rows, &leaf, &names, &refs, (&gh_syms, &cost_syms), gh, guard, cost, loss, fields)?;
     Ok(DevConstraint { group_key, sides, pairs, holder, inst, inst_wide, ent, root, refs, cpp, cid, rows, filter: None, site: (String::new(), 0), source: String::new() })
 }
 
@@ -887,8 +860,8 @@ pub(crate) fn device_constraint(
 /// launch parameter, by the constraint's own column names. `ns` are the sides'
 /// parameters, `pairs` the sides of each cross tile; a leaf read is
 /// commented with its symbol as the attribute of the constraint of
-/// `holder` writes it. Of the `fields` of the wide scalar the leaves of
-/// `wide` are held in W, the others rounded to F as they are read.
+/// `holder` writes it. The `fields` of the wide scalar are held in W, the
+/// others in F.
 #[allow(clippy::too_many_arguments)]
 fn cpp_kernels(
     cid: usize,
@@ -904,7 +877,7 @@ fn cpp_kernels(
     guard: Option<(&[Intermediate], &E)>,
     cost: (&[Intermediate], &[E]),
     loss: Option<&DevLoss>,
-    (fields, wide): (&WideFields, &BTreeSet<String>),
+    fields: &WideFields,
 ) -> Result<String, String> {
     // where each side's partials start in a row
     let offs: Vec<usize> = ns.iter().scan(1, |at, &n| {
@@ -923,14 +896,12 @@ fn cpp_kernels(
     // of an atom computed in W, what is held in F converted
     let map_wide = |s: &str| -> Option<String> {
         let name = names.get(s)?;
-        Some(if wide.contains(s) { name.clone() } else { format!("((W){name})") })
+        Some(if fields.reads(s) { name.clone() } else { format!("((W){name})") })
     };
     // a leaf's type and the read that gives it
     let read = |s: &str| -> Result<(&'static str, String), String> {
-        let (w, of_wide) = (wide.contains(s), fields.read(s).is_some());
+        let w = fields.reads(s);
         let ty = if w { "W" } else { "F" };
-        // a value stored in `at`: in W where some kernel holds it so
-        let stored = |at: String| (ty, if of_wide && !w { format!("(F){at}") } else { at });
         let step = |i: usize, p: usize| format!("COL(B, F, C{cid}_EV{i})[s{i} * {}u + {p}u]", ns[i]);
         Ok(match leaf[s] {
             Leaf::Param(i, p) if w => ("W", format!("(W){}", step(i, p))),
@@ -941,11 +912,7 @@ fn cpp_kernels(
                     _ => 3,
                 };
                 let sum = |t: &str| format!("COL(B, {t}, C{cid}_REFR{r})[s{i} * {n}u + {c}u] + ({t}){}", step(i, p));
-                match (refs[r].wide, w) {
-                    (false, _) => ("F", format!("(F)({})", sum("V"))),
-                    (true, true) => ("W", sum("W")),
-                    (true, false) => ("F", format!("(F)({})", sum("W"))),
-                }
+                if w { ("W", sum("W")) } else { ("F", format!("(F)({})", sum("V"))) }
             }
             Leaf::Ref(r, col, off) => {
                 let i = refs[r].side;
@@ -953,18 +920,15 @@ fn cpp_kernels(
                 match col {
                     RefCol::Val if !w => ("F", format!("COL(B, F, C{cid}_VAL{r})[s{i} * {nv}u + {off}u]")),
                     RefCol::Val | RefCol::ValW => ("W", format!("COL(B, W, C{cid}_VALW{r})[s{i} * {nv}u + {off}u]")),
-                    RefCol::Der => ("F", format!("COL(B, F, C{cid}_DER{r})[s{i} * {nd}u + {off}u]")),
+                    RefCol::Der => (ty, format!("COL(B, {ty}, C{cid}_DER{r})[s{i} * {nd}u + {off}u]")),
                 }
             }
             Leaf::Inst(j, false) => ("F", format!("COL(B, F, C{cid}_D{j})[o]")),
             Leaf::Inst(j, true) => ("W", format!("COL(B, W, C{cid}_DW{j})[o]")),
-            Leaf::Ent(i, ref f) => stored(format!("COL(B, C{cid}_Rec{i}, C{cid}_DATA{i})[s{i}].{f}")),
-            Leaf::Root(ref f) => stored(format!("COL(B, RootData, ROOT)[0].{f}")),
-            Leaf::Atom(ref e) if of_wide => {
-                let v = e.to_cpp_wide("W", &map_wide).map_err(|e| e.0)?;
-                (ty, if w { v } else { format!("(F)({v})") })
-            }
-            Leaf::Atom(ref e) => ("F", fields.apply(e).to_cpp_in(ft, "W", &map).map_err(|e| e.0)?),
+            Leaf::Ent(i, ref f) => (ty, format!("COL(B, C{cid}_Rec{i}, C{cid}_DATA{i})[s{i}].{f}")),
+            Leaf::Root(ref f) => (ty, format!("COL(B, RootData, ROOT)[0].{f}")),
+            Leaf::Atom(ref e) if w => ("W", e.to_cpp_wide("W", &map_wide).map_err(|e| e.0)?),
+            Leaf::Atom(ref e) => ("F", fields.mark(&fields.promote(e)).to_cpp_in(ft, "W", &map).map_err(|e| e.0)?),
         })
     };
     // the atoms after the parameters they read
@@ -1443,7 +1407,11 @@ pub(crate) fn device_root(
                 RefKind::Held(n) => format!("a Param of {n}, its value where fixed and zero elsewhere"),
                 kind => format!("a {}", kind.ident()),
             };
-            cpp.push_str(&format!("//   R{r}: `{}.{}`, of E{e}, {kind}{}\n", entities[*e].ty, rf.path, if rf.wide { ", its reference in W" } else { "" }));
+            cpp.push_str(&format!("//   R{r}: `{}.{}`, of E{e}, {kind}{}\n", entities[*e].ty, rf.path, match (rf.wide, rf.kind.widths().1) {
+                (false, _) => "",
+                (true, n) if n == 0 || rf.kind == RefKind::MixedEuler => ", its reference in W",
+                (true, _) => ", its reference and derivatives in W",
+            }));
         }
     }
     if !crosses.is_empty() {

@@ -1,5 +1,5 @@
 //! Fields of the wide scalar in an f32 model: parameters and data that keep
-//! f64 (or df32) digits while the solve and the derivatives are f32.
+//! f64 (or df32) digits while the solve is f32.
 use arael::angle::AngleParam;
 use arael::matrix::matrix3;
 use arael::model::{CrossBlock, EulerAngleParam, MixedEulerAngleParam, Model, Param, QuaternionParam, RecenteredParam, SelfBlock, SimpleEulerAngleParam};
@@ -441,7 +441,7 @@ fn the_value_of_a_recentered_parameter_is_the_start_of_the_solve() {
     assert!(r.accepted_iterations > 2 && drift32::error(&w) < 1e-4, "f32: {} steps, off by {}", r.accepted_iterations, drift32::error(&w));
 }
 
-// --- a row that reads an f64 field is computed in f64 ----------------------
+// --- what reads an f64 field is computed in f64 ----------------------------
 
 mod promoted {
     use super::*;
@@ -453,12 +453,16 @@ mod promoted {
         [self.x - d,
          branch(d - self.least, self.y - d, self.y + d),
          self.z - (self.f * self.g - self.h),
-         0.5 * branch(d - self.least, self.w - d, self.w * 3.0 + d)]
+         0.5 * branch(d - self.least, self.w - d, self.w * 3.0 + d),
+         // of these the derivative needs f64 too: d, which in f32 is zero
+         d * self.s - 1.0,
+         match self.pick { 0 => self.m, _ => d * self.m - 1.0 }]
     }))]
     pub struct Product {
-        pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub least: f64, pub limit: f64,
+        pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub least: f64, pub limit: f64, pub pick: f64,
         pub f: f32, pub g: f32, pub h: f64,
         pub x: Param<f32>, pub y: Param<f32>, pub z: Param<f32>, pub w: Param<f32>,
+        pub s: Param<f32>, pub m: Param<f32>,
         pub hb: SelfBlock<Product, f32>,
     }
     #[arael::model]
@@ -469,25 +473,27 @@ mod promoted {
     pub fn make() -> Products {
         let mut w = Products::default();
         w.all.push(Product {
-            a: 4000.5, b: 3000.5, c: 4000.0, d: 3000.875, least: 0.2, limit: 1000.0,
+            a: 4000.5, b: 3000.5, c: 4000.0, d: 3000.875, least: 0.2, limit: 1000.0, pick: 1.0,
             f: 4097.0, g: 4099.0, h: 16793602.5,
             x: Param::new(1.0), y: Param::new(1.0), z: Param::new(1.0), w: Param::new(1.0),
+            s: Param::new(1.0), m: Param::new(1.0),
             hb: SelfBlock::new(),
         });
         w
     }
-    /// How far the solved values are from a * b - c * d, the same on the arm
-    /// it selects, and f * g - h.
+    /// How far the solved values are from d = a * b - c * d, the same on the
+    /// arm it selects, f * g - h, and 1 / d.
     pub fn error(w: &Products) -> f32 {
         let p = w.all.iter().next().unwrap();
-        [p.x.value - 0.25, p.y.value - 0.25, p.z.value - 0.5, p.w.value - 0.25].into_iter().fold(0.0, |m, e| m.max(e.abs()))
+        [p.x.value - 0.25, p.y.value - 0.25, p.z.value - 0.5, p.w.value - 0.25, p.s.value - 4.0, p.m.value - 4.0].into_iter().fold(0.0, |m, e| m.max(e.abs()))
     }
 }
 
-/// Products, the condition of a branch and the f32 factors of a row are
-/// computed in f64 where it reads an f64 field, without `with_wide`.
+/// Products, the condition of a branch, the f32 factors of a row and its
+/// derivatives are computed in f64 where they read an f64 field, without
+/// `with_wide`.
 #[test]
-fn a_row_with_an_f64_field_is_computed_in_f64() {
+fn what_reads_an_f64_field_is_computed_in_f64() {
     let mut w = promoted::make();
     w.solve_dense(&LmConfig::<f32>::default()).unwrap();
     assert!(promoted::error(&w) < 1e-6, "off by {}", promoted::error(&w));
@@ -738,7 +744,7 @@ mod device {
     }
 
     #[test]
-    fn a_row_with_an_f64_field_is_computed_in_f64_on_the_device() {
+    fn what_reads_an_f64_field_is_computed_in_f64_on_the_device() {
         check(promoted::make, "products of f64 fields");
         for (name, gpu) in devices() {
             let mut w = promoted::make();

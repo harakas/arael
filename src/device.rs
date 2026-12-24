@@ -72,7 +72,7 @@ impl DeviceReference {
     /// themselves.
     pub fn reference_len(&self) -> usize {
         match self.kind {
-            ReferenceKind::Euler => 9,
+            ReferenceKind::Euler | ReferenceKind::MixedEuler => 9,
             ReferenceKind::Quaternion | ReferenceKind::UnitVec => 4,
             ReferenceKind::Transform => 7,
             ReferenceKind::SimpleEuler => if self.wide { 3 } else { 0 },
@@ -100,6 +100,12 @@ impl DeviceReference {
         if self.wide { values.wide().into() } else { values }
     }
 
+    /// The scalar the values' derivatives by its step are kept in on a
+    /// route of `values`: the parameter's own.
+    fn derivative_scalar(&self, values: Values) -> Values {
+        if self.kind == ReferenceKind::MixedEuler { values } else { self.scalar(values) }
+    }
+
     /// The kernels of its kind and scalar.
     fn kernels(&self) -> Option<&'static ReferenceSource> {
         self.kind.kernels(self.wide)
@@ -110,7 +116,7 @@ impl DeviceReference {
     fn reference<'a>(&self, v: &'a [f64]) -> crate::model::Reference<'a> {
         use crate::model::Reference;
         match self.kind {
-            ReferenceKind::Euler => Reference::Matrix(v.try_into().unwrap()),
+            ReferenceKind::Euler | ReferenceKind::MixedEuler => Reference::Matrix(v.try_into().unwrap()),
             ReferenceKind::Quaternion | ReferenceKind::UnitVec => Reference::Quaternion(v.try_into().unwrap()),
             ReferenceKind::Transform => Reference::Transform(v.try_into().unwrap()),
             ReferenceKind::Value(_) => Reference::Value(v),
@@ -123,9 +129,11 @@ impl DeviceReference {
 /// reference with its step and move the reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferenceKind {
-    /// `EulerAngleParam` and `MixedEulerAngleParam` (always wide): a
-    /// rotation matrix (row-major) and Euler angles.
+    /// `EulerAngleParam`: a rotation matrix (row-major) and Euler angles.
     Euler,
+    /// `MixedEulerAngleParam`: an [`Euler`](Self::Euler) whose reference is
+    /// always wide and whose derivatives are of the root's scalar.
+    MixedEuler,
     /// `QuaternionParam`: a unit quaternion (w, x, y, z) and a rotation
     /// vector.
     Quaternion,
@@ -160,17 +168,17 @@ pub struct ReferenceSource {
 }
 
 /// The kernels `k_<name>_values`, `_derivatives` and with `advance`
-/// `_advance` over references of `T` (the C++ type `V` or `W`), calling the
-/// functions of `kind`.
+/// `_advance` over references of `T` (the C++ type `V` or `W`), the
+/// derivatives in `D` (`F` or `W`), calling the functions of `kind`.
 macro_rules! reference_source {
-    ($name:literal, $kind:literal, $t:literal $(, $advance:ident)?) => {{
+    ($name:literal, $kind:literal, $t:literal, $d:literal $(, $advance:ident)?) => {{
         &ReferenceSource {
             source: concat!(
                 "KERNEL_THREADS(256) void k_", $name, "_values(GLOBAL const ", $t, "* RESTRICT refr, GLOBAL const F* RESTRICT ev, ",
                 "GLOBAL const u32* RESTRICT at, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, u32 n) {\n    ",
                 $kind, "_values(refr, ev, at, wide, val, n, global_x());\n}\n",
                 "KERNEL_THREADS(256) void k_", $name, "_derivatives(GLOBAL const ", $t, "* RESTRICT refr, GLOBAL const F* RESTRICT ev, ",
-                "GLOBAL const u32* RESTRICT at, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL F* RESTRICT der, u32 n) {\n    ",
+                "GLOBAL const u32* RESTRICT at, GLOBAL W* RESTRICT wide, GLOBAL F* RESTRICT val, GLOBAL ", $d, "* RESTRICT der, u32 n) {\n    ",
                 $kind, "_derivs(refr, ev, at, wide, val, der, n, global_x());\n}\n",
                 $(reference_source!(@$advance $name, $kind, $t))?
             ),
@@ -192,7 +200,7 @@ impl ReferenceKind {
     /// The parameters of one step.
     pub fn step_len(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 3,
+            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 3,
             ReferenceKind::Transform => 6,
             ReferenceKind::UnitVec => 2,
             ReferenceKind::Value(n) | ReferenceKind::Held(n) => n,
@@ -204,7 +212,7 @@ impl ReferenceKind {
     /// (12), a direction (3).
     pub fn values(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 9,
+            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 9,
             ReferenceKind::Transform => 12,
             ReferenceKind::UnitVec => 3,
             ReferenceKind::Value(_) | ReferenceKind::Held(_) => 0,
@@ -214,7 +222,7 @@ impl ReferenceKind {
     /// The derivatives of the values by the step a linearization reads.
     pub fn derivatives(self) -> usize {
         match self {
-            ReferenceKind::Euler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 27,
+            ReferenceKind::Euler | ReferenceKind::MixedEuler | ReferenceKind::Quaternion | ReferenceKind::SimpleEuler => 27,
             ReferenceKind::Transform => 45,
             ReferenceKind::UnitVec => 6,
             ReferenceKind::Value(_) | ReferenceKind::Held(_) => 0,
@@ -226,16 +234,17 @@ impl ReferenceKind {
     /// [`Held`](Self::Held), which have nothing to compute ahead.
     pub fn kernels(self, wide: bool) -> Option<&'static ReferenceSource> {
         Some(match (self, wide) {
-            (ReferenceKind::Euler, false) => reference_source!("euler", "euler", "V", advance),
-            (ReferenceKind::Euler, true) => reference_source!("wide_euler", "euler", "W", advance),
-            (ReferenceKind::Quaternion, false) => reference_source!("quat", "quat", "V", advance),
-            (ReferenceKind::Quaternion, true) => reference_source!("wide_quat", "quat", "W", advance),
-            (ReferenceKind::Transform, false) => reference_source!("transform", "transform", "V", advance),
-            (ReferenceKind::Transform, true) => reference_source!("wide_transform", "transform", "W", advance),
-            (ReferenceKind::UnitVec, false) => reference_source!("unitvec", "unitvec", "V", advance),
-            (ReferenceKind::UnitVec, true) => reference_source!("wide_unitvec", "unitvec", "W", advance),
-            (ReferenceKind::SimpleEuler, false) => reference_source!("simple_euler", "simple_euler", "V"),
-            (ReferenceKind::SimpleEuler, true) => reference_source!("wide_simple_euler", "kept_euler", "W"),
+            (ReferenceKind::Euler, false) => reference_source!("euler", "euler", "V", "F", advance),
+            (ReferenceKind::Euler, true) => reference_source!("wide_euler", "euler", "W", "W", advance),
+            (ReferenceKind::MixedEuler, _) => reference_source!("mixed_euler", "euler", "W", "F", advance),
+            (ReferenceKind::Quaternion, false) => reference_source!("quat", "quat", "V", "F", advance),
+            (ReferenceKind::Quaternion, true) => reference_source!("wide_quat", "quat", "W", "W", advance),
+            (ReferenceKind::Transform, false) => reference_source!("transform", "transform", "V", "F", advance),
+            (ReferenceKind::Transform, true) => reference_source!("wide_transform", "transform", "W", "W", advance),
+            (ReferenceKind::UnitVec, false) => reference_source!("unitvec", "unitvec", "V", "F", advance),
+            (ReferenceKind::UnitVec, true) => reference_source!("wide_unitvec", "unitvec", "W", "W", advance),
+            (ReferenceKind::SimpleEuler, false) => reference_source!("simple_euler", "simple_euler", "V", "F"),
+            (ReferenceKind::SimpleEuler, true) => reference_source!("wide_simple_euler", "kept_euler", "W", "W"),
             (ReferenceKind::Value(_) | ReferenceKind::Held(_), _) => return None,
         })
     }
@@ -1352,7 +1361,7 @@ fn columns(
         let s = slots[rf.entity];
         v.push(col(format!("R{r}_VAL"), ts, rf.kind.values() * s));
         v.push(col(format!("R{r}_VALW"), 8, rf.kind.values() * s));
-        v.push(col(format!("R{r}_DER"), ts, rf.kind.derivatives() * s));
+        v.push(col(format!("R{r}_DER"), rf.derivative_scalar(route).bytes(), rf.kind.derivatives() * s));
     }
     let scratch = v.len();
     for (c, &n) in counts.iter().enumerate() {
@@ -3264,7 +3273,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'R', "REFR") => (number(&c.name).map_or(w, |r| self.shape.references[r].scalar(self.route).ty()), "", "per entity: the referenced field's reference (rotation, quaternion or value)"),
                 (b'R', "VAL") => (f, "F", "per entity: the referenced field's composed values"),
                 (b'R', "VALW") => (w, "W", "per entity: the referenced field's composed values in the wide scalar"),
-                (b'R', "DER") => (f, "F", "per entity: the composed values' derivatives by the step"),
+                (b'R', "DER") => (number(&c.name).map_or(f, |r| self.shape.references[r].derivative_scalar(self.route).ty()), "", "per entity: the composed values' derivatives by the step"),
                 (b'X', "TILE") => ("u32", "", "per cross block: its tile in H's values (base, stride with TILE_STORE when its kernel stores it, flip: 1 when the second side's span lies on the tile's rows)"),
                 (b'C', "S") => ("u32", "", "per instance: this side's entity slot"),
                 (b'C', "OFF") => ("u32", "", "per entity slot of this side: where its instances start in INST"),

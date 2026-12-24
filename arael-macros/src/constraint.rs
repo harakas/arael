@@ -6,7 +6,7 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Expr, Stmt, Pat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arael_sym::{self, E, vect2sym, vect3sym, matrix2sym, matrix3sym, quaternsym};
 
@@ -2620,53 +2620,43 @@ fn check_wide_field(prefix: &str, field: &str, field_wide: &str, root_wide: &str
     Ok(())
 }
 
-/// What a body's symbol of a field kept in the wide scalar is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WideRead {
-    /// A value: its digits count where it is summed.
-    Value,
-    /// A cached derivative: rounded wherever it is read.
-    Derivative,
-}
-
 /// The fields a body reads that an f32 model keeps in its wide scalar, by
 /// the path their symbols start with (`point.pos` of `point.pos.work().x`).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct WideFields(HashMap<String, WideRead>);
+pub(crate) struct WideFields(HashSet<String>);
 
 impl WideFields {
-    /// What `sym` reads of them, by the longest path it starts with.
-    pub(crate) fn read(&self, sym: &str) -> Option<WideRead> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let mut path = sym;
-        loop {
-            if let Some(&read) = self.0.get(path) {
-                return Some(read);
+    /// Whether `sym` reads one of them: whether a path it starts with is
+    /// one's.
+    pub(crate) fn reads(&self, sym: &str) -> bool {
+        let mut path = Some(sym).filter(|_| !self.0.is_empty());
+        while let Some(p) = path {
+            if self.0.contains(p) {
+                return true;
             }
-            path = &path[..path.rfind(['.', '['])?];
+            path = p.rfind(['.', '[']).map(|end| &p[..end]);
         }
+        false
     }
 
-    /// `e`, a row or the loss before differentiation, computed in the wide
-    /// scalar where it reads one of them and rounded once, as the body's
-    /// own `with_wide` would. A branch is left standing: each of its arms
-    /// is an expression of its own. So is the condition of every branch,
-    /// wherever it stands: a derivative drops the scope of a value and
-    /// keeps that of a condition, so the row and its derivatives take the
-    /// same arm.
+    /// `e`, a row of a body, a derivative of one or the loss, computed in
+    /// the wide scalar where it reads one of them and rounded once, as in a
+    /// `with_wide`. A `branch` and a `match` are left standing: each of
+    /// their arms is an expression of its own. So is what picks the arm,
+    /// wherever they stand: a row and its derivatives take the same one.
     pub(crate) fn promote(&self, e: &E) -> E {
-        if self.0.is_empty() || !e.symbols().iter().any(|s| self.read(s).is_some()) {
+        if self.0.is_empty() || !e.symbols().iter().any(|s| self.reads(s)) {
             return e.clone();
         }
         let e = e.map_nodes(&mut |n| match n.as_ref() {
             arael_sym::Expr::Branch(q, a, b) => Some(arael_sym::branch(self.promote(q), a.clone(), b.clone())),
+            arael_sym::Expr::Select { index, arms, default } =>
+                Some(arael_sym::select(self.promote(index), arms.clone(), default.clone())),
             _ => None,
         });
         match e.as_ref() {
             arael_sym::Expr::Branch(q, a, b) =>
-                arael_sym::branch(self.promote(q), self.promote(a), self.promote(b)),
+                arael_sym::branch(q.clone(), self.promote(a), self.promote(b)),
             arael_sym::Expr::Select { index, arms, default } => arael_sym::select(
                 index.clone(),
                 arms.iter().map(|a| self.promote(a)).collect(),
@@ -2677,29 +2667,23 @@ impl WideFields {
         }
     }
 
-    /// `e`, an expression of the body after differentiation, reading them:
-    /// as it is in a `with_wide` scope; outside one, in a derivative, a
-    /// value kept wide in a sum and everything else rounded
-    /// ([`round_wide_values`](arael_sym::cse::round_wide_values)).
-    pub(crate) fn apply(&self, e: &E) -> E {
+    /// `e` with every read of one of them marked as a value of the wide
+    /// scalar ([`wide`](arael_sym::wide)).
+    pub(crate) fn mark(&self, e: &E) -> E {
         if self.0.is_empty() {
             return e.clone();
         }
-        let marked = e.map_nodes(&mut |n| match n.as_ref() {
-            arael_sym::Expr::Sym(s) => self.read(s).map(|read| match read {
-                WideRead::Value => arael_sym::wide(n.clone()),
-                WideRead::Derivative => arael_sym::narrowed(n.clone()),
-            }),
+        e.map_nodes(&mut |n| match n.as_ref() {
+            arael_sym::Expr::Sym(s) if self.reads(s) => Some(arael_sym::wide(n.clone())),
             _ => None,
-        });
-        arael_sym::cse::round_wide_values(&marked)
+        })
     }
 }
 
 /// The substitutions a constraint's expressions go through after
-/// differentiation: `subs` everywhere, `wide` only inside `with_wide`
-/// scopes, where a cached rotation entry reads its wide copy; then `fields`
-/// says which symbols are of the wide scalar.
+/// differentiation: `subs` everywhere; `fields`, which of them are computed
+/// in the wide scalar; `wide` only inside `with_wide` scopes, where a cached
+/// rotation entry reads its wide copy.
 #[derive(Default)]
 struct Substitutions {
     subs: Vec<(arael_sym::E, arael_sym::E)>,
@@ -2899,17 +2883,22 @@ fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions, drop
         }
         return;
     }
+    // What reads a field of the wide scalar is computed in it: rows and
+    // derivatives alike, each in a scope of its own.
+    for e in exprs.iter_mut() {
+        *e = subs.fields.promote(e);
+    }
     // Inside a `with_wide` scope a cached rotation reads its f64 copy: the
     // rotation params keep `rotation_matrix_wide` next to `rotation_matrix`
     // (src/model.rs), and the scope would otherwise widen the rounded T
     // entries, whose error is most of what the scope exists to remove.
-    // Applied after differentiation, so a derivative, which drops the
-    // scope, reads the T entries.
+    // Applied after differentiation, so a derivative reads the T entries
+    // unless it is computed in the wide scalar itself.
     for e in exprs.iter_mut() {
         *e = arael_sym::cse::substitute_in_with_wide(e, &subs.wide);
     }
     for e in exprs.iter_mut() {
-        *e = subs.fields.apply(e);
+        *e = subs.fields.mark(e);
     }
 }
 
@@ -3138,10 +3127,7 @@ fn register_bindings_body(
                 _ => {
                     if is_wide {
                         let path = format!("{}.{}", sym_prefix, field_name);
-                        if is_param {
-                            ctx.wide_fields.0.insert(format!("{path}.rotation_matrix_deriv"), WideRead::Derivative);
-                        }
-                        ctx.wide_fields.0.insert(path, WideRead::Value);
+                        ctx.wide_fields.0.insert(path);
                     }
                     // The mixed Euler param binds like the universal one:
                     // the same composition, read from the same T caches.
@@ -3320,7 +3306,7 @@ fn register_bindings_body(
                         for (dfield, of, by) in &layout.deriv_fields {
                             if of != fname { continue; }
                             if ctx.is_wide(&layout, dfield) {
-                                ctx.wide_fields.0.insert(format!("{}.{}", sym_prefix, dfield), WideRead::Derivative);
+                                ctx.wide_fields.0.insert(format!("{}.{}", sym_prefix, dfield));
                             }
                             let dvars = dvars_for(by)?;
                             for (k, dvar) in dvars.iter().enumerate() {
@@ -3859,7 +3845,7 @@ fn register_parent_data_bindings(
             SymFieldType::OptionalStruct(_) => {}
             _ => {
                 if is_wide {
-                    ctx.wide_fields.0.insert(sym.clone(), WideRead::Value);
+                    ctx.wide_fields.0.insert(sym.clone());
                 }
                 ctx.bindings.insert(key, ConstraintCtx::make_sym_val(&sym, sft));
             }
@@ -6716,9 +6702,6 @@ pub fn generate_root_methods(
             .map_err(|e| syn::Error::new(e.span(),
                 format!("{}:{}: {}", sc.attr_file, sc.attr_line, e)))?;
         check_residual_coverage(sc, &struct_ident, &residual_exprs, &param_symbols)?;
-        // A row that reads a field of the wide scalar is computed in it.
-        let residual_exprs: Vec<arael_sym::E> = residual_exprs.iter().map(|r| all_subs.fields.promote(r)).collect();
-        let loss_expr = loss_expr.map(|l| all_subs.fields.promote(&l));
 
         // The body comes with the substitutions collected while its bindings
         // were registered: symbolic component-field units (values + declared
@@ -12553,53 +12536,49 @@ mod wide_scope_tests {
     /// alike is another field.
     #[test]
     fn a_symbol_reads_the_field_its_path_starts_with() {
-        let fields = WideFields(HashMap::from([
-            ("p.pos".to_string(), WideRead::Value),
-            ("c.q".to_string(), WideRead::Value),
-            ("c.q.rotation_matrix_deriv".to_string(), WideRead::Derivative),
-        ]));
-        assert_eq!(fields.read("p.pos.work().x"), Some(WideRead::Value));
-        assert_eq!(fields.read("p.pos"), Some(WideRead::Value));
-        assert_eq!(fields.read("c.q.rotation_matrix[0].x"), Some(WideRead::Value));
-        assert_eq!(fields.read("c.q.rotation_matrix_deriv[1][0].x"), Some(WideRead::Derivative));
-        assert_eq!(fields.read("p.position.x"), None);
-        assert_eq!(fields.read("q"), None);
-        let e = symbol("p.pos.work().x") * symbol("g") - symbol("c.q.rotation_matrix_deriv[1][0].x");
-        assert_eq!(fields.apply(&e).to_string(),
-            "g * narrowed(p.pos.work().x) - narrowed(c.q.rotation_matrix_deriv[1][0].x)");
-        assert_eq!(WideFields::default().apply(&e).to_string(), e.to_string());
+        let fields = WideFields(HashSet::from(["p.pos".to_string(), "c.q".to_string()]));
+        for sym in ["p.pos", "p.pos.work().x", "c.q.rotation_matrix[0].x", "c.q.rotation_matrix_deriv[1][0].x"] {
+            assert!(fields.reads(sym), "{sym}");
+            assert!(!WideFields::default().reads(sym), "{sym}");
+        }
+        for sym in ["p.position.x", "p", "q", "a.p.pos"] {
+            assert!(!fields.reads(sym), "{sym}");
+        }
     }
 
     #[test]
-    fn a_row_that_reads_a_wide_field_is_wide_and_its_derivative_is_not() {
-        let fields = WideFields(HashMap::from([("a".to_string(), WideRead::Value), ("b".to_string(), WideRead::Value)]));
+    fn what_reads_a_wide_field_is_computed_in_the_wide_scalar() {
+        let fields = WideFields(HashSet::from(["a".to_string(), "b".to_string()]));
         let (a, b, x, y) = (symbol("a"), symbol("b"), symbol("x"), symbol("y"));
-        let row = |e: &E| fields.apply(&fields.promote(e)).to_string();
-        assert_eq!(row(&(a.clone() * b.clone())), "with_wide(wide(a) * wide(b))");
-        assert_eq!(row(&(a.clone() * x.clone())), "with_wide(wide(a) * x)");
-        assert_eq!(row(&(x.clone() * y.clone())), "x * y");
-        // the derivative by x of a * b * x, in the body's scalar
-        let d = fields.promote(&(a.clone() * b.clone() * x.clone())).diff("x").simplify();
-        assert_eq!(fields.apply(&d).to_string(), "narrowed(a) * narrowed(b)");
+        let promoted = |e: &E| fields.mark(&fields.promote(e)).to_string();
+        assert_eq!(promoted(&(a.clone() * b.clone())), "with_wide(wide(a) * wide(b))");
+        assert_eq!(promoted(&(a.clone() * x.clone())), "with_wide(wide(a) * x)");
+        assert_eq!(promoted(&(x.clone() * y.clone())), "x * y");
+        // a derivative by the same rule
+        let row = a.clone() * b.clone() * x.clone() + x.clone() * y.clone();
+        assert_eq!(promoted(&row.diff("x").simplify()), "with_wide(wide(a) * wide(b) + y)");
+        assert_eq!(promoted(&row.diff("y").simplify()), "x");
+        // the index of a match, also of one inside a row
+        let picked = arael_sym::select(a.clone(), vec![x.clone(), y.clone()], None);
+        assert_eq!(promoted(&picked), "select(with_wide(wide(a)), x, y)");
+        assert_eq!(promoted(&(picked * y.clone())), "with_wide(y * select(with_wide(wide(a)), x, y))");
         // the arms and the condition of a branch apart, an f32 arm as it is
         let e = arael_sym::branch(a.clone() - b.clone(), a * x.clone(), x * y);
-        let promoted = fields.promote(&e);
-        let arael_sym::Expr::Branch(q, one, other) = promoted.as_ref() else { panic!("{promoted}") };
-        assert!([q, one].iter().all(|e| with_wide_arg(e).is_some()) && with_wide_arg(other).is_none(), "{promoted}");
-        // which its derivative keeps, so both take the same arm
-        let derivative = promoted.diff("x");
-        let arael_sym::Expr::Branch(same, ..) = derivative.as_ref() else { panic!("{derivative}") };
-        assert_eq!(q, same);
-        // and of a branch inside a row, also one in a scope of the body's own
-        for scaled in [symbol("g") * e.clone(), with_wide(symbol("g") * e)] {
-            let promoted = fields.promote(&scaled);
-            assert!(with_wide_arg(&promoted).is_some_and(|row| with_wide_arg(row).is_none()), "{promoted}");
-            let (mut conditions, derivative) = (0, promoted.diff("x"));
-            derivative.for_each_node(&mut |n| if let arael_sym::Expr::Branch(same, ..) = n.as_ref() {
-                assert_eq!(q, same);
-                conditions += 1;
-            });
-            assert_eq!(conditions, 1, "{derivative}");
+        let arm = fields.promote(&e);
+        let arael_sym::Expr::Branch(q, one, other) = arm.as_ref() else { panic!("{arm}") };
+        assert!([q, one].iter().all(|e| with_wide_arg(e).is_some()) && with_wide_arg(other).is_none(), "{arm}");
+        // the condition of a branch inside a row, also in a scope of the
+        // body's own, and of its derivatives is the same
+        for row in [e.clone(), symbol("g") * e.clone(), with_wide(symbol("g") * e)] {
+            for e in [row.clone(), row.diff("x").simplify()] {
+                let (promoted, mut conditions) = (fields.promote(&e), 0);
+                promoted.for_each_node(&mut |n| if let arael_sym::Expr::Branch(same, ..) = n.as_ref() {
+                    assert_eq!(q, same);
+                    conditions += 1;
+                });
+                assert_eq!(conditions, 1, "{promoted}");
+                assert!(!with_wide_arg(&promoted).is_some_and(|e| with_wide_arg(e).is_some()), "{promoted}");
+            }
         }
     }
 }

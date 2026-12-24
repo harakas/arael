@@ -787,21 +787,6 @@ drops the scope and reads the rounded copy). The result is narrowed to the
 type of the first bare symbol of the scope in name order, and to f32 when the
 scope holds `wide` leaves and constants alone. `wide` is not a parsed built-in.
 
-`narrowed(symbol)` is such a leaf read rounded to the surrounding scalar.
-`cse::round_wide_values(e)` rounds the `wide` leaves outside a scope: a sum
-with one as a term becomes a `with_wide`, so it is rounded once, and any other
-becomes `narrowed`. The arael macro reads the fields an f32 model keeps in its
-wide scalar this way in the derivatives; a residual that reads one is a
-`with_wide` as a whole.
-
-```rust
-use arael_sym::{cse::round_wide_values, symbols, wide};
-let (far, origin, gain) = symbols!(far, origin, gain);
-let e = (wide(far.clone()) - wide(origin)) * gain * wide(far);
-assert_eq!(round_wide_values(&e).to_string(),
-    "gain * with_wide(wide(far) - wide(origin)) * narrowed(far)");
-```
-
 ## Switching and Clamping: `heaviside`, `clamp`, `branch`, `multibranch`, `piecewise`, `select`, `min`, `max`, `sign`
 
 ### `heaviside(x)`

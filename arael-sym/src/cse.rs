@@ -591,45 +591,6 @@ pub fn substitute_in_with_wide(e: &E, subs: &[(E, E)]) -> E {
     walk(e, subs, &mut HashMap::new())
 }
 
-/// `e`, code of the body's scalar, with its [`wide`](crate::wide) values
-/// brought to that scalar: a sum with a wide term is computed in the wide
-/// scalar and rounded once, as a [`with_wide`](crate::with_wide) scope;
-/// any other wide value is rounded where it is read
-/// ([`narrowed`](crate::narrowed)). The scopes `e` holds stay as they are.
-///
-/// ```
-/// use arael_sym::{cse::round_wide_values, symbol, wide};
-/// let (x, t, r) = (wide(symbol("x")), wide(symbol("t")), wide(symbol("r")));
-/// // the difference keeps its digits, the product is the body's
-/// assert_eq!(format!("{}", round_wide_values(&(r * (x - t)))),
-///     "with_wide(wide(x) - wide(t)) * narrowed(r)");
-/// ```
-pub fn round_wide_values(e: &E) -> E {
-    /// Whether a term of the sum `e` is a wide value.
-    fn has_wide_term(e: &E) -> bool {
-        match e.as_ref() {
-            Expr::Add(a, b) | Expr::Sub(a, b) => has_wide_term(a) || has_wide_term(b),
-            Expr::Neg(a) => has_wide_term(a),
-            _ => crate::is_wide_leaf(e),
-        }
-    }
-    fn walk(e: &E, memo: &mut HashMap<*const Expr, E>) -> E {
-        let ptr = e.as_ref() as *const Expr;
-        if let Some(r) = memo.get(&ptr) {
-            return r.clone();
-        }
-        let r = match e.as_ref() {
-            _ if crate::with_wide_arg(e).is_some() => e.clone(),
-            Expr::Func { args, .. } if crate::is_wide_leaf(e) => crate::narrowed(args[0].clone()),
-            Expr::Add(..) | Expr::Sub(..) if has_wide_term(e) => crate::with_wide(e.clone()),
-            _ => map_children(e, &mut |c| walk(c, memo)),
-        };
-        memo.insert(ptr, r.clone());
-        r
-    }
-    walk(e, &mut HashMap::new())
-}
-
 /// The shallow identity of a node: its variant and, for a symbol, a
 /// named constant or a function, its name.
 type Shape = (std::mem::Discriminant<Expr>, Option<String>);
@@ -1588,51 +1549,6 @@ mod tests {
         // a constant takes its type from where it is used
         let (inters, _) = cse_scoped(&[crate::with_wide(crate::identity(constant(2.0)))]);
         assert!(inters.iter().all(|i| !i.to_rust("f32").contains("narrow")), "{inters:?}");
-    }
-
-    /// A sum with a wide term is wide, whatever its other terms; products
-    /// and lone reads take the rounded value, and so does the derivative
-    /// of a scope, which is outside it.
-    #[test]
-    fn wide_values_are_rounded_once() {
-        let (x, t, r, a) = (crate::wide(symbol("x")), crate::wide(symbol("t")), crate::wide(symbol("r")), symbol("a"));
-        let rounded = |e: E| format!("{}", round_wide_values(&e));
-        assert_eq!(rounded(r.clone() * (x.clone() - t.clone())), "with_wide(wide(x) - wide(t)) * narrowed(r)");
-        assert_eq!(rounded(r.clone() * x.clone() + t.clone()), "with_wide(wide(r) * wide(x) + wide(t))");
-        assert_eq!(rounded(x.clone() - a.clone()), "with_wide(-a + wide(x))");
-        assert_eq!(rounded(r.clone() * a.clone()), "a * narrowed(r)");
-        assert_eq!(rounded(a.clone() * a.clone() + a.clone()), "a^2 + a");
-        let e = crate::with_wide(r * (x - t));
-        assert_eq!(rounded(e.clone()), format!("{e}"));
-        assert_eq!(rounded(e.diff("x").simplify()), "narrowed(r)");
-    }
-
-    /// The example of docs/SYM.md ("Precision: `with_wide`").
-    #[test]
-    fn the_documented_rounding() {
-        let (far, origin, gain) = (symbol("far"), symbol("origin"), symbol("gain"));
-        let e = (crate::wide(far.clone()) - crate::wide(origin)) * gain * crate::wide(far);
-        assert_eq!(round_wide_values(&e).to_string(), "gain * with_wide(wide(far) - wide(origin)) * narrowed(far)");
-    }
-
-    /// A rounded read is a value of the body's scalar: a scope widens it
-    /// again, and does not narrow through the symbol under it, whose type
-    /// is the wide scalar.
-    #[test]
-    fn a_rounded_read_prints_in_every_language() {
-        let (d, x) = (crate::narrowed(symbol("d")), crate::wide(symbol("x")));
-        let e = d * symbol("a");
-        assert_eq!(e.to_rust("f32"), "a * arael::utils::Wide::<f32>::narrow(d)");
-        assert_eq!(e.to_cpp_in("f32", "W", &|s| Some(s.to_string())).unwrap(), "(a * ((float)d))");
-        assert_eq!(e.to_cpp("f64").unwrap(), "(a * d)");
-        assert_eq!(e.to_cubecl("f32").unwrap(), "(a * f32::cast_from(d))");
-        let e = crate::with_wide(crate::narrowed(symbol("d")) * symbol("p") + x);
-        assert_eq!(crate::narrow_witness(&e).as_deref(), Some("p"));
-        let (inters, _) = cse_scoped(&[e]);
-        let code = inters[0].to_rust("f32");
-        assert!(code.contains("<f64 as arael::utils::Wide<_>>::widen(arael::utils::Wide::<f32>::narrow(d))"), "{code}");
-        let code = inters[0].to_cpp_in("f32", "W", &|s| Some(s.to_string())).unwrap();
-        assert!(code.contains("((W)((float)d))"), "{code}");
     }
 
     /// A scope in a term or in an arm of another scope is wide already:
