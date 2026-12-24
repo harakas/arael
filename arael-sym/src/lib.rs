@@ -2368,10 +2368,10 @@ pub fn strip_with_wide(e: &E) -> E {
 /// the body's scalar and is widened when the scope is emitted; a
 /// `wide(symbol)` leaf is a value a model keeps in the wide scalar next
 /// to its rounded copy, such as a cached rotation. The scope narrows its
-/// result through a bare symbol, so a scope of `wide` leaves and
-/// constants alone has no type to narrow to and fails to compile. Not a
-/// parsed built-in; for code generators that substitute wide caches into
-/// scopes, see [`cse::substitute_in_with_wide`].
+/// result to the type of a bare symbol in it, and to f32 when it holds
+/// `wide` leaves and constants alone. Not a parsed built-in; for code
+/// generators that substitute wide caches into scopes, see
+/// [`cse::substitute_in_with_wide`].
 pub fn wide(x: E) -> E {
     extern_func1("wide", "wide", grad1(|x| x), |a: &[f64]| a[0])(x)
 }

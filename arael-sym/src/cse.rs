@@ -895,8 +895,13 @@ fn cse_scope(exprs: &[E], counter: &mut usize, scoped: bool, wide_ft: &str) -> (
                 }
             }
         }
+        // A scope nested in one of these, in an arm of its match say, is
+        // wide already.
         let inner: Vec<E> = wides.iter()
-            .map(|w| crate::widen_leaves(crate::with_wide_arg(w).expect("a collected scope")))
+            .map(|w| {
+                let arg = crate::with_wide_arg(w).expect("a collected scope");
+                crate::widen_leaves(&crate::strip_with_wide(arg))
+            })
             .collect();
         let witness = wides.iter()
             .filter_map(crate::narrow_witness)
@@ -1526,14 +1531,41 @@ mod tests {
         assert_eq!(substitute_in_with_wide(&e, &[]), e);
     }
 
-    /// A scope that reads f64 caches and constants alone has nothing to
-    /// narrow through, and says so where the code would not type.
+    /// A scope that reads f64 caches and constants alone has no symbol to
+    /// narrow through and names the type, also for a value that is a
+    /// local of the block.
     #[test]
-    fn with_wide_of_wide_leaves_alone_is_a_compile_error() {
-        let e = crate::with_wide(crate::wide(symbol("a")) * constant(2.0));
-        assert!(e.to_rust("f32").starts_with("compile_error!("), "{}", e.to_rust("f32"));
+    fn with_wide_of_wide_leaves_alone_narrows_by_type() {
+        let narrow = "<f64 as arael::utils::Wide<f32>>::narrow(";
+        let a = crate::wide(symbol("a"));
+        let e = crate::with_wide(a.clone() * constant(2.0));
+        assert!(e.to_rust("f32").starts_with(narrow), "{}", e.to_rust("f32"));
         let (inters, _) = cse_scoped(&[e]);
-        assert!(inters[0].to_rust("f32").contains("compile_error!("), "{inters:?}");
+        assert!(inters[0].to_rust("f32").contains(narrow), "{inters:?}");
+        let p = a * crate::wide(symbol("b"));
+        let (inters, _) = cse_scoped(&[crate::with_wide(p.clone() - crate::sqrt(p))]);
+        let code = inters[0].to_rust("f32");
+        assert!(code.contains("let __x") && code.contains(narrow), "{code}");
+        // a constant takes its type from where it is used
+        let (inters, _) = cse_scoped(&[crate::with_wide(crate::identity(constant(2.0)))]);
+        assert!(inters.iter().all(|i| !i.to_rust("f32").contains("narrow")), "{inters:?}");
+    }
+
+    /// A scope in a term or in an arm of another scope is wide already:
+    /// one block, narrowed once per value.
+    #[test]
+    fn a_scope_nested_in_a_scope_is_one_block() {
+        let (a, b, c, k) = (symbol("a"), symbol("b"), symbol("c"), symbol("k"));
+        let inner = crate::with_wide(a.clone() * b);
+        for e in [
+            crate::with_wide(inner.clone() * c.clone() - k.clone()),
+            crate::with_wide(crate::select(k.clone(), vec![inner.clone() * c.clone(), a.clone()], None) - c.clone()),
+            crate::with_wide(crate::branch(k, inner * c.clone(), a) - c),
+        ] {
+            let (inters, _) = cse_scoped(&[e]);
+            let code: String = inters.iter().map(|i| i.to_rust("f32")).collect();
+            assert_eq!(code.matches("narrow(").count(), 1, "{code}");
+        }
     }
 
     /// `x` squared plus itself, `depth` times over: a few nodes per level

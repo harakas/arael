@@ -781,10 +781,9 @@ widened. `wide(symbol)` marks a leaf that is already in the wide scalar: a
 value a model keeps there next to its rounded copy, such as a cached
 rotation. Code generators put these in with `cse::substitute_in_with_wide`,
 which rewrites inside scopes only, after differentiation (a derivative
-drops the scope and reads the rounded copy). The result is narrowed through
-the first bare symbol of the scope in name order; a scope of `wide` leaves
-and constants alone has no scalar to narrow to and is emitted as a
-`compile_error!` saying so. `wide` is not a parsed built-in.
+drops the scope and reads the rounded copy). The result is narrowed to the
+type of the first bare symbol of the scope in name order, and to f32 when the
+scope holds `wide` leaves and constants alone. `wide` is not a parsed built-in.
 
 ## Switching and Clamping: `heaviside`, `clamp`, `branch`, `multibranch`, `piecewise`, `select`, `min`, `max`, `sign`
 

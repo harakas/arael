@@ -735,7 +735,8 @@ impl Expr {
                     // no scalar to take and is f64.
                     let inner = crate::strip_with_wide(&args[0]);
                     let witness = crate::narrow_witness(&inner);
-                    write_narrowed(buf, &crate::widen_leaves(&inner), &witness, ft, "f64", parent_prec);
+                    write_narrowed(buf, &crate::widen_leaves(&inner), &witness,
+                        crate::has_wide_leaf(&inner), ft, "f64", parent_prec);
                 } else if name == "widen" && args.len() == 1 {
                     // A leaf of the body read into a scope: `ft` is the
                     // wide scalar inside a scope.
@@ -828,11 +829,14 @@ use crate::cse::{Arm, Intermediate, Switch};
 /// Write a `with_wide` scope's value `v`, its leaves widened already
 /// ([`widen_leaves`](crate::widen_leaves)): in the wide scalar `wide_ft`,
 /// narrowed back to the body's scalar through the `witness` symbol. With
-/// no witness the value is a constant, or constants and `wide` leaves
-/// only; a constant is written at the body's scalar and infers its type
-/// where it is used, the other has no type to narrow to and is written as
-/// a compile error naming the problem.
-fn write_narrowed(buf: &mut String, v: &E, witness: &Option<String>, ft: &str, wide_ft: &str, parent_prec: u8) {
+/// no witness the scope reads `wide` leaves alone (`reads_wide`) or is a
+/// constant. The first narrows to f32, the one body scalar a model keeps
+/// wide copies beside; a constant is written at the body's scalar and
+/// infers its type where it is used.
+fn write_narrowed(
+    buf: &mut String, v: &E, witness: &Option<String>, reads_wide: bool,
+    ft: &str, wide_ft: &str, parent_prec: u8,
+) {
     match witness {
         Some(w) => {
             buf.push_str("arael::utils::narrow(");
@@ -841,9 +845,10 @@ fn write_narrowed(buf: &mut String, v: &E, witness: &Option<String>, ft: &str, w
             buf.push_str(w);
             buf.push(')');
         }
-        None if crate::has_wide_leaf(v) => {
-            buf.push_str("compile_error!(\"a with_wide scope of wide cached values alone has no \
-                value of the body's scalar to narrow its result through; include one in the scope\")");
+        None if reads_wide => {
+            buf.push_str(&format!("<{wide_ft} as arael::utils::Wide<f32>>::narrow("));
+            v.write_rust(buf, wide_ft, 0);
+            buf.push(')');
         }
         None => v.write_rust(buf, ft, parent_prec),
     }
@@ -934,7 +939,10 @@ impl Intermediate {
                     it.write_rust(buf, wide_ft);
                     buf.push(' ');
                 }
-                let narrow = |buf: &mut String, v: &E| write_narrowed(buf, v, witness, ft, wide_ft, 0);
+                // A value may be a local of the block, whose statements then
+                // hold the leaves; a block of constants has no statements.
+                let narrow = |buf: &mut String, v: &E| write_narrowed(buf, v, witness,
+                    !inters.is_empty() || crate::has_wide_leaf(v), ft, wide_ft, 0);
                 if values.len() == 1 {
                     narrow(buf, &values[0]);
                 } else {
