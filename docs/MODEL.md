@@ -74,9 +74,9 @@ the stored value until the step is accepted.
 ### Fields in the wide scalar of an f32 model
 
 Any parameter or data field of an f32 root can be of the root's wide
-scalar (f64, or `arael::df32` with `wide = arael::df32`). A residual or a
-derivative that reads such a field is computed in the wide scalar; the
-Hessian and the solve stay f32. Use it for coordinates far from the
+scalar (f64, or `arael::df32` with `wide = arael::df32`). A residual that
+reads such a field is computed in the wide scalar, and so are its
+derivatives; the Hessian and the solve stay f32. Use it for coordinates far from the
 origin: at 1000 an f32 has steps of 6e-5.
 
 ```rust,ignore
@@ -102,14 +102,18 @@ struct Observation {
 The type of a field decides the arithmetic, as in ordinary code:
 
 - A residual that reads a wide field is computed in the wide scalar, its
-  f32 values widened first, and rounded once at the end. So is each of its
-  derivatives that reads one, a robust loss, the condition of a `branch`
-  and the index of a `match`.
-- What reads no wide field is computed in f32, unless in `with_wide`.
+  f32 values widened first, and rounded once at the end. So are all of its
+  derivatives, whatever they read. The same goes for a robust loss and its
+  derivative.
+- Each arm of a `branch` or a `match` that is a whole residual is one of
+  its own. The condition and the index are in the wide scalar where they
+  read a wide field.
+- A residual that reads no wide field is computed in f32 with its
+  derivatives, unless in `with_wide`.
 
 ```rust,ignore
-// a, b: f64 fields; x, y: f32 parameters
-[a * b * x - y,     // f64, and its derivative by x, a * b
+// a: an f64 field; b, c: f32 fields; x, y: f32 parameters
+[a - x * (b - c),   // f64, and its derivative by x, c - b
  x * y]             // f32, and its derivatives
 ```
 
@@ -1263,7 +1267,7 @@ code. The dialect:
   its N-way forms.
 - **Precision scope**: `with_wide(x)` computes `x` in f64 whatever the
   root's scalar and narrows the value back; the derivatives of `x` stay
-  in the root's scalar, but for those that read a [wide
+  in the root's scalar, unless `x` reads a [wide
   field](#fields-in-the-wide-scalar-of-an-f32-model). On an f64 root,
   whose scalar is the wide scalar, the macro drops the scope: the body
   generates the code it would without it, so one body serves an f32 and

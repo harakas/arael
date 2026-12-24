@@ -1252,10 +1252,11 @@ In the wide scalar are an f64 root's values (with df32 they compute in
 48 bits instead of the host's 53), an f32 root's cost with `cost_f64`, a
 `MixedEulerAngleParam`'s reference, an f32 root's
 [fields in the wide scalar](MODEL.md#fields-in-the-wide-scalar-of-an-f32-model)
-and the residuals and derivatives that read them, the `with_wide` scopes
-of an f32 root's constraint bodies (an f64 root has none: the macro drops
-them, and the wrapped values compute in f64 with the rest of the body),
-the norms the stopping rules read and the refinement's residual.
+and the residuals that read them with their derivatives, the `with_wide`
+scopes of an f32 root's constraint bodies (an f64 root has none: the
+macro drops them, and the wrapped values compute in f64 with the rest of
+the body), the norms the stopping rules read and the refinement's
+residual.
 The GPU sums without atomic operations, in trees: `cost_kahan`,
 `grad_kahan` and `grad_f64` have no effect on its assembly.
 

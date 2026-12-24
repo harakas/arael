@@ -2639,31 +2639,73 @@ impl WideFields {
         false
     }
 
-    /// `e`, a row of a body, a derivative of one or the loss, computed in
-    /// the wide scalar where it reads one of them and rounded once, as in a
-    /// `with_wide`. A `branch` and a `match` are left standing: each of
-    /// their arms is an expression of its own. So is what picks the arm,
-    /// wherever they stand: a row and its derivatives take the same one.
+    /// `e`, a row of a body or the loss, computed in the wide scalar where
+    /// it reads one of them and rounded once, as in a `with_wide`. A
+    /// `branch` and a `match` are left standing: each of their arms is an
+    /// expression of its own, and so is what picks the arm, wherever they
+    /// stand.
     pub(crate) fn promote(&self, e: &E) -> E {
-        if self.0.is_empty() || !e.symbols().iter().any(|s| self.reads(s)) {
-            return e.clone();
+        self.promote_as(e, e)
+    }
+
+    /// `e`, a derivative of `row`, in the scalar [`promote`](Self::promote)
+    /// computes the row in, whatever the derivative reads itself. The
+    /// derivative of an arm goes with that arm, and is picked as it is.
+    fn promote_as(&self, e: &E, row: &E) -> E {
+        use arael_sym::Expr::{Branch, Select};
+        let same = |a: &E, b: &E| a == b || a.simplify() == b.simplify();
+        match (e.as_ref(), row.as_ref()) {
+            _ if self.0.is_empty() => e.clone(),
+            (Branch(q, a, b), row_expr) => {
+                let (row_a, row_b) = match row_expr {
+                    Branch(of, a, b) if same(of, q) => (a, b),
+                    _ => (row, row),
+                };
+                arael_sym::branch(self.promote(q), self.promote_as(a, row_a), self.promote_as(b, row_b))
+            }
+            (Select { index, arms, default }, row_expr) => {
+                let (row_arms, row_default) = match row_expr {
+                    Select { index: of, arms: row_arms, default } if row_arms.len() == arms.len() && same(of, index) =>
+                        (row_arms.iter().collect(), default.as_ref().unwrap_or(row)),
+                    _ => (vec![row; arms.len()], row),
+                };
+                arael_sym::select(
+                    self.promote(index),
+                    arms.iter().zip(row_arms).map(|(a, of)| self.promote_as(a, of)).collect(),
+                    default.as_ref().map(|d| self.promote_as(d, row_default)),
+                )
+            }
+            _ if !self.is_wide(row) && !self.is_wide(e) => e.clone(),
+            _ => {
+                let e = e.map_nodes(&mut |n| match n.as_ref() {
+                    Branch(q, a, b) => Some(arael_sym::branch(self.promote(q), a.clone(), b.clone())),
+                    Select { index, arms, default } =>
+                        Some(arael_sym::select(self.promote(index), arms.clone(), default.clone())),
+                    _ => None,
+                });
+                let scoped = self.nothing_to_compute(&e) || arael_sym::with_wide_arg(&e).is_some();
+                if scoped { e } else { arael_sym::with_wide(e) }
+            }
         }
-        let e = e.map_nodes(&mut |n| match n.as_ref() {
-            arael_sym::Expr::Branch(q, a, b) => Some(arael_sym::branch(self.promote(q), a.clone(), b.clone())),
-            arael_sym::Expr::Select { index, arms, default } =>
-                Some(arael_sym::select(self.promote(index), arms.clone(), default.clone())),
-            _ => None,
-        });
+    }
+
+    /// Whether `row`, or an arm of it, reads one of them.
+    fn is_wide(&self, row: &E) -> bool {
+        match row.as_ref() {
+            arael_sym::Expr::Branch(_, a, b) => self.is_wide(a) || self.is_wide(b),
+            arael_sym::Expr::Select { arms, default, .. } => arms.iter().chain(default).any(|a| self.is_wide(a)),
+            _ => row.symbols().iter().any(|s| self.reads(s)),
+        }
+    }
+
+    /// Whether `e` is a value of the root's scalar as it stands: a constant,
+    /// or a symbol or its negative.
+    fn nothing_to_compute(&self, e: &E) -> bool {
         match e.as_ref() {
-            arael_sym::Expr::Branch(q, a, b) =>
-                arael_sym::branch(q.clone(), self.promote(a), self.promote(b)),
-            arael_sym::Expr::Select { index, arms, default } => arael_sym::select(
-                index.clone(),
-                arms.iter().map(|a| self.promote(a)).collect(),
-                default.as_ref().map(|d| self.promote(d)),
-            ),
-            _ if arael_sym::with_wide_arg(&e).is_some() => e,
-            _ => arael_sym::with_wide(e),
+            arael_sym::Expr::Const(_) | arael_sym::Expr::NamedConst { .. } => true,
+            arael_sym::Expr::Sym(s) => !self.reads(s),
+            arael_sym::Expr::Neg(a) => self.nothing_to_compute(a),
+            _ => false,
         }
     }
 
@@ -2863,10 +2905,11 @@ fn wide_is_scalar(precision: &str, wide: &str) -> bool {
     wide.rsplit("::").next().unwrap_or(wide).trim() == precision
 }
 
-/// Apply substitutions to a list of expressions, in place. `drop_wide`
+/// Apply substitutions to a list of expressions, in place: groups of
+/// `group`, each a row, or the loss, and its derivatives. `drop_wide`
 /// ([`wide_is_scalar`]) removes the `with_wide` scopes instead of pointing
 /// them at the wide rotation copies.
-fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions, drop_wide: bool) {
+fn apply_substitutions(exprs: &mut [arael_sym::E], group: usize, subs: &Substitutions, drop_wide: bool) {
     // Every target is a cached()/symbol node matched by exact structural
     // equality; replace_many resolves them all in one memoized pass, applying
     // subs in list order (first mapping wins on a duplicate target).
@@ -2883,10 +2926,13 @@ fn apply_substitutions(exprs: &mut Vec<arael_sym::E>, subs: &Substitutions, drop
         }
         return;
     }
-    // What reads a field of the wide scalar is computed in it: rows and
-    // derivatives alike, each in a scope of its own.
-    for e in exprs.iter_mut() {
-        *e = subs.fields.promote(e);
+    // A row that reads a field of the wide scalar is computed in it with
+    // its derivatives, each in a scope of its own.
+    for rows in exprs.chunks_mut(group) {
+        let row = rows[0].clone();
+        for e in rows {
+            *e = subs.fields.promote_as(e, &row);
+        }
     }
     // Inside a `with_wide` scope a cached rotation reads its f64 copy: the
     // rotation params keep `rotation_matrix_wide` next to `rotation_matrix`
@@ -7094,7 +7140,8 @@ pub fn generate_root_methods(
             let Some(loss_e) = &loss_expr else { return Ok(quote! {}); };
             let mut exprs = vec![loss_e.clone()];
             if want_weight { exprs.push(loss_e.diff(LOSS_ARG_SYM)); }
-            apply_substitutions(&mut exprs, &all_subs, drop_wide);
+            let group = exprs.len();
+            apply_substitutions(&mut exprs, group, &all_subs, drop_wide);
             if fast_atan { replace_atan_fast(&mut exprs); }
             let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
             let stmts = cse_stmts(&ints, Some(""))?;
@@ -7121,10 +7168,11 @@ pub fn generate_root_methods(
             let rho0 = loss_e.subs(LOSS_ARG_SYM, &arael_sym::constant(0.0)).simplify();
             (!rho0.is_zero()).then_some(rho0)
         });
-        let loss_off_cost: Option<TokenStream2> = match &loss_off {
-            Some(rho0) => {
-                let mut exprs = vec![rho0.clone()];
-                apply_substitutions(&mut exprs, &all_subs, drop_wide);
+        let loss_off_cost: Option<TokenStream2> = match (&loss_expr, &loss_off) {
+            (Some(loss_e), Some(rho0)) => {
+                let mut exprs = vec![loss_e.clone(), rho0.clone()];
+                apply_substitutions(&mut exprs, 2, &all_subs, drop_wide);
+                exprs.remove(0);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
                 let stmts = cse_stmts(&ints, Some(""))?;
@@ -7132,21 +7180,24 @@ pub fn generate_root_methods(
                 let rho_add = cost_add(quote! { (#rho_code) as #acc_type });
                 Some(quote! { #(#stmts)* #rho_add })
             }
-            None => None,
+            _ => None,
         };
         // The same loss for the device head: rho for its cost kernel, rho
         // and the weight for its assembly kernel.
         let device_loss: Option<crate::device::DevLoss> = loss_expr.as_ref().map(|loss_e| {
-            let cse = |mut exprs: Vec<arael_sym::E>| {
-                apply_substitutions(&mut exprs, &all_subs, drop_wide);
+            // rho and what follows it, of which the first `skip` are left out
+            let cse = |mut exprs: Vec<arael_sym::E>, skip: usize| {
+                let group = exprs.len();
+                apply_substitutions(&mut exprs, group, &all_subs, drop_wide);
+                exprs.drain(..skip);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 arael_sym::cse_scoped_wide(&exprs, wide)
             };
-            let (cost_ints, mut rho) = cse(vec![loss_e.clone()]);
-            let (gh_ints, mut gh) = cse(vec![loss_e.clone(), loss_e.diff(LOSS_ARG_SYM)]);
+            let (cost_ints, mut rho) = cse(vec![loss_e.clone()], 0);
+            let (gh_ints, mut gh) = cse(vec![loss_e.clone(), loss_e.diff(LOSS_ARG_SYM)], 0);
             let w = gh.pop().unwrap();
             let off = loss_off.as_ref().map(|rho0| {
-                let (ints, mut rho0) = cse(vec![rho0.clone()]);
+                let (ints, mut rho0) = cse(vec![loss_e.clone(), rho0.clone()], 1);
                 (ints, rho0.pop().unwrap())
             });
             crate::device::DevLoss { cost: (cost_ints, rho.pop().unwrap()), gh: (gh_ints, gh.pop().unwrap(), w), off }
@@ -7178,7 +7229,7 @@ pub fn generate_root_methods(
         // --- Cost-only code: differentiate FIRST, then apply substitutions, then CSE ---
         // Apply substitutions to residuals (cost-only, no derivatives)
         let mut cost_exprs = residual_exprs.clone();
-        apply_substitutions(&mut cost_exprs, &all_subs, drop_wide);
+        apply_substitutions(&mut cost_exprs, 1, &all_subs, drop_wide);
         if fast_atan { replace_atan_fast(&mut cost_exprs); }
         finish_batch(&mut cost_exprs, proc_macro2::Span::call_site(), false)?;
         let (cost_intermediates, cost_simplified) = arael_sym::cse_scoped_wide(&cost_exprs, wide);
@@ -7206,7 +7257,7 @@ pub fn generate_root_methods(
             }
         }
         // Apply substitutions AFTER differentiation, BEFORE CSE
-        apply_substitutions(&mut all_gh_exprs, &all_subs, drop_wide);
+        apply_substitutions(&mut all_gh_exprs, 1 + param_strs.len(), &all_subs, drop_wide);
         if fast_atan { replace_atan_fast(&mut all_gh_exprs); }
         // Dead-branch skip: when every row and derivative sits under one
         // `branch` condition with zero on its other side, the rows are all
@@ -7816,8 +7867,9 @@ pub fn generate_root_methods(
             // weight needs the whole block's s), then the rows.
             let (jac_w_finalize, row_scale): (TokenStream2, TokenStream2) = if loss_present {
                 let loss_e = loss_expr.as_ref().unwrap();
-                let mut exprs = vec![loss_e.diff(LOSS_ARG_SYM)];
-                apply_substitutions(&mut exprs, &all_subs, drop_wide);
+                let mut exprs = vec![loss_e.clone(), loss_e.diff(LOSS_ARG_SYM)];
+                apply_substitutions(&mut exprs, 2, &all_subs, drop_wide);
+                exprs.remove(0);
                 if fast_atan { replace_atan_fast(&mut exprs); }
                 let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
                 let stmts = cse_stmts(&ints, Some(""))?;
@@ -12490,7 +12542,7 @@ mod wide_scope_tests {
     fn a_scope_reads_the_wide_rotation() {
         let (e, subs) = scoped();
         let mut exprs = vec![e];
-        apply_substitutions(&mut exprs, &subs, false);
+        apply_substitutions(&mut exprs, 1, &subs, false);
         let text = exprs[0].to_string();
         assert_eq!(scopes(&exprs[0]), 1, "{text}");
         assert!(text.contains("rotation_matrix_wide[0].x") && text.contains("rotation_matrix[0].x"), "{text}");
@@ -12500,7 +12552,7 @@ mod wide_scope_tests {
     fn the_scopes_go_where_the_scalar_is_the_wide_scalar() {
         let (e, subs) = scoped();
         let mut exprs = vec![e];
-        apply_substitutions(&mut exprs, &subs, true);
+        apply_substitutions(&mut exprs, 1, &subs, true);
         let text = exprs[0].to_string();
         assert_eq!(scopes(&exprs[0]), 0, "{text}");
         assert!(!text.contains("rotation_matrix_wide") && text.contains("rotation_matrix[0].x"), "{text}");
@@ -12554,10 +12606,25 @@ mod wide_scope_tests {
         assert_eq!(promoted(&(a.clone() * b.clone())), "with_wide(wide(a) * wide(b))");
         assert_eq!(promoted(&(a.clone() * x.clone())), "with_wide(wide(a) * x)");
         assert_eq!(promoted(&(x.clone() * y.clone())), "x * y");
-        // a derivative by the same rule
-        let row = a.clone() * b.clone() * x.clone() + x.clone() * y.clone();
-        assert_eq!(promoted(&row.diff("x").simplify()), "with_wide(wide(a) * wide(b) + y)");
-        assert_eq!(promoted(&row.diff("y").simplify()), "x");
+        // a derivative as its row, whatever it reads
+        let derivative = |row: &E, by: &str| fields.mark(&fields.promote_as(&row.diff(by), row)).to_string();
+        let row = a.clone() * b.clone() * x.clone() + x.clone() * y.clone() * y.clone();
+        assert_eq!(derivative(&row, "x"), "with_wide(wide(a) * wide(b) + y^2)");
+        assert_eq!(derivative(&row, "y"), "with_wide(2 * x * y)");
+        assert_eq!(derivative(&(x.clone() * y.clone() * y.clone()), "y"), "2 * x * y");
+        // but for a value there is nothing to compute of
+        assert_eq!(derivative(&(a.clone() - x.clone() * y.clone()), "x"), "-y");
+        assert_eq!(derivative(&(a.clone() - x.clone()), "x"), "-1");
+        assert_eq!(derivative(&(a.clone() * x.clone()), "x"), "with_wide(wide(a))");
+        // of an arm, as that arm
+        let square = x.clone() * x.clone();
+        let row = arael_sym::branch(y.clone(), a.clone() - square.clone() * y.clone(), square.clone() * y.clone());
+        assert_eq!(derivative(&row, "x"), "branch(y, with_wide(-2 * x * y), 2 * x * y)");
+        let row = arael_sym::select(y.clone(), vec![square.clone() * y.clone(), a.clone() - square.clone() * y.clone()], Some(square * y.clone()));
+        assert_eq!(derivative(&row, "x"), "select_or(y, 2 * x * y, with_wide(-2 * x * y), 2 * x * y)");
+        // both arms' derivatives in one: as either arm
+        let row = arael_sym::branch(y.clone(), a.clone() + x.clone() * y.clone() * y.clone(), x.clone() * y.clone() * y.clone());
+        assert_eq!(derivative(&row, "x"), "with_wide(y^2)");
         // the index of a match, also of one inside a row
         let picked = arael_sym::select(a.clone(), vec![x.clone(), y.clone()], None);
         assert_eq!(promoted(&picked), "select(with_wide(wide(a)), x, y)");
@@ -12570,8 +12637,8 @@ mod wide_scope_tests {
         // the condition of a branch inside a row, also in a scope of the
         // body's own, and of its derivatives is the same
         for row in [e.clone(), symbol("g") * e.clone(), with_wide(symbol("g") * e)] {
-            for e in [row.clone(), row.diff("x").simplify()] {
-                let (promoted, mut conditions) = (fields.promote(&e), 0);
+            for e in [row.clone(), row.diff("x")] {
+                let (promoted, mut conditions) = (fields.promote_as(&e, &row), 0);
                 promoted.for_each_node(&mut |n| if let arael_sym::Expr::Branch(same, ..) = n.as_ref() {
                     assert_eq!(q, same);
                     conditions += 1;

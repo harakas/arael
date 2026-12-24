@@ -456,13 +456,16 @@ mod promoted {
          0.5 * branch(d - self.least, self.w - d, self.w * 3.0 + d),
          // of these the derivative needs f64 too: d, which in f32 is zero
          d * self.s - 1.0,
-         match self.pick { 0 => self.m, _ => d * self.m - 1.0 }]
+         match self.pick { 0 => self.m, _ => d * self.m - 1.0 },
+         // and of this, which reads no f64 field
+         self.one - self.n * (self.t * self.u - self.v * self.k)]
     }))]
     pub struct Product {
-        pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub least: f64, pub limit: f64, pub pick: f64,
+        pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub least: f64, pub limit: f64, pub pick: f64, pub one: f64,
         pub f: f32, pub g: f32, pub h: f64,
+        pub t: f32, pub u: f32, pub v: f32, pub k: f32,
         pub x: Param<f32>, pub y: Param<f32>, pub z: Param<f32>, pub w: Param<f32>,
-        pub s: Param<f32>, pub m: Param<f32>,
+        pub s: Param<f32>, pub m: Param<f32>, pub n: Param<f32>,
         pub hb: SelfBlock<Product, f32>,
     }
     #[arael::model]
@@ -473,10 +476,11 @@ mod promoted {
     pub fn make() -> Products {
         let mut w = Products::default();
         w.all.push(Product {
-            a: 4000.5, b: 3000.5, c: 4000.0, d: 3000.875, least: 0.2, limit: 1000.0, pick: 1.0,
+            a: 4000.5, b: 3000.5, c: 4000.0, d: 3000.875, least: 0.2, limit: 1000.0, pick: 1.0, one: 1.0,
             f: 4097.0, g: 4099.0, h: 16793602.5,
+            t: 4000.5, u: 3000.5, v: 4000.0, k: 3000.875,
             x: Param::new(1.0), y: Param::new(1.0), z: Param::new(1.0), w: Param::new(1.0),
-            s: Param::new(1.0), m: Param::new(1.0),
+            s: Param::new(1.0), m: Param::new(1.0), n: Param::new(1.0),
             hb: SelfBlock::new(),
         });
         w
@@ -485,13 +489,14 @@ mod promoted {
     /// arm it selects, f * g - h, and 1 / d.
     pub fn error(w: &Products) -> f32 {
         let p = w.all.iter().next().unwrap();
-        [p.x.value - 0.25, p.y.value - 0.25, p.z.value - 0.5, p.w.value - 0.25, p.s.value - 4.0, p.m.value - 4.0].into_iter().fold(0.0, |m, e| m.max(e.abs()))
+        [p.x.value - 0.25, p.y.value - 0.25, p.z.value - 0.5, p.w.value - 0.25, p.s.value - 4.0, p.m.value - 4.0, p.n.value - 4.0]
+            .into_iter().fold(0.0, |m, e| m.max(e.abs()))
     }
 }
 
-/// Products, the condition of a branch, the f32 factors of a row and its
-/// derivatives are computed in f64 where they read an f64 field, without
-/// `with_wide`.
+/// Products, the condition of a branch and the f32 factors of a row are
+/// computed in f64 where it reads an f64 field, and so are its derivatives,
+/// without `with_wide`.
 #[test]
 fn what_reads_an_f64_field_is_computed_in_f64() {
     let mut w = promoted::make();
