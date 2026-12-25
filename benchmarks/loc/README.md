@@ -67,8 +67,8 @@ explains it and the other columns.
 cannot be compared one on one.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/slam-loc-setup-dark.svg">
-  <img alt="Two bar charts, landmark SLAM and localization: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/slam-loc-setup-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.11.0/slam-loc-setup-dark.svg">
+  <img alt="Two bar charts, landmark SLAM and localization: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.11.0/slam-loc-setup-light.svg">
 </picture>
 
 The same two panels as the chart on the front page, with the setup drawn
@@ -125,20 +125,22 @@ export GLIBC_TUNABLES="glibc.malloc.arena_max=1:glibc.malloc.trim_threshold=6710
 | factrs LM             |    91.11 |   3(3) |   30.37 |     24.78 | 0.5 |    11.869 |       40.36 |    65.0 | 25269.0409 |
 | gtsam LM              |    85.66 |   3(3) |   28.55 |     27.95 | 0.2 |    13.389 |       32.36 |    58.9 | 25269.0409 |
 
-### Raspberry Pi 5 (2026-12-01; Cortex-A76, single core, 60 poses; ROUNDS=32, ARAEL_LAMBDA0=1e-2, default damping)
+### Raspberry Pi 5 (2026-12-25; Cortex-A76, single core, 60 poses; ROUNDS=32, ARAEL_LAMBDA0=1e-2, default damping)
+
+Ceres is 2.1.0 on this machine.
 
 | system                | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64 (band)   |     2.69 |   3(3) |    0.90 |      0.90 | 0.1 |     1.000 |        0.90 |     5.5 |  3274.6025 |
-| arael LM f32 (band)   |     2.70 |   3(3) |    0.90 |      0.90 | 0.0 |     1.003 |        0.90 |     4.8 |  3274.6025 |
-| symforce LM f32       |    18.05 |   3(3) |    6.02 |      1.34 | 1.0 |     1.492 |       15.23 |    18.2 |  3274.6025 |
-| symforce LM f64       |    19.62 |   3(3) |    6.54 |      1.34 | 1.7 |     1.494 |       16.76 |    20.5 |  3274.6025 |
-| g2o LM                |    16.08 |   3(3) |    5.36 |      4.03 | 0.2 |     4.489 |        7.85 |    10.1 |  3274.6025 |
-| ceres sparse_cholesky |    18.89 |   3(3) |    6.30 |      5.44 | 0.1 |     6.057 |       11.75 |    11.0 |  3274.6025 |
-| ceres sparse_schur    |    20.06 |   3(3) |    6.69 |      5.88 | 0.2 |     6.549 |       12.10 |    11.0 |  3274.6025 |
-| ceres iterative_schur\* |  19.77 |   3(3) |    6.59 |         - |   - |         - |       11.62 |    10.8 |  3274.6025 |
-| factrs LM             |    46.38 |   3(3) |   15.46 |     12.86 | 0.1 |    14.331 |       19.68 |    12.2 |  3274.6025 |
-| gtsam LM              |    44.01 |   3(3) |   14.67 |     13.85 | 0.2 |    15.431 |       16.49 |    15.4 |  3274.6025 |
+| arael LM f64 (band)   |     2.71 |   3(3) |    0.90 |      0.90 | 0.0 |     1.000 |        0.90 |     5.4 |  3274.6025 |
+| arael LM f32 (band)   |     2.70 |   3(3) |    0.90 |      0.90 | 0.0 |     1.000 |        0.90 |     4.7 |  3274.6025 |
+| symforce LM f32       |    18.22 |   3(3) |    6.07 |      1.71 | 0.2 |     1.892 |       14.41 |    18.3 |  3274.6025 |
+| symforce LM f64       |    20.24 |   3(3) |    6.75 |      1.82 | 0.1 |     2.012 |       16.11 |    20.6 |  3274.6025 |
+| g2o LM                |    16.12 |   3(3) |    5.37 |      4.24 | 0.1 |     4.698 |        7.87 |    10.0 |  3274.6025 |
+| ceres sparse_cholesky |    18.99 |   3(3) |    6.33 |      5.46 | 0.1 |     6.041 |       11.76 |    11.0 |  3274.6025 |
+| ceres sparse_schur    |    20.23 |   3(3) |    6.74 |      6.03 | 0.2 |     6.680 |       11.97 |    11.0 |  3274.6025 |
+| ceres iterative_schur\* |  19.93 |   3(3) |    6.64 |         - |   - |         - |       11.48 |    10.8 |  3274.6025 |
+| factrs LM             |    45.75 |   3(3) |   15.25 |     12.80 | 0.2 |    14.169 |       19.62 |    12.1 |  3274.6025 |
+| gtsam LM              |    44.58 |   3(3) |   14.86 |     14.26 | 0.3 |    15.783 |       16.94 |    15.3 |  3274.6025 |
 
 ### Raspberry Pi Zero (ARM1176, ARMv6, single core, 60 poses; ROUNDS=10, ARAEL_LAMBDA0=1e-2)
 

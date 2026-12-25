@@ -21,32 +21,32 @@
 # over the rounds. Their difference is the setup, which the second chart draws.
 # kind: "arael" solid blue bar, "other" neutral bar.
 PANELS = [
-    # 2026-12-01, 8 rounds (benchmarks/slam README, 1200-pose figure-8
+    # 2026-12-23, 8 rounds (benchmarks/slam README, 1200-pose figure-8
     # table). Best validated configuration per system: Ceres is sparse_cholesky
     # (its sparse_schur is slower on this scene, and iterative_schur is inexact
     # and misses the gate), SymForce is f64. The arael CG rows are inexact too,
     # and have no full-iter to plot.
     ("Landmark SLAM -- 1200 poses, 21.6k params (Apple M4 Pro)", 1, [
-        ("arael (f32)", 202.10, 444.57, "arael"),
-        ("arael (f64)", 320.09, 566.70, "arael"),
-        ("g2o (LM)", 1092.20, 1568.75, "other"),
-        ("Ceres (LM)", 1201.48, 1450.40, "other"),
-        ("factrs (LM)", 1400.62, 1756.03, "other"),
-        ("SymForce (f64)", 1694.03, 2400.52, "other"),
-        ("GTSAM (LM)", 1946.19, 2145.44, "other"),
+        ("arael (f32)", 201.66, 434.82, "arael"),
+        ("arael (f64)", 321.71, 569.23, "arael"),
+        ("g2o (LM)", 1101.79, 1584.56, "other"),
+        ("Ceres (LM)", 1202.32, 1467.80, "other"),
+        ("factrs (LM)", 1424.10, 1775.86, "other"),
+        ("SymForce (f64)", 1698.11, 2422.69, "other"),
+        ("GTSAM (LM)", 1933.00, 2133.60, "other"),
     ]),
-    # 2026-12-01, 32 rounds (benchmarks/loc README, Pi 5 table). Best
+    # 2026-12-25, 32 rounds (benchmarks/loc README, Pi 5 table). Best
     # validated configuration per system: Ceres is sparse_cholesky (a fixed
     # landmark map leaves nothing to marginalize, and iterative_schur is inexact),
     # SymForce is f64.
     ("Localization -- 60 poses, 360 params (Raspberry Pi 5)", 2, [
         ("arael (f32)", 0.90, 0.90, "arael"),
         ("arael (f64)", 0.90, 0.90, "arael"),
-        ("SymForce (f64)", 1.34, 16.76, "other"),
-        ("g2o (LM)", 4.03, 7.85, "other"),
-        ("Ceres (LM)", 5.44, 11.75, "other"),
-        ("factrs (LM)", 12.86, 19.68, "other"),
-        ("GTSAM (LM)", 13.85, 16.49, "other"),
+        ("SymForce (f64)", 1.82, 16.11, "other"),
+        ("g2o (LM)", 4.24, 7.87, "other"),
+        ("Ceres (LM)", 5.46, 11.76, "other"),
+        ("factrs (LM)", 12.80, 19.62, "other"),
+        ("GTSAM (LM)", 14.26, 16.94, "other"),
     ]),
 ]
 
@@ -55,22 +55,22 @@ PANELS = [
 # Per panel: (title, value decimals, [(label, peak_mb, kind)])
 MEM_PANELS = [
     ("Landmark SLAM -- peak process memory", 1, [
-        ("arael (f32)", 180.1, "arael"),
-        ("arael (f64)", 293.8, "arael"),
-        ("Ceres (LM)", 461.0, "other"),
+        ("arael (f32)", 179.5, "arael"),
+        ("arael (f64)", 291.0, "arael"),
+        ("Ceres (LM)", 472.7, "other"),
         ("g2o (LM)", 729.9, "other"),
-        ("SymForce (f64)", 832.0, "other"),
-        ("factrs (LM)", 864.3, "other"),
+        ("SymForce (f64)", 831.9, "other"),
+        ("factrs (LM)", 866.6, "other"),
         ("GTSAM (LM)", 4727.7, "other"),
     ]),
     ("Localization -- peak process memory", 1, [
-        ("arael (f32)", 4.8, "arael"),
-        ("arael (f64)", 5.5, "arael"),
-        ("g2o (LM)", 10.1, "other"),
+        ("arael (f32)", 4.7, "arael"),
+        ("arael (f64)", 5.4, "arael"),
+        ("g2o (LM)", 10.0, "other"),
         ("Ceres (LM)", 11.0, "other"),
-        ("factrs (LM)", 12.2, "other"),
-        ("GTSAM (LM)", 15.4, "other"),
-        ("SymForce (f64)", 20.5, "other"),
+        ("factrs (LM)", 12.1, "other"),
+        ("GTSAM (LM)", 15.3, "other"),
+        ("SymForce (f64)", 20.6, "other"),
     ]),
 ]
 

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="301" viewBox="0 0 880 301" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="879" height="300" rx="8" fill="#1a1a19" stroke="#2c2c2a"/>
+<text x="18" y="30" font-size="15" font-weight="600" fill="#ffffff">Landmark SLAM and localization: per-iteration cost and one-time setup</text>
+<text x="862" y="30" font-size="11.5" text-anchor="end" fill="#908f88">arael 0.11.0</text>
+<text x="18" y="48" font-size="11.5" fill="#c0bfb8">Solid: one complete iteration. Faded: the setup, paid once. Together they are what the first iteration costs.</text>
+<text x="18" y="70" font-size="12.5" font-weight="600" fill="#ffffff">Landmark SLAM -- 1200 poses, 21.6k params (Apple M4 Pro)</text>
+<line x1="110.0" y1="78" x2="110.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="110.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="193.3" y1="78" x2="193.3" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="193.3" y="226" font-size="10" text-anchor="middle" fill="#908f88">900</text>
+<line x1="276.7" y1="78" x2="276.7" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="276.7" y="226" font-size="10" text-anchor="middle" fill="#908f88">1800</text>
+<line x1="360.0" y1="78" x2="360.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="360.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">2700 ms</text>
+<text x="102" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael (f32)</text>
+<path d="M110,81.5 L125.67222222222222,81.5 Q128.67222222222222,81.5 128.67222222222222,84.5 L128.67222222222222,90.5 Q128.67222222222222,93.5 125.67222222222222,93.5 L110,93.5 Z" fill="#3987e5"/>
+<path d="M130.67222222222222,81.5 L149.2611111111111,81.5 Q152.2611111111111,81.5 152.2611111111111,84.5 L152.2611111111111,90.5 Q152.2611111111111,93.5 149.2611111111111,93.5 L130.67222222222222,93.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="158.3" y="91.0" font-size="10.5" font-weight="600" fill="#ffffff">201.7 + 233.2</text>
+<text x="102" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael (f64)</text>
+<path d="M110,100.5 L136.78796296296295,100.5 Q139.78796296296295,100.5 139.78796296296295,103.5 L139.78796296296295,109.5 Q139.78796296296295,112.5 136.78796296296295,112.5 L110,112.5 Z" fill="#3987e5"/>
+<path d="M141.78796296296295,100.5 L161.7064814814815,100.5 Q164.7064814814815,100.5 164.7064814814815,103.5 L164.7064814814815,109.5 Q164.7064814814815,112.5 161.7064814814815,112.5 L141.78796296296295,112.5 Z" fill="#3987e5" fill-opacity="0.38"/>
+<text x="170.7" y="110.0" font-size="10.5" font-weight="600" fill="#ffffff">321.7 + 247.5</text>
+<text x="102" y="129.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (LM)</text>
+<path d="M110,119.5 L209.0175925925926,119.5 Q212.0175925925926,119.5 212.0175925925926,122.5 L212.0175925925926,128.5 Q212.0175925925926,131.5 209.0175925925926,131.5 L110,131.5 Z" fill="#77766f"/>
+<path d="M214.0175925925926,119.5 L255.71851851851852,119.5 Q258.7185185185185,119.5 258.7185185185185,122.5 L258.7185185185185,128.5 Q258.7185185185185,131.5 255.71851851851852,131.5 L214.0175925925926,131.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="264.7" y="129.0" font-size="10.5" fill="#ffffff">1101.8 + 482.8</text>
+<text x="102" y="148.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres (LM)</text>
+<path d="M110,138.5 L218.32592592592593,138.5 Q221.32592592592593,138.5 221.32592592592593,141.5 L221.32592592592593,147.5 Q221.32592592592593,150.5 218.32592592592593,150.5 L110,150.5 Z" fill="#77766f"/>
+<path d="M223.32592592592593,138.5 L244.9074074074074,138.5 Q247.9074074074074,138.5 247.9074074074074,141.5 L247.9074074074074,147.5 Q247.9074074074074,150.5 244.9074074074074,150.5 L223.32592592592593,150.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="253.9" y="148.0" font-size="10.5" fill="#ffffff">1202.3 + 265.5</text>
+<text x="102" y="167.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">factrs (LM)</text>
+<path d="M110,157.5 L238.8611111111111,157.5 Q241.8611111111111,157.5 241.8611111111111,160.5 L241.8611111111111,166.5 Q241.8611111111111,169.5 238.8611111111111,169.5 L110,169.5 Z" fill="#77766f"/>
+<path d="M243.8611111111111,157.5 L273.43148148148146,157.5 Q276.43148148148146,157.5 276.43148148148146,160.5 L276.43148148148146,166.5 Q276.43148148148146,169.5 273.43148148148146,169.5 L243.8611111111111,169.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="282.4" y="167.0" font-size="10.5" fill="#ffffff">1424.1 + 351.8</text>
+<text x="102" y="186.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">SymForce (f64)</text>
+<path d="M110,176.5 L264.23240740740744,176.5 Q267.23240740740744,176.5 267.23240740740744,179.5 L267.23240740740744,185.5 Q267.23240740740744,188.5 264.23240740740744,188.5 L110,188.5 Z" fill="#77766f"/>
+<path d="M269.23240740740744,176.5 L333.3231481481482,176.5 Q336.3231481481482,176.5 336.3231481481482,179.5 L336.3231481481482,185.5 Q336.3231481481482,188.5 333.3231481481482,188.5 L269.23240740740744,188.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="342.3" y="186.0" font-size="10.5" fill="#ffffff">1698.1 + 724.6</text>
+<text x="102" y="205.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">GTSAM (LM)</text>
+<path d="M110,195.5 L285.9814814814815,195.5 Q288.9814814814815,195.5 288.9814814814815,198.5 L288.9814814814815,204.5 Q288.9814814814815,207.5 285.9814814814815,207.5 L110,207.5 Z" fill="#77766f"/>
+<path d="M290.9814814814815,195.5 L306.55555555555554,195.5 Q309.55555555555554,195.5 309.55555555555554,198.5 L309.55555555555554,204.5 Q309.55555555555554,207.5 306.55555555555554,207.5 L290.9814814814815,207.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="315.6" y="205.0" font-size="10.5" fill="#ffffff">1933.0 + 200.6</text>
+<text x="444" y="70" font-size="12.5" font-weight="600" fill="#ffffff">Localization -- 60 poses, 360 params (Raspberry Pi 5)</text>
+<line x1="536.0" y1="78" x2="536.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="536.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">0</text>
+<line x1="586.0" y1="78" x2="586.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="586.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">5</text>
+<line x1="636.0" y1="78" x2="636.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="636.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">10</text>
+<line x1="686.0" y1="78" x2="686.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="686.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">15</text>
+<line x1="736.0" y1="78" x2="736.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="736.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">20</text>
+<line x1="786.0" y1="78" x2="786.0" y2="214" stroke="#2c2c2a" stroke-width="1"/>
+<text x="786.0" y="226" font-size="10" text-anchor="middle" fill="#908f88">25 ms</text>
+<text x="528" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael (f32)</text>
+<path d="M536,81.5 L542.0,81.5 Q545.0,81.5 545.0,84.5 L545.0,90.5 Q545.0,93.5 542.0,93.5 L536,93.5 Z" fill="#3987e5"/>
+<text x="553.0" y="91.0" font-size="10.5" font-weight="600" fill="#ffffff">0.90 + 0.00</text>
+<text x="528" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#ffffff">arael (f64)</text>
+<path d="M536,100.5 L542.0,100.5 Q545.0,100.5 545.0,103.5 L545.0,109.5 Q545.0,112.5 542.0,112.5 L536,112.5 Z" fill="#3987e5"/>
+<text x="553.0" y="110.0" font-size="10.5" font-weight="600" fill="#ffffff">0.90 + 0.00</text>
+<text x="528" y="129.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">SymForce (f64)</text>
+<path d="M536,119.5 L551.2,119.5 Q554.2,119.5 554.2,122.5 L554.2,128.5 Q554.2,131.5 551.2,131.5 L536,131.5 Z" fill="#77766f"/>
+<path d="M556.2,119.5 L696.1,119.5 Q699.1,119.5 699.1,122.5 L699.1,128.5 Q699.1,131.5 696.1,131.5 L556.2,131.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="705.1" y="129.0" font-size="10.5" fill="#ffffff">1.82 + 14.29</text>
+<text x="528" y="148.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">g2o (LM)</text>
+<path d="M536,138.5 L575.4,138.5 Q578.4,138.5 578.4,141.5 L578.4,147.5 Q578.4,150.5 575.4,150.5 L536,150.5 Z" fill="#77766f"/>
+<path d="M580.4,138.5 L613.6999999999999,138.5 Q616.6999999999999,138.5 616.6999999999999,141.5 L616.6999999999999,147.5 Q616.6999999999999,150.5 613.6999999999999,150.5 L580.4,150.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="622.7" y="148.0" font-size="10.5" fill="#ffffff">4.24 + 3.63</text>
+<text x="528" y="167.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">Ceres (LM)</text>
+<path d="M536,157.5 L587.6,157.5 Q590.6,157.5 590.6,160.5 L590.6,166.5 Q590.6,169.5 587.6,169.5 L536,169.5 Z" fill="#77766f"/>
+<path d="M592.6,157.5 L652.6,157.5 Q655.6,157.5 655.6,160.5 L655.6,166.5 Q655.6,169.5 652.6,169.5 L592.6,169.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="661.6" y="167.0" font-size="10.5" fill="#ffffff">5.46 + 6.30</text>
+<text x="528" y="186.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">factrs (LM)</text>
+<path d="M536,176.5 L661.0,176.5 Q664.0,176.5 664.0,179.5 L664.0,185.5 Q664.0,188.5 661.0,188.5 L536,188.5 Z" fill="#77766f"/>
+<path d="M666.0,176.5 L731.2,176.5 Q734.2,176.5 734.2,179.5 L734.2,185.5 Q734.2,188.5 731.2,188.5 L666.0,188.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="740.2" y="186.0" font-size="10.5" fill="#ffffff">12.80 + 6.82</text>
+<text x="528" y="205.0" font-size="11.5" text-anchor="end" fill="#c0bfb8">GTSAM (LM)</text>
+<path d="M536,195.5 L675.6,195.5 Q678.6,195.5 678.6,198.5 L678.6,204.5 Q678.6,207.5 675.6,207.5 L536,207.5 Z" fill="#77766f"/>
+<path d="M680.6,195.5 L704.4000000000001,195.5 Q707.4000000000001,195.5 707.4000000000001,198.5 L707.4000000000001,204.5 Q707.4000000000001,207.5 704.4000000000001,207.5 L680.6,207.5 Z" fill="#77766f" fill-opacity="0.38"/>
+<text x="713.4" y="205.0" font-size="10.5" fill="#ffffff">14.26 + 2.68</text>
+<text x="18" y="249" font-size="10.5" fill="#908f88">Setup is assembly, ordering and symbolic factorization: done once, reused by every later iteration. arael's band solver has almost none to do.</text>
+<text x="18" y="263" font-size="10.5" fill="#908f88">Every bar reaches its problem's common optimum, cross-validated against all systems.</text>
+<text x="18" y="277" font-size="10.5" fill="#908f88">arael factorizes the whole SLAM system under nested dissection and solves the localization panel with its band solver.</text>
+</svg>

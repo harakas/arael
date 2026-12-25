@@ -43,15 +43,15 @@ PANELS = [
         ("factrs (LM)", 24.78, 40.36, "other"),
         ("GTSAM (LM)", 27.95, 32.36, "other"),
     ]),
-    # Pi 5 panel: 2026-12-01, 32 rounds.
+    # Pi 5 panel: 2026-12-25, 32 rounds.
     ("60 poses, 360 params -- Raspberry Pi 5", 2, (24.0, 6.0), [
         ("arael (f32)", 0.90, 0.90, "arael"),
         ("arael (f64)", 0.90, 0.90, "arael"),
-        ("SymForce (f64)", 1.34, 16.76, "other"),
-        ("g2o (LM)", 4.03, 7.85, "other"),
-        ("Ceres (LM)", 5.44, 11.75, "other"),
-        ("factrs (LM)", 12.86, 19.68, "other"),
-        ("GTSAM (LM)", 13.85, 16.49, "other"),
+        ("SymForce (f64)", 1.82, 16.11, "other"),
+        ("g2o (LM)", 4.24, 7.87, "other"),
+        ("Ceres (LM)", 5.46, 11.76, "other"),
+        ("factrs (LM)", 12.80, 19.62, "other"),
+        ("GTSAM (LM)", 14.26, 16.94, "other"),
     ]),
     # Pi Zero panel: 2026-10-04, min of 10 rounds.
     ("60 poses, 360 params -- Raspberry Pi Zero (ARMv6)", 1, (600.0, 200.0), [
