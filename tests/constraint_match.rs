@@ -7,6 +7,8 @@
 //     for every kind, inlier and outlier;
 //   - a `match` in a residual body follows the taken arm's value and
 //     slope, and a kind no arm covers panics;
+//   - a `match` or `branch` can use the value of another on the same
+//     condition;
 //   - a fit with a `match` loss agrees with the direct-kernel fits.
 
 use arael::model::{Param, SelfBlock};
@@ -354,4 +356,67 @@ fn fit_match_loss_agrees_with_direct_kernels() {
     let mut m1 = LineM { a: Param::new(at[0]), b: Param::new(at[1]), data: data.clone(), k: 0.25, kind: 1 };
     let mut c = LineC { a: Param::new(at[0]), b: Param::new(at[1]), data, k: 0.25 };
     assert_same("fit kind 1 / cauchy", fit_passes(&mut m1, &at), fit_passes(&mut c, &at));
+}
+
+// --- Values of a `match` and a `branch` used in others on the same
+// condition, and by two fields crosswise ---
+
+#[arael::model]
+#[arael(constraint(hb, {
+    let e = match reuse.kind { 0 => reuse.m * reuse.x, _ => reuse.x };
+    let f = branch(reuse.y, e * reuse.y, reuse.x);
+    let t = match reuse.other { 0 => reuse.x * reuse.y, _ => reuse.y };
+    [e, match reuse.kind { 0 => e * reuse.y, _ => reuse.y },
+     f, branch(reuse.y, f * reuse.x, e),
+     t, match reuse.kind { 0 => t * reuse.x, _ => reuse.m },
+     match reuse.other { 0 => e * reuse.y, _ => reuse.x }]
+}))]
+struct Reuse {
+    kind: u32,
+    other: u32,
+    m: f64,
+    x: Param<f64>,
+    y: Param<f64>,
+    hb: SelfBlock<Reuse>,
+}
+
+#[arael::model]
+#[arael(root)]
+struct ReuseRows {
+    rows: refs::Vec<Reuse>,
+}
+
+#[test]
+fn a_switch_uses_the_value_of_another_on_its_condition() {
+    let m = 1.5;
+    for (kind, other, y0) in [(0, 0, 0.7), (0, 1, 0.7), (1, 0, 0.7), (1, 1, 0.7), (0, 0, -0.7), (1, 1, -0.7)] {
+        let rows = |x: f64, y: f64| {
+            let e = if kind == 0 { m * x } else { x };
+            let f = if y >= 0.0 { e * y } else { x };
+            let t = if other == 0 { x * y } else { y };
+            [e, if kind == 0 { e * y } else { y },
+             f, if y >= 0.0 { f * x } else { e },
+             t, if kind == 0 { t * x } else { m },
+             if other == 0 { e * y } else { x }]
+        };
+        let (x0, h) = (2.0, 1e-5);
+        let r = rows(x0, y0);
+        let slope = |dx: f64, dy: f64| -> Vec<f64> {
+            rows(x0 + dx, y0 + dy).iter().zip(rows(x0 - dx, y0 - dy)).map(|(a, b)| (a - b) / (2.0 * h)).collect()
+        };
+        let j = [slope(h, 0.0), slope(0.0, h)];
+        let dot = |a: &[f64], b: &[f64]| 2.0 * a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+
+        let mut w = ReuseRows { rows: refs::Vec::new() };
+        w.rows.push(Reuse { kind, other, m, x: Param::new(x0), y: Param::new(y0), hb: SelfBlock::new() });
+        let (cost, g, hess) = passes(&mut w);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-7 * (1.0 + b.abs());
+        assert!(near(cost, dot(&r, &r) / 2.0), "{kind} {other} {y0}: cost {cost}");
+        for a in 0..2 {
+            assert!(near(g[a], dot(&j[a], &r)), "{kind} {other} {y0}: gradient {g:?}");
+            for b in 0..2 {
+                assert!(near(hess[a * 2 + b], dot(&j[a], &j[b])), "{kind} {other} {y0}: Hessian {hess:?}");
+            }
+        }
+    }
 }

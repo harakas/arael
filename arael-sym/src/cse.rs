@@ -521,6 +521,65 @@ fn collect_switches(e: &E, out: &mut Vec<E>) {
     collect_switches(key, out);
 }
 
+/// Per switch, those of `switches` whose value has to be there first: the
+/// ones in its key, and the ones in a `let` that it reads, in an arm say, or
+/// that such a `let` reads.
+fn switch_needs(switches: &[E], inters: &[Intermediate]) -> Vec<BTreeSet<usize>> {
+    type Lets<'a> = HashMap<&'a str, (&'a E, Option<BTreeSet<usize>>)>;
+    fn held(e: &E, switches: &[E]) -> BTreeSet<usize> {
+        let mut found = Vec::new();
+        collect_switches(e, &mut found);
+        found.iter().filter_map(|f| switches.iter().position(|s| s == f)).collect()
+    }
+    fn through_lets(e: &E, switches: &[E], lets: &mut Lets) -> BTreeSet<usize> {
+        let mut needs = BTreeSet::new();
+        for name in e.free_vars() {
+            let Some((expr, known)) = lets.get(name.as_str()) else { continue };
+            let of_let = match known {
+                Some(n) => n.clone(),
+                None => {
+                    let expr = *expr;
+                    let mut n = held(expr, switches);
+                    n.extend(through_lets(expr, switches, lets));
+                    lets.get_mut(name.as_str()).expect("the let looked up above").1 = Some(n.clone());
+                    n
+                }
+            };
+            needs.extend(of_let);
+        }
+        needs
+    }
+    let mut lets: Lets = inters.iter().filter_map(Intermediate::as_let).map(|(n, e)| (n, (e, None))).collect();
+    switches.iter().map(|s| {
+        let (Expr::Select { index: key, .. } | Expr::Branch(key, _, _)) = s.as_ref() else { unreachable!() };
+        let mut needs = held(key, switches);
+        needs.extend(through_lets(s, switches, &mut lets));
+        needs
+    }).collect()
+}
+
+/// Whether one of the switches `from` has to come after one of `to`, by
+/// `needs` and with every switch of a group in `groups` computed at once.
+fn comes_after<'a>(
+    from: &[usize], to: &[usize], needs: &[BTreeSet<usize>], groups: impl Iterator<Item = &'a [usize]> + Clone,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut todo = from.to_vec();
+    while let Some(m) = todo.pop() {
+        for n in &needs[m] {
+            for &n in groups.clone().find(|g| g.contains(n)).unwrap_or(std::slice::from_ref(n)) {
+                if to.contains(&n) {
+                    return true;
+                }
+                if seen.insert(n) {
+                    todo.push(n);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Every distinct precision scope at this scope level, in first-appearance
 /// order: not inside a switch's arms (that arm's business) and not inside
 /// another scope (already f64).
@@ -722,7 +781,8 @@ pub fn cse(exprs: &[E]) -> (Vec<(String, E)>, Vec<E>) {
 /// A subexpression used only inside select arms is never hoisted above
 /// the match; one used outside as well is hoisted once and reused inside.
 /// Every select on one index across the batch fuses into a single
-/// [`Intermediate::Match`] yielding one value per select, and CSE runs
+/// [`Intermediate::Match`] yielding one value per select (one that uses
+/// another's value goes into a second match), and CSE runs
 /// again inside each arm over that arm's values, so nested selects fuse
 /// inside their arm the same way. Names are unique across the whole
 /// result, nested scopes included. Returns the statements to emit, in
@@ -955,6 +1015,8 @@ fn cse_scope(exprs: &[E], counter: &mut usize, scoped: bool, wide_ft: &str) -> (
     // Fuse: every select at this scope level becomes part of one match
     // per (index, arm count, default presence), in first-appearance
     // order. Each member select is replaced by the name its match binds.
+    // One that needs the value of another, in an arm say, cannot be in the
+    // same match: it takes the next.
     let mut switches: Vec<E> = Vec::new();
     for r in &results {
         collect_switches(r, &mut switches);
@@ -964,22 +1026,29 @@ fn cse_scope(exprs: &[E], counter: &mut usize, scoped: bool, wide_ft: &str) -> (
             collect_switches(expr, &mut switches);
         }
     }
-    // (switch, arm count, default present, member nodes)
-    let mut groups: Vec<(Switch, usize, bool, Vec<E>)> = Vec::new();
-    for s in switches {
+    let needs = switch_needs(&switches, &intermediates);
+    // (switch, arm count, default present, the members' places in `switches`)
+    let mut groups: Vec<(Switch, usize, bool, Vec<usize>)> = Vec::new();
+    for (i, s) in switches.iter().enumerate() {
         let (switch, n_arms, has_default) = match s.as_ref() {
             Expr::Select { index, arms, default } =>
                 (Switch::Index(index.clone()), arms.len(), default.is_some()),
             Expr::Branch(q, _, _) => (Switch::Sign(q.clone()), 1, true),
             _ => unreachable!(),
         };
-        match groups.iter_mut()
-            .find(|(k, n, d, _)| *k == switch && *n == n_arms && *d == has_default) {
-            Some(g) => g.3.push(s.clone()),
-            None => groups.push((switch, n_arms, has_default, vec![s.clone()])),
+        let all = groups.iter().map(|g| g.3.as_slice());
+        let place = groups.iter().position(|(k, n, d, members)| {
+            *k == switch && *n == n_arms && *d == has_default
+                && !comes_after(&[i], members, &needs, all.clone())
+                && !comes_after(members, &[i], &needs, all.clone())
+        });
+        match place {
+            Some(g) => groups[g].3.push(i),
+            None => groups.push((switch, n_arms, has_default, vec![i])),
         }
     }
     for (switch, n_arms, has_default, members) in groups {
+        let members: Vec<&E> = members.iter().map(|&i| &switches[i]).collect();
         let names: Vec<String> = members.iter().map(|_| {
             let n = format!("__m{}", *counter);
             *counter += 1;
@@ -1639,6 +1708,78 @@ mod tests {
         let mut visits = 0;
         e.for_each_node_while(&mut |_| { visits += 1; true });
         assert_eq!(visits, e.dag_size());
+    }
+
+    /// How many matches the CSE of `exprs` gives, and `exprs` again from its
+    /// statements: every name replaced by what an earlier one computes.
+    fn inlined(exprs: &[E]) -> (usize, Vec<E>) {
+        let (code, values) = cse_scoped(exprs);
+        let matches = code.iter().filter(|i| matches!(i, Intermediate::Match { .. })).count();
+        let mut names: Vec<(E, E)> = Vec::new();
+        fn run(code: &[Intermediate], names: &mut Vec<(E, E)>) {
+            let put = |e: &E, names: &[(E, E)]| names.iter().rev().fold(e.clone(), |e, (n, v)| replace(&e, n, v));
+            for it in code {
+                match it {
+                    Intermediate::Let { name, expr } => {
+                        let v = put(expr, names);
+                        names.push((symbol(name), v));
+                    }
+                    Intermediate::Match { switch, names: outputs, arms, default } => {
+                        let key = put(switch.expr(), names);
+                        let mut arm = |a: &Arm| -> Vec<E> {
+                            let mut inner = names.clone();
+                            run(&a.inters, &mut inner);
+                            a.values.iter().map(|v| put(v, &inner)).collect()
+                        };
+                        let arms: Vec<Vec<E>> = arms.iter().map(&mut arm).collect();
+                        let default = default.as_ref().map(&mut arm);
+                        for (o, name) in outputs.iter().enumerate() {
+                            let of = |a: &Vec<E>| a[o].clone();
+                            let v = match switch {
+                                Switch::Index(_) => select(key.clone(), arms.iter().map(of).collect(), default.as_ref().map(of)),
+                                Switch::Sign(_) => crate::branch(key.clone(), of(&arms[0]), of(default.as_ref().unwrap())),
+                            };
+                            names.push((symbol(name), v));
+                        }
+                    }
+                    Intermediate::Wide { .. } => unreachable!("no scopes here"),
+                }
+            }
+        }
+        run(&code, &mut names);
+        (matches, values.iter().map(|v| names.iter().rev().fold(v.clone(), |e, (n, x)| replace(&e, n, x))).collect())
+    }
+
+    /// A switch that uses the value of another on its own condition is in a
+    /// match behind it, also where the two use each other's kind crosswise.
+    /// The rest of a kind is still one match.
+    #[test]
+    fn a_switch_in_need_of_another_comes_after_it() {
+        let s = |n: &str| symbol(n);
+        let at = |k: f64, j: f64| -> std::collections::HashMap<&str, f64> {
+            [("k", k), ("j", j), ("p", 2.0), ("q", 3.0), ("r", 5.0), ("x", 7.0), ("y", 11.0)].into()
+        };
+        type Switched = fn(&E, E, E) -> E;
+        let by_index: Switched = |i, a, b| select(i.clone(), vec![b], Some(a));
+        let by_sign: Switched = |i, a, b| crate::branch(i.clone() - 0.5, a, b);
+        for on in [by_index, by_sign] {
+            let (k, j) = (s("k"), s("j"));
+            let e = on(&k, s("p") * s("x"), s("x"));
+            let own = vec![e.clone(), on(&k, e.clone() * s("y"), s("y")), on(&k, s("r"), s("q"))];
+            let chain = vec![e.clone(), on(&k, on(&j, e * s("y"), s("q")) * s("p"), s("y"))];
+            let (t1, s2) = (on(&j, s("p") * s("q"), s("r")), on(&k, s("p") * s("r"), s("q")));
+            let (s1, t2) = (on(&k, t1.clone() * s("x"), s("y")), on(&j, s2.clone() * s("y"), s("x")));
+            let crossed = vec![s1, t1, t2, s2];
+            for (what, exprs, matches) in [("own", own, 2), ("chain", chain, 2), ("crossed", crossed, 3)] {
+                let (n, inlined) = inlined(&exprs);
+                assert_eq!(n, matches, "{what}");
+                for (a, b) in exprs.iter().zip(&inlined) {
+                    for (k, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+                        assert_eq!(a.eval(&at(k, j)).unwrap(), b.eval(&at(k, j)).unwrap(), "{what}, {k} {j}: {b}");
+                    }
+                }
+            }
+        }
     }
 
     /// A value in a scope and its derivative outside it are switched by one
