@@ -318,3 +318,54 @@ fn a_model_no_arm_covers_panics() {
     d.cams[0].model = 7;
     passes(&mut d);
 }
+
+// --- The match in a branch that is off, beside a row that is on. ---
+
+#[arael::model]
+#[arael(constraint(hb, {
+    [branch(gated.gate, match gated.index { 0 => gated.x, 1 => gated.x * gated.y }, 0.0), gated.y]
+}))]
+struct Gated {
+    gate: f64,
+    index: f64,
+    x: Param<f64>,
+    y: Param<f64>,
+    hb: SelfBlock<Gated>,
+}
+
+#[arael::model]
+#[arael(root)]
+struct GatedRows {
+    rows: refs::Vec<Gated>,
+}
+
+/// The index of a match that is not taken is not looked at: no arm covers
+/// 7, and 0.5 and NaN are no index.
+#[test]
+fn the_index_of_an_untaken_match_can_be_anything() {
+    let passes = |gate: f64, index: f64| {
+        let mut m = GatedRows { rows: refs::Vec::new() };
+        m.rows.push(Gated { gate, index, x: Param::new(2.0), y: Param::new(3.0), hb: SelfBlock::new() });
+        let mut x = Vec::new();
+        m.serialize(&mut x);
+        let (mut g, mut h) = (vec![0.0; 2], vec![0.0; 4]);
+        assert_eq!(m.calc_grad_hessian_dense(&x, &mut g, &mut h), m.calc_cost(&x));
+        (g, h)
+    };
+    // r = [x, y], then r = [x * y, y]
+    assert_eq!(passes(1.0, 0.0), (vec![4.0, 6.0], vec![2.0, 0.0, 0.0, 2.0]));
+    assert_eq!(passes(1.0, 1.0), (vec![36.0, 30.0], vec![18.0, 12.0, 12.0, 10.0]));
+    for index in [0.0, 1.0, 7.0, 0.5, f64::NAN] {
+        assert_eq!(passes(-1.0, index), (vec![0.0, 6.0], vec![0.0, 0.0, 0.0, 2.0]), "index {index}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "select index")]
+fn a_taken_match_needs_an_index() {
+    let mut m = GatedRows { rows: refs::Vec::new() };
+    m.rows.push(Gated { gate: 1.0, index: 0.5, x: Param::new(2.0), y: Param::new(3.0), hb: SelfBlock::new() });
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    m.calc_grad_hessian_dense(&x, &mut [0.0; 2], &mut [0.0; 4]);
+}

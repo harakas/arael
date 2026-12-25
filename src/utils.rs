@@ -177,6 +177,20 @@ pub trait Float : num::Float + std::fmt::Debug + num::NumCast + std::ops::AddAss
 /// else is a model bug and panics rather than silently taking arm 0.
 pub trait SelectIndex {
     fn select_index(self) -> i64;
+
+    /// [`select_index`](Self::select_index), or `None` where that panics.
+    ///
+    /// ```
+    /// use arael::utils::SelectIndex;
+    /// assert_eq!(2.0f32.try_select_index(), Some(2));
+    /// assert_eq!(2.5f32.try_select_index(), None);
+    /// ```
+    fn try_select_index(self) -> Option<i64>
+    where
+        Self: Sized,
+    {
+        Some(self.select_index())
+    }
 }
 
 macro_rules! select_index_int {
@@ -194,10 +208,12 @@ macro_rules! select_index_float {
         impl SelectIndex for $t {
             #[inline]
             fn select_index(self) -> i64 {
-                if !self.is_finite() || self.fract() != 0.0 {
-                    panic!("select index {} is not an integer", self);
-                }
-                self as i64
+                self.try_select_index()
+                    .unwrap_or_else(|| panic!("select index {} is not an integer", self))
+            }
+            #[inline]
+            fn try_select_index(self) -> Option<i64> {
+                (self.is_finite() && self.fract() == 0.0).then_some(self as i64)
             }
         }
     )* };

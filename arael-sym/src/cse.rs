@@ -112,51 +112,6 @@ impl Intermediate {
     }
 }
 
-/// Split statements into those `needed` takes, transitively, and the rest,
-/// each in its order: the first compute every name in `needed` on their own.
-/// A [`Wide`](Intermediate::Wide) block of which only some values are needed
-/// is split in two, and what both halves read inside it is in both.
-///
-/// ```
-/// use arael_sym::{cse::{cse_scoped, split_needed}, symbols, with_wide};
-/// let (a, b, x) = symbols!(a, b, x);
-/// // one block computes both scopes
-/// let (code, values) = cse_scoped(&[with_wide(a * b), with_wide(x.clone() * x)]);
-/// assert_eq!(code.len(), 1);
-/// let (first, rest) = split_needed(code, values[0].free_vars());
-/// assert_eq!((first.len(), rest.len()), (1, 1));
-/// assert_eq!(first[0].names(), [values[0].to_string()]);
-/// assert_eq!(rest[0].names(), [values[1].to_string()]);
-/// ```
-pub fn split_needed(inters: Vec<Intermediate>, mut needed: BTreeSet<String>) -> (Vec<Intermediate>, Vec<Intermediate>) {
-    let (mut first, mut rest) = (Vec::new(), Vec::new());
-    for it in inters.into_iter().rev() {
-        let (wanted, other) = match it {
-            Intermediate::Wide { names, witness, wide_ft, inters, values } => {
-                let half = |of_first: bool| {
-                    let (names, values): (Vec<_>, Vec<_>) = names.iter().cloned().zip(values.iter().cloned())
-                        .filter(|(n, _)| needed.contains(n) == of_first).unzip();
-                    let reads = values.iter().flat_map(|v| v.free_vars()).collect();
-                    let (inters, _) = split_needed(inters.clone(), reads);
-                    (!names.is_empty()).then(|| Intermediate::Wide {
-                        names, witness: witness.clone(), wide_ft: wide_ft.clone(), inters, values })
-                };
-                (half(true), half(false))
-            }
-            it if it.names().iter().any(|n| needed.contains(*n)) => (Some(it), None),
-            it => (None, Some(it)),
-        };
-        if let Some(it) = wanted {
-            needed.extend(it.free_vars());
-            first.push(it);
-        }
-        rest.extend(other);
-    }
-    first.reverse();
-    rest.reverse();
-    (first, rest)
-}
-
 /// Whether `e` is a [`with_wide`](crate::with_wide) scope, which the CSE
 /// never looks into: its inside is another scalar's business.
 fn is_wide(e: &E) -> bool {
@@ -785,6 +740,46 @@ pub fn cse_scoped(exprs: &[E]) -> (Vec<Intermediate>, Vec<E>) {
 pub fn cse_scoped_wide(exprs: &[E], wide_ft: &str) -> (Vec<Intermediate>, Vec<E>) {
     let mut counter = 0usize;
     cse_scope(exprs, &mut counter, true, wide_ft)
+}
+
+/// [`cse_scoped_wide`] of `exprs` that are computed only where the condition
+/// `q` is `>= 0`: the statements of `q` and `q` rewritten, to come before the
+/// test, and the statements of `exprs` and `exprs` rewritten, to come behind
+/// it. What is computed for `q` in any case is reused in `exprs`. All else is
+/// behind the test, as in the arm of a [`branch`](crate::branch) on `q`.
+///
+/// ```
+/// use arael_sym::{cse::cse_guarded, sin, symbols};
+/// let (a, b, x) = symbols!(a, b, x);
+/// let q = a * b;
+/// let rows = [q.clone() * sin(x.clone()), sin(x) + 1.0];
+/// let ((before, q), (behind, values)) = cse_guarded(&q, &rows, "f64");
+/// // let __x0 = a * b; if __x0 >= 0 { let __x3 = x.sin(); [__x3 * __x0, __x3 + 1] }
+/// assert_eq!((before[0].to_rust("f64"), q.to_string()), ("let __x0 = a * b;".into(), "__x0".into()));
+/// assert_eq!(behind[0].to_rust("f64"), "let __x3 = x.sin();");
+/// assert_eq!((values[0].to_string(), values[1].to_string()), ("__x3 * __x0".into(), "__x3 + 1".into()));
+/// ```
+#[allow(clippy::type_complexity)]
+pub fn cse_guarded(q: &E, exprs: &[E], wide_ft: &str) -> ((Vec<Intermediate>, E), (Vec<Intermediate>, Vec<E>)) {
+    if exprs.is_empty() {
+        let (before, mut q) = cse_scoped_wide(std::slice::from_ref(q), wide_ft);
+        return ((before, q.remove(0)), (vec![], vec![]));
+    }
+    // A branch on `q` each, with an other side of its own: no two are equal,
+    // or equal to one in `exprs`, and all of them become one match.
+    let guarded: Vec<E> = exprs.iter().enumerate()
+        .map(|(i, e)| crate::branch(q.clone(), e.clone(), symbol(&format!("__off{i}"))))
+        .collect();
+    let (mut before, results) = cse_scoped_wide(&guarded, wide_ft);
+    let results: Vec<String> = results.iter().map(E::to_string).collect();
+    let at = before.iter().position(|it| it.names().contains(&results[0].as_str())).expect("the match of the branches");
+    let Intermediate::Match { switch: Switch::Sign(q), names, mut arms, .. } = before.remove(at)
+        else { unreachable!("a branch becomes a match on its sign") };
+    let Arm { inters, values } = arms.remove(0);
+    let values = results.iter()
+        .map(|r| values[names.iter().position(|n| n == r).expect("one match for all")].clone())
+        .collect();
+    ((before, q), (inters, values))
 }
 
 fn cse_scope(exprs: &[E], counter: &mut usize, scoped: bool, wide_ft: &str) -> (Vec<Intermediate>, Vec<E>) {
@@ -1666,24 +1661,39 @@ mod tests {
         assert_eq!(conditions, ["q", "with_wide(branch(r, 1, -1))"]);
     }
 
-    /// Splitting a wide block leaves what both halves read in both, and
-    /// each value in one.
+    /// A match computes the arm it takes alone, and the guarded expressions
+    /// are computed behind the test alone, whatever they share with `q`: a
+    /// match on one index, or work that `q` has in an arm.
     #[test]
-    fn a_wide_block_splits_by_the_values_needed() {
-        let (a, b, x) = (symbol("a"), symbol("b"), symbol("x"));
-        let shared = crate::sin(a * b.clone());
-        let scopes = [crate::with_wide(shared.clone() - b), crate::with_wide(shared * x.clone() * x)];
-        let (code, values) = cse_scoped(&scopes);
-        assert_eq!(code.len(), 1);
-        let (first, rest) = split_needed(code.clone(), values[0].free_vars());
-        for (half, value) in [(&first, &values[0]), (&rest, &values[1])] {
-            let [Intermediate::Wide { names, inters, values: inside, .. }] = half.as_slice() else { panic!("{half:?}") };
-            assert_eq!((names, inside.len()), (&vec![value.to_string()], 1));
-            assert_eq!(inters.iter().filter(|i| i.to_rust("f32").contains("sin")).count(), 1, "{half:?}");
+    fn guarded_work_stays_behind_the_condition() {
+        let (a, b, x, k) = (symbol("a"), symbol("b"), symbol("x"), symbol("k"));
+        let in_arm = crate::sin(a.clone());
+        let q = select(k.clone(), vec![in_arm.clone(), b.clone()], None);
+        let value = select(k, vec![crate::cos(x.clone()), x.clone()], None);
+        for scoped in [false, true] {
+            let scope = |e: E| if scoped { crate::with_wide(e) } else { e };
+            let ((before, _), (behind, values)) =
+                cse_guarded(&scope(q.clone()), &[scope(value.clone()), scope(in_arm.clone() * x.clone()), 0.0.into()], "f64");
+            let text = |code: &[Intermediate]| code.iter().map(|i| i.to_rust("f32")).collect::<String>();
+            let (before, behind) = (text(&before), text(&behind));
+            assert!(before.contains("sin") && !before.contains("cos"), "{before}");
+            assert!(behind.contains("cos"), "{behind}");
+            assert!(behind.contains("sin") || values[1].to_string().contains("sin"), "{behind}");
+            assert!(values[2].is_zero());
         }
-        // nothing to split where all or none is needed
-        assert_eq!(split_needed(code.clone(), values.iter().flat_map(|v| v.free_vars()).collect()), (code.clone(), vec![]));
-        assert_eq!(split_needed(code.clone(), BTreeSet::new()), (vec![], code));
+        // what `q` computes in any case is not computed again, and equal
+        // expressions are one
+        let ((before, q), (behind, values)) = cse_guarded(&(in_arm.clone() * b), &[in_arm.clone() * x.clone(), in_arm * x], "f64");
+        let sines = |code: &[Intermediate]| code.iter().filter(|i| i.to_rust("f64").contains("sin")).count();
+        assert_eq!((sines(&before), sines(&behind), behind.len()), (1, 0, 1), "{before:?} {behind:?}");
+        assert!(before.iter().any(|i| i.names() == [q.to_string()]), "{q} {before:?}");
+        assert_eq!(values[0], values[1]);
+        // a branch on `q` in the guarded expressions themselves
+        let (q, x) = (symbol("q"), symbol("x"));
+        let inner = crate::branch(q.clone(), x.clone(), 0.0);
+        let (_, (behind, values)) = cse_guarded(&q, &[inner.clone(), inner * x], "f64");
+        assert_eq!((behind.is_empty(), values.len()), (false, 2));
+        assert_eq!(cse_guarded(&q, &[], "f64"), ((vec![], q), (vec![], vec![])));
     }
 
     /// The symbol a scope narrows through is a bare one: a symbol under a

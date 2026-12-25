@@ -2890,8 +2890,9 @@ fn build_universal_rotvec_substitutions(var_base: &str, field_name: &str) -> Sub
 /// decides in the scalar the branches do
 /// ([`map_branches`](arael_sym::E::map_branches)). `None` when there is no
 /// branch, more than one distinct outermost condition, or anything survives
-/// on the other side. A branch inside another's arm is that arm's business
-/// and does not count.
+/// on the other side, and when the branches are in arms of a match that may
+/// not be taken: their condition must not be computed then. A branch inside
+/// another's arm is that arm's business and does not count.
 fn off_branch_guard(exprs: &[arael_sym::E]) -> Option<(arael_sym::E, Vec<arael_sym::E>)> {
     let mut conds: Vec<arael_sym::E> = Vec::new();
     let off: Vec<arael_sym::E> = exprs.iter().map(|e| e.map_branches(&mut |q, _, b| {
@@ -2905,7 +2906,30 @@ fn off_branch_guard(exprs: &[arael_sym::E]) -> Option<(arael_sym::E, Vec<arael_s
     if conds.len() != 1 || !off.iter().all(|e| e.simplify().is_zero()) {
         return None;
     }
+    let mark = arael_sym::symbol("__cond");
+    if !exprs.iter().any(|e| always_reads(&e.map_branches(&mut |_, _, _| mark.clone()), "__cond")) {
+        return None;
+    }
     Some((conds.pop()?, exprs.iter().map(|e| e.map_branches(&mut |_, a, _| a.clone())).collect()))
+}
+
+/// Whether computing `e`, an expression without a branch, reads the symbol
+/// `name` whichever arm its matches take.
+fn always_reads(e: &arael_sym::E, name: &str) -> bool {
+    let mut reads = false;
+    e.for_each_node_while(&mut |n| {
+        match n.as_ref() {
+            arael_sym::Expr::Sym(s) => reads |= s == name,
+            arael_sym::Expr::Select { index, arms, default } => {
+                reads |= always_reads(index, name)
+                    || arms.iter().chain(default).all(|a| always_reads(a, name));
+                return false;
+            }
+            _ => {}
+        }
+        !reads
+    });
+    reads
 }
 
 /// Whether a root's scalar is its wide scalar (an f64 root with the f64
@@ -4478,7 +4502,6 @@ struct ArmWrites {
     /// Per numbered arm, then the default arm when there is one: the zero
     /// flag of every output of the batch.
     arms: Vec<Vec<bool>>,
-    has_default: bool,
     /// The match's position among the top-level statements, when it is
     /// one of them: the epilogue is then emitted inside its arms.
     top_level: Option<usize>,
@@ -4617,7 +4640,7 @@ fn arm_writes(
         }
         if gain > 0 && best.as_ref().is_none_or(|(g, _)| gain > *g) {
             best = Some((gain, ArmWrites {
-                index: index.clone(), arms: flags, has_default: default.is_some(),
+                index: index.clone(), arms: flags,
                 top_level: top_index[id],
             }));
         }
@@ -7264,14 +7287,13 @@ pub fn generate_root_methods(
         let (gh_intermediates, gh_simplified) = match &off_guard {
             Some((q, on)) => {
                 // One CSE over the condition and the rows, so the rows
-                // reuse what the condition computes: the statements it
-                // needs run before the test, the rest behind it.
+                // reuse what the condition computes: its statements run
+                // before the test, the rows' behind it.
                 let mut joint = vec![q.clone()];
                 joint.extend(on.iter().cloned());
                 finish_batch(&mut joint, proc_macro2::Span::call_site(), false)?;
-                let (ints, mut simplified) = arael_sym::cse_scoped_wide(&joint, wide);
-                let q_simplified = simplified.remove(0);
-                let (pre, rest) = arael_sym::cse::split_needed(ints, q_simplified.free_vars());
+                let ((pre, q_simplified), (rest, simplified)) =
+                    arael_sym::cse::cse_guarded(&joint[0], &joint[1..], wide);
                 guard_code = Some((cse_stmts(&pre, Some(""))?, parse_sym_code(&q_simplified.to_rust(""))?));
                 device_guard = Some((pre, q_simplified));
                 (rest, simplified)
@@ -7740,22 +7762,19 @@ pub fn generate_root_methods(
                 variant_writes.push(writes);
             }
             // One variant: its writes as they are. Several: a `match` on
-            // the select index picks the arm's.
+            // the select index picks the arm's. The math's match on it may be
+            // in an arm of another switch. Where that arm is not taken the
+            // index can be anything, out of range or not an integer, and the
+            // writes of every arm fit: an output is zero in one only if it is
+            // zero on the other switch's other sides too.
             let writes: TokenStream2 = match (flags, &arm_writes, &arm_index_code) {
                 (None, Some(aw), Some(index_code)) if !variant_writes.iter().all(|w| w.is_empty()) => {
-                    let numbered = aw.arms.len() - usize::from(aw.has_default);
-                    let arms = variant_writes[..numbered].iter().enumerate().map(|(k, w)| {
+                    let (rest, numbered) = variant_writes.split_last().unwrap();
+                    let arms = numbered.iter().enumerate().map(|(k, w)| {
                         let k = proc_macro2::Literal::i64_unsuffixed(k as i64);
-                        quote! { #k => { #w } }
+                        quote! { Some(#k) => { #w } }
                     });
-                    let rest = if aw.has_default {
-                        let w = &variant_writes[numbered];
-                        quote! { _ => { #w } }
-                    } else {
-                        // The math's match has panicked on such an index already.
-                        quote! { _ => unreachable!() }
-                    };
-                    quote! { match (#index_code).select_index() { #(#arms)* #rest } }
+                    quote! { match (#index_code).try_select_index() { #(#arms)* _ => { #rest } } }
                 }
                 (None, Some(_), _) => quote! {},
                 _ => variant_writes.pop().unwrap(),
@@ -12521,6 +12540,32 @@ mod wide_scope_tests {
         let mut n = 0;
         e.for_each_node(&mut |node| n += with_wide_arg(node).is_some() as usize);
         n
+    }
+
+    /// The rows are skipped by a condition they compute whichever arm their
+    /// matches take, not by one that only some arm computes.
+    #[test]
+    fn a_skip_does_not_take_its_condition_out_of_an_untaken_arm() {
+        use arael_sym::{branch, select};
+        let (k, q, x) = (symbol("k"), symbol("q"), symbol("x"));
+        let row = branch(q.clone(), x.clone(), 0.0);
+        let guard = |exprs: &[E]| off_branch_guard(exprs).map(|(q, on)| (q.to_string(), on[0].to_string()));
+        let on = |q: &str, on: &str| Some((q.to_string(), on.to_string()));
+        let every = select(k.clone(), vec![row.clone()], Some(2.0 * row.clone()));
+        let some = select(k.clone(), vec![0.0.into()], Some(row.clone()));
+        let default = select(k.clone(), vec![row.clone()], Some(0.0.into()));
+        let bare = select(k.clone(), vec![row.clone(), row.clone()], None);
+        assert_eq!(guard(std::slice::from_ref(&row)), on("q", "x"));
+        assert_eq!(guard(std::slice::from_ref(&every)), on("q", "select_or(k, x, 2 * x)"));
+        assert_eq!(guard(std::slice::from_ref(&some)), None);
+        assert_eq!(guard(std::slice::from_ref(&default)), None);
+        assert_eq!(guard(&[with_wide(some.clone())]), None);
+        // an index outside the arms has to panic
+        assert_eq!(guard(std::slice::from_ref(&bare)), None);
+        // another row computes it
+        assert_eq!(guard(&[some, row.clone()]), on("q", "select_or(k, 0, x)"));
+        // the index is computed in any case
+        assert_eq!(guard(&[select(row, vec![0.0.into()], Some(0.0.into()))]), on("q", "select_or(x, 0, 0)"));
     }
 
     #[test]

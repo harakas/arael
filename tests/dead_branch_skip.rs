@@ -225,7 +225,7 @@ fn check_row(mut m: impl RootProblem<f32> + LmProblemInternals<f32> + JacobianMo
 // Index 2 has no arm. It is valid to supply it only when the expression
 // containing that match is never evaluated.
 macro_rules! lazy_matches {
-    ($module:ident, $Root:ident, $Guard:ident, $Value:ident $(, $scope:ident)?) => {
+    ($module:ident, $Root:ident, $Guard:ident, $Value:ident, $Shared:ident $(, $scope:ident)?) => {
         mod $module {
             use super::*;
 
@@ -249,12 +249,24 @@ macro_rules! lazy_matches {
                 kind: u32, index: u32, gate: f32, x: Param<f32>, hb: SelfBlock<$Value, f32>,
             }
 
+            // The guard has in an arm what the guarded value always reads.
+            #[arael::model]
+            #[arael(constraint(hb, {
+                let gain = match self.index { 0 => self.gate, 1 => 2.0 * self.gate };
+                let q = match self.kind { 0 => gain, _ => -self.gate };
+                [$($scope)?(branch(q, gain * self.x, 0.0))]
+            }))]
+            struct $Shared {
+                kind: u32, index: u32, gate: f32, x: Param<f32>, hb: SelfBlock<$Shared, f32>,
+            }
+
             #[arael::model]
             #[arael(root, f32, jacobian)]
             #[derive(Default)]
             struct $Root {
                 guards: refs::Vec<$Guard>,
                 values: refs::Vec<$Value>,
+                shared: refs::Vec<$Shared>,
             }
 
             fn guard(kind: u32, index: u32, gate: f32) -> $Root {
@@ -269,6 +281,12 @@ macro_rules! lazy_matches {
                 m
             }
 
+            fn shared(kind: u32, index: u32, gate: f32) -> $Root {
+                let mut m = $Root::default();
+                m.shared.push($Shared { kind, index, gate, x: Param::new(2.0), hb: SelfBlock::new() });
+                m
+            }
+
             #[test]
             fn active_and_inactive_rows() {
                 check_row(guard(1, 0, 1.0), 1.0);
@@ -276,6 +294,9 @@ macro_rules! lazy_matches {
                 check_row(value(0, 1, 1.0), 2.0);
                 check_row(value(0, 1, -1.0), 0.0);
                 check_row(value(1, 0, -1.0), 3.0);
+                check_row(shared(0, 1, 1.0), 2.0);
+                check_row(shared(0, 1, -1.0), 0.0);
+                check_row(shared(1, 0, -1.0), -1.0);
             }
 
             #[test]
@@ -287,9 +308,14 @@ macro_rules! lazy_matches {
             fn shared_match_does_not_evaluate_the_value_before_the_guard() {
                 check_row(value(0, 2, -1.0), 0.0);
             }
+
+            #[test]
+            fn shared_work_in_an_arm_of_the_guard_is_not_evaluated_before_it() {
+                check_row(shared(1, 2, 1.0), 0.0);
+            }
         }
     };
 }
 
-lazy_matches!(plain, PlainRows, PlainGuard, PlainValue);
-lazy_matches!(wide, WideRows, WideGuard, WideValue, with_wide);
+lazy_matches!(plain, PlainRows, PlainGuard, PlainValue, PlainShared);
+lazy_matches!(wide, WideRows, WideGuard, WideValue, WideShared, with_wide);
