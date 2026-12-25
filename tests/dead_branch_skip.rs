@@ -4,7 +4,7 @@
 //! loss, and a branch whose other side is not zero, or rows under two
 //! different conditions, must keep their writes.
 
-use arael::model::{Param, SelfBlock};
+use arael::model::{JacobianModel, Param, SelfBlock};
 use arael::refs;
 use arael::simple_lm::{CooMatrix, RootProblem, LmProblemInternals};
 
@@ -199,3 +199,97 @@ fn second_condition_keeps_its_row() {
     let n = 4;
     assert!(close(h[3 * n + 3], 2.0, TOL), "pair H = {}", h[3 * n + 3]);
 }
+
+// Each model has one residual r = slope * x, with x = 2.
+fn check_row(mut m: impl RootProblem<f32> + LmProblemInternals<f32> + JacobianModel<f32>, slope: f32) {
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    let r = 2.0 * slope;
+    let jac = m.calc_jacobian(&x);
+    assert_eq!(jac.rows.len(), 1);
+    assert_eq!(jac.rows[0].residual, r);
+    assert_eq!(jac.rows[0].entries.iter().map(|&(_, d)| d).sum::<f32>(), slope);
+    assert_eq!(m.calc_cost(&x), r * r);
+
+    let expected = (r * r, 2.0 * r * slope, 2.0 * slope * slope);
+    let (mut g, mut h) = ([0.0], [0.0]);
+    let cost = m.calc_grad_hessian_dense(&x, &mut g, &mut h);
+    assert_eq!((cost, g[0], h[0]), expected);
+
+    let mut coo = CooMatrix::new(1);
+    let mut g = [0.0];
+    let cost = m.calc_grad_hessian_sparse(&x, &mut g, &mut coo);
+    assert_eq!((cost, g[0], coo.vals.iter().sum::<f32>()), expected);
+}
+
+// Index 2 has no arm. It is valid to supply it only when the expression
+// containing that match is never evaluated.
+macro_rules! lazy_matches {
+    ($module:ident, $Root:ident, $Guard:ident, $Value:ident $(, $scope:ident)?) => {
+        mod $module {
+            use super::*;
+
+            #[arael::model]
+            #[arael(constraint(hb, {
+                let q = match self.index { 0 => self.gate, 1 => -self.gate };
+                [match self.kind { 0 => 0.0, _ => $($scope)?(branch(q, self.x, 0.0)) }]
+            }))]
+            struct $Guard {
+                kind: u32, index: u32, gate: f32, x: Param<f32>, hb: SelfBlock<$Guard, f32>,
+            }
+
+            #[arael::model]
+            #[arael(constraint(hb, {
+                let q = match self.kind { 0 => self.gate, _ => -self.gate };
+                let inner = match self.index { 0 => self.x, 1 => 2.0 * self.x };
+                let value = match self.kind { 0 => inner, _ => 3.0 * self.x };
+                [$($scope)?(branch(q, value, 0.0))]
+            }))]
+            struct $Value {
+                kind: u32, index: u32, gate: f32, x: Param<f32>, hb: SelfBlock<$Value, f32>,
+            }
+
+            #[arael::model]
+            #[arael(root, f32, jacobian)]
+            #[derive(Default)]
+            struct $Root {
+                guards: refs::Vec<$Guard>,
+                values: refs::Vec<$Value>,
+            }
+
+            fn guard(kind: u32, index: u32, gate: f32) -> $Root {
+                let mut m = $Root::default();
+                m.guards.push($Guard { kind, index, gate, x: Param::new(2.0), hb: SelfBlock::new() });
+                m
+            }
+
+            fn value(kind: u32, index: u32, gate: f32) -> $Root {
+                let mut m = $Root::default();
+                m.values.push($Value { kind, index, gate, x: Param::new(2.0), hb: SelfBlock::new() });
+                m
+            }
+
+            #[test]
+            fn active_and_inactive_rows() {
+                check_row(guard(1, 0, 1.0), 1.0);
+                check_row(guard(1, 0, -1.0), 0.0);
+                check_row(value(0, 1, 1.0), 2.0);
+                check_row(value(0, 1, -1.0), 0.0);
+                check_row(value(1, 0, -1.0), 3.0);
+            }
+
+            #[test]
+            fn unselected_match_arm_does_not_evaluate_its_guard() {
+                check_row(guard(0, 2, 1.0), 0.0);
+            }
+
+            #[test]
+            fn shared_match_does_not_evaluate_the_value_before_the_guard() {
+                check_row(value(0, 2, -1.0), 0.0);
+            }
+        }
+    };
+}
+
+lazy_matches!(plain, PlainRows, PlainGuard, PlainValue);
+lazy_matches!(wide, WideRows, WideGuard, WideValue, with_wide);
