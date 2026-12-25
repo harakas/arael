@@ -903,7 +903,7 @@ fn cse_scope(exprs: &[E], counter: &mut usize, scoped: bool, wide_ft: &str) -> (
                 crate::widen_leaves(&crate::strip_with_wide(arg))
             })
             .collect();
-        let witness = wides.iter()
+        let witness = inner.iter()
             .filter_map(crate::narrow_witness)
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1605,14 +1605,18 @@ mod tests {
     /// `wide` leaf does not count, unless it also has a bare use.
     #[test]
     fn the_narrow_witness_is_a_bare_symbol() {
+        let witness = |e: &E| crate::narrow_witness(&crate::widen_leaves(e));
         let (a, b) = (symbol("a"), symbol("b"));
         let e = crate::wide(a.clone()) * b.clone() + b.clone();
-        assert_eq!(crate::narrow_witness(&e).as_deref(), Some("b"));
+        assert_eq!(witness(&e).as_deref(), Some("b"));
         assert!(crate::has_wide_leaf(&e));
         let e = crate::wide(a.clone()) + a.clone() * b.clone();
-        assert_eq!(crate::narrow_witness(&e).as_deref(), Some("a"));
+        assert_eq!(witness(&e).as_deref(), Some("a"));
+        // An integer selector is never a witness for a float result.
+        let picked = select(a.clone(), vec![b.clone(), -b.clone()], None);
+        assert_eq!(witness(&picked).as_deref(), Some("b"));
         let only_wide = crate::wide(a.clone()) * constant(2.0);
-        assert_eq!(crate::narrow_witness(&only_wide), None);
+        assert_eq!(witness(&only_wide), None);
         assert!(crate::has_wide_leaf(&only_wide));
         assert!(!crate::has_wide_leaf(&(a * b)));
     }

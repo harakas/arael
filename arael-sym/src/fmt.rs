@@ -733,9 +733,9 @@ impl Expr {
                     // them. The scoped CSE fuses scopes into a block of the
                     // wide scalar it is given instead; the inline form has
                     // no scalar to take and is f64.
-                    let inner = crate::strip_with_wide(&args[0]);
+                    let inner = crate::widen_leaves(&crate::strip_with_wide(&args[0]));
                     let witness = crate::narrow_witness(&inner);
-                    write_narrowed(buf, &crate::widen_leaves(&inner), &witness,
+                    write_narrowed(buf, &inner, &witness,
                         crate::has_wide_leaf(&inner), ft, "f64", parent_prec);
                 } else if name == "widen" && args.len() == 1 {
                     // A leaf of the body read into a scope: `ft` is the

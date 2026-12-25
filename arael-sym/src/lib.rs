@@ -2289,8 +2289,8 @@ pub fn cached(x: E) -> E {
 /// scalar of the code around it. The generated code casts the leaves of
 /// `x` (the symbols it reads) to f64, evaluates everything inside in
 /// f64, and narrows the result back to the surrounding scalar. The
-/// derivative is the derivative of `x` in the surrounding scalar, the
-/// scope dropped: `with_wide` widens a value, not the Jacobian.
+/// derivative uses the surrounding scalar for its arithmetic. A branch
+/// inside the scope still selects its derivative in the wide scalar.
 ///
 /// Common subexpression elimination treats the scope as opaque. Nothing
 /// inside is hoisted out, even when the same subexpression occurs
@@ -2353,7 +2353,16 @@ pub fn strip_with_wide(e: &E) -> E {
                     changed |= !Rc::ptr_eq(&child.0, &c.0);
                     child
                 });
-                if changed { rebuilt } else { e.clone() }
+                // A derivative carries a wide branch decision through a
+                // narrow scope as +1 or -1. In a common wide scope it can
+                // share the original comparison directly.
+                if changed && let Expr::Branch(test, a, b) = rebuilt.as_ref()
+                    && let Expr::Branch(q, yes, no) = test.as_ref()
+                    && matches!(yes.as_ref(), Expr::Const(1.0))
+                    && matches!(no.as_ref(), Expr::Const(-1.0))
+                {
+                    branch(q.clone(), a.clone(), b.clone())
+                } else if changed { rebuilt } else { e.clone() }
             }
         };
         // The memo keeps the node alive, so that its address stays its own.
@@ -2393,49 +2402,67 @@ pub(crate) fn is_widen(e: &E) -> bool {
     matches!(e.as_ref(), Expr::Func { name, args, .. } if name == "widen" && args.len() == 1)
 }
 
-/// `e` for emission inside a [`with_wide`] scope: every bare symbol
-/// wrapped in [`widen`]; a [`wide`] leaf, and a symbol widened already,
-/// left as they are. A `select` index stays as it is, since it is an
-/// integer, not a value of the body's scalar.
+/// Widen the bare symbols of a [`with_wide`] value for emission.
 pub(crate) fn widen_leaves(e: &E) -> E {
+    map_wide_scope::<false>(e)
+}
+
+/// Keep the decisions of a [`with_wide`] value in its derivative while
+/// leaving derivative arithmetic in the surrounding scalar.
+fn wide_branch_choices(e: &E) -> E {
+    map_wide_scope::<true>(e)
+}
+
+/// A select index stays in its own precision on both paths. Only its
+/// arms are part of the scope.
+fn map_wide_scope<const DERIVATIVE: bool>(e: &E) -> E {
     // One rewrite per node, by address: an expression is a DAG of shared
     // nodes, and a rewrite per path to a node would unfold it into a tree.
-    fn walk(e: &E, memo: &mut std::collections::HashMap<*const Expr, (E, E)>) -> E {
+    fn walk<const DERIVATIVE: bool>(e: &E, memo: &mut node_memo::NodeMemo) -> E {
         let key = Rc::as_ptr(&e.0);
         if let Some((_, widened)) = memo.get(&key) {
             return widened.clone();
         }
+        let mut visit = |c: &E| walk::<DERIVATIVE>(c, memo);
         let widened = match e.as_ref() {
-            Expr::Sym(_) => widen(e.clone()),
+            Expr::Sym(_) if !DERIVATIVE => widen(e.clone()),
             _ if is_wide_leaf(e) || is_widen(e) => e.clone(),
+            Expr::Branch(q, a, b) if DERIVATIVE => {
+                // Narrow the decision, since a negative condition can
+                // round to -0 before the comparison.
+                let side = with_wide(branch(q.clone(), 1.0, -1.0));
+                branch(side, visit(a), visit(b))
+            }
             Expr::Select { index, arms, default } => E::new(Expr::Select {
                 index: index.clone(),
-                arms: arms.iter().map(|a| walk(a, memo)).collect(),
-                default: default.as_ref().map(|d| walk(d, memo)),
+                arms: arms.iter().map(&mut visit).collect(),
+                default: default.as_ref().map(visit),
             }),
-            _ => crate::cse::map_children(e, &mut |c| walk(c, memo)),
+            _ => crate::cse::map_children(e, &mut visit),
         };
         // The memo keeps the node alive, so that its address stays its own.
         memo.insert(key, (e.clone(), widened.clone()));
         widened
     }
-    walk(e, &mut std::collections::HashMap::new())
+    walk::<DERIVATIVE>(e, &mut node_memo::NodeMemo::default())
 }
 
-/// The symbol a [`with_wide`] scope narrows its result through: the first,
-/// in name order, of the symbols in `e` that are not under a [`wide`]
-/// leaf, so a value of the body's scalar. `None` when there is none.
+/// The first symbol in name order that [`widen_leaves`] actually widened.
+/// A wide leaf or an integer match index cannot give the result its type.
 pub(crate) fn narrow_witness(e: &E) -> Option<String> {
-    let mut out = std::collections::BTreeSet::new();
-    // each node once, and not below a `wide` leaf
+    let mut first: Option<String> = None;
     e.for_each_node_while(&mut |n| match n.as_ref() {
-        Expr::Sym(name) => {
-            out.insert(name.clone());
+        Expr::Func { args, .. } if is_widen(n) => {
+            if let Expr::Sym(name) = args[0].as_ref()
+                && first.as_ref().is_none_or(|old| name < old)
+            {
+                first = Some(name.clone());
+            }
             false
         }
         _ => !is_wide_leaf(n),
     });
-    out.into_iter().next()
+    first
 }
 
 /// Whether `e` reads any [`wide`] leaf.

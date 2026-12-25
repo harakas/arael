@@ -105,16 +105,18 @@ The type of a field decides the arithmetic, as in ordinary code:
   f32 values widened first, and rounded once at the end. So are all of its
   derivatives, whatever they read. The same goes for a robust loss and its
   derivative.
-- Each arm of a `branch` or a `match` that is a whole residual is one of
-  its own. The condition and the index are in the wide scalar where they
-  read a wide field.
+- When a `branch` or `match` is the whole residual, each arm, condition
+  and index uses the precision of its own inputs. A branch inside wide
+  arithmetic compares in the wide scalar for both the residual and its
+  derivatives.
 - A residual that reads no wide field is computed in f32 with its
   derivatives, unless in `with_wide`.
 
 ```rust,ignore
 // a: an f64 field; b, c: f32 fields; x, y: f32 parameters
-[a - x * (b - c),   // f64, and its derivative by x, c - b
- x * y]             // f32, and its derivatives
+[a - x * (b - c),             // f64, and its derivative by x, c - b
+ a + branch(b - c, x, -x),   // compare in f64 even after a drops out
+ x * y]                       // f32, and its derivatives
 ```
 
 A field is recognised by the spelling of its type: `f64`, `vect3<f64>`,
@@ -1268,7 +1270,8 @@ code. The dialect:
 - **Precision scope**: `with_wide(x)` computes `x` in f64 whatever the
   root's scalar and narrows the value back; the derivatives of `x` stay
   in the root's scalar, unless `x` reads a [wide
-  field](#fields-in-the-wide-scalar-of-an-f32-model). On an f64 root,
+  field](#fields-in-the-wide-scalar-of-an-f32-model). Branches in the
+  scope select the derivative using the same wide comparison. On an f64 root,
   whose scalar is the wide scalar, the macro drops the scope: the body
   generates the code it would without it, so one body serves an f32 and
   an f64 root at no cost to the f64 one.

@@ -748,8 +748,9 @@ the surrounding scalar `T`, such as arael's `df32`, two f32s for a target
 without f64. The generated code reads the symbols inside
 through `<H as arael::utils::Wide<_>>::widen`, evaluates everything inside
 in `H`, and narrows the result back through `arael::utils::narrow`. The
-derivative is the derivative of `x` in the surrounding scalar, the scope
-dropped: `with_wide` widens a value, not the Jacobian. In f64 code with the
+derivative uses the surrounding scalar for its arithmetic. In
+`with_wide(branch(q, a, b))` the comparison of `q` with zero stays wide
+so the derivative selects the same arm as the value. In f64 code with the
 f64 wide scalar it is the identity, and the simplifier removes it around a
 symbol, a constant expression, or inside another `with_wide`.
 
@@ -782,10 +783,11 @@ A bare symbol inside a scope is a value of the surrounding scalar, read
 widened. `wide(symbol)` marks a leaf that is already in the wide scalar: a
 value a model keeps there next to its rounded copy, such as a cached
 rotation. Code generators put these in with `cse::substitute_in_with_wide`,
-which rewrites inside scopes only, after differentiation (a derivative
-drops the scope and reads the rounded copy). The result is narrowed to the
-type of the first bare symbol of the scope in name order, and to f32 when the
-scope holds `wide` leaves and constants alone. `wide` is not a parsed built-in.
+which rewrites inside scopes only, after differentiation. The result is
+narrowed to the type of the first widened symbol in name order, and to
+f32 when the scope holds `wide` leaves and constants alone. A `select`
+index keeps its own type and does not determine the result type.
+`wide` is not a parsed built-in.
 
 ## Switching and Clamping: `heaviside`, `clamp`, `branch`, `multibranch`, `piecewise`, `select`, `min`, `max`, `sign`
 

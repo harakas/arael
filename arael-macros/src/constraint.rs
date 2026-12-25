@@ -2648,6 +2648,26 @@ impl WideFields {
         self.promote_as(e, e)
     }
 
+    /// Keep a whole-row switch until its arms have their own precision.
+    /// Two offsets can disappear on differentiation, leaving identical
+    /// expressions whose nested comparisons still need different scalars.
+    fn derivative(&self, row: &E, by: &str) -> E {
+        use arael_sym::Expr::{Branch, Select};
+        if self.0.is_empty() {
+            return row.diff(by);
+        }
+        match row.as_ref() {
+            Branch(q, a, b) if self.is_wide(row) =>
+                arael_sym::branch(q.clone(), self.derivative(a, by), self.derivative(b, by)),
+            Select { index, arms, default } if self.is_wide(row) => arael_sym::select(
+                index.clone(),
+                arms.iter().map(|a| self.derivative(a, by)).collect(),
+                default.as_ref().map(|d| self.derivative(d, by)),
+            ),
+            _ => row.diff(by),
+        }
+    }
+
     /// `e`, a derivative of `row`, in the scalar [`promote`](Self::promote)
     /// computes the row in, whatever the derivative reads itself. The
     /// derivative of an arm goes with that arm, and is picked as it is.
@@ -2656,26 +2676,26 @@ impl WideFields {
         let same = |a: &E, b: &E| a == b || a.simplify() == b.simplify();
         match (e.as_ref(), row.as_ref()) {
             _ if self.0.is_empty() => e.clone(),
-            (Branch(q, a, b), row_expr) => {
-                let (row_a, row_b) = match row_expr {
-                    Branch(of, a, b) if same(of, q) => (a, b),
-                    _ => (row, row),
-                };
-                arael_sym::branch(self.promote(q), self.promote_as(a, row_a), self.promote_as(b, row_b))
+            // Split the derivatives by arm only where the row itself
+            // splits. Differentiating offset + branch(q, a, b) can leave
+            // just a branch. Its comparison still belongs to the wide sum.
+            (Branch(q, a, b), Branch(of, row_a, row_b)) if same(of, q) => {
+                let a = self.promote_as(a, row_a);
+                let b = self.promote_as(b, row_b);
+                if a == b { a } else { arael_sym::branch(self.promote(q), a, b) }
             }
-            (Select { index, arms, default }, row_expr) => {
-                let (row_arms, row_default) = match row_expr {
-                    Select { index: of, arms: row_arms, default } if row_arms.len() == arms.len() && same(of, index) =>
-                        (row_arms.iter().collect(), default.as_ref().unwrap_or(row)),
-                    _ => (vec![row; arms.len()], row),
-                };
-                arael_sym::select(
-                    self.promote(index),
-                    arms.iter().zip(row_arms).map(|(a, of)| self.promote_as(a, of)).collect(),
-                    default.as_ref().map(|d| self.promote_as(d, row_default)),
-                )
+            (Select { index, arms, default }, Select { index: of, arms: row_arms, default: row_default })
+                if row_arms.len() == arms.len() && same(of, index) =>
+            {
+                let arms: Vec<_> = arms.iter().zip(row_arms).map(|(a, of)| self.promote_as(a, of)).collect();
+                let default = default.as_ref().map(|d| self.promote_as(d, row_default.as_ref().unwrap_or(row)));
+                if let Some(d) = &default && arms.iter().all(|a| a == d) {
+                    d.clone()
+                } else {
+                    arael_sym::select(self.promote(index), arms, default)
+                }
             }
-            _ if !self.is_wide(row) && !self.is_wide(e) => e.clone(),
+            _ if !self.is_wide(row) && !e.symbols().iter().any(|s| self.reads(s)) => e.clone(),
             _ => {
                 let e = e.map_nodes(&mut |n| match n.as_ref() {
                     Branch(q, a, b) => Some(arael_sym::branch(self.promote(q), a.clone(), b.clone())),
@@ -7139,7 +7159,7 @@ pub fn generate_root_methods(
         let emit_loss = |want_weight: bool| -> syn::Result<TokenStream2> {
             let Some(loss_e) = &loss_expr else { return Ok(quote! {}); };
             let mut exprs = vec![loss_e.clone()];
-            if want_weight { exprs.push(loss_e.diff(LOSS_ARG_SYM)); }
+            if want_weight { exprs.push(all_subs.fields.derivative(loss_e, LOSS_ARG_SYM)); }
             let group = exprs.len();
             apply_substitutions(&mut exprs, group, &all_subs, drop_wide);
             if fast_atan { replace_atan_fast(&mut exprs); }
@@ -7194,7 +7214,7 @@ pub fn generate_root_methods(
                 arael_sym::cse_scoped_wide(&exprs, wide)
             };
             let (cost_ints, mut rho) = cse(vec![loss_e.clone()], 0);
-            let (gh_ints, mut gh) = cse(vec![loss_e.clone(), loss_e.diff(LOSS_ARG_SYM)], 0);
+            let (gh_ints, mut gh) = cse(vec![loss_e.clone(), all_subs.fields.derivative(loss_e, LOSS_ARG_SYM)], 0);
             let w = gh.pop().unwrap();
             let off = loss_off.as_ref().map(|rho0| {
                 let (ints, mut rho0) = cse(vec![loss_e.clone(), rho0.clone()], 1);
@@ -7253,7 +7273,7 @@ pub fn generate_root_methods(
         for r in &residual_exprs {
             all_gh_exprs.push(r.clone());
             for p in &param_strs {
-                all_gh_exprs.push(r.diff(*p));
+                all_gh_exprs.push(all_subs.fields.derivative(r, p));
             }
         }
         // Apply substitutions AFTER differentiation, BEFORE CSE
@@ -7867,7 +7887,7 @@ pub fn generate_root_methods(
             // weight needs the whole block's s), then the rows.
             let (jac_w_finalize, row_scale): (TokenStream2, TokenStream2) = if loss_present {
                 let loss_e = loss_expr.as_ref().unwrap();
-                let mut exprs = vec![loss_e.clone(), loss_e.diff(LOSS_ARG_SYM)];
+                let mut exprs = vec![loss_e.clone(), all_subs.fields.derivative(loss_e, LOSS_ARG_SYM)];
                 apply_substitutions(&mut exprs, 2, &all_subs, drop_wide);
                 exprs.remove(0);
                 if fast_atan { replace_atan_fast(&mut exprs); }
@@ -12607,7 +12627,7 @@ mod wide_scope_tests {
         assert_eq!(promoted(&(a.clone() * x.clone())), "with_wide(wide(a) * x)");
         assert_eq!(promoted(&(x.clone() * y.clone())), "x * y");
         // a derivative as its row, whatever it reads
-        let derivative = |row: &E, by: &str| fields.mark(&fields.promote_as(&row.diff(by), row)).to_string();
+        let derivative = |row: &E, by: &str| fields.mark(&fields.promote_as(&fields.derivative(row, by), row)).to_string();
         let row = a.clone() * b.clone() * x.clone() + x.clone() * y.clone() * y.clone();
         assert_eq!(derivative(&row, "x"), "with_wide(wide(a) * wide(b) + y^2)");
         assert_eq!(derivative(&row, "y"), "with_wide(2 * x * y)");
@@ -12622,9 +12642,10 @@ mod wide_scope_tests {
         assert_eq!(derivative(&row, "x"), "branch(y, with_wide(-2 * x * y), 2 * x * y)");
         let row = arael_sym::select(y.clone(), vec![square.clone() * y.clone(), a.clone() - square.clone() * y.clone()], Some(square * y.clone()));
         assert_eq!(derivative(&row, "x"), "select_or(y, 2 * x * y, with_wide(-2 * x * y), 2 * x * y)");
-        // both arms' derivatives in one: as either arm
+        // The offsets vanish but the precisions still differ.
         let row = arael_sym::branch(y.clone(), a.clone() + x.clone() * y.clone() * y.clone(), x.clone() * y.clone() * y.clone());
-        assert_eq!(derivative(&row, "x"), "with_wide(y^2)");
+        assert_eq!(derivative(&row, "x"), "branch(y, with_wide(y^2), y^2)");
+        assert_eq!(derivative(&row, "z"), "0");
         // the index of a match, also of one inside a row
         let picked = arael_sym::select(a.clone(), vec![x.clone(), y.clone()], None);
         assert_eq!(promoted(&picked), "select(with_wide(wide(a)), x, y)");
@@ -12634,18 +12655,26 @@ mod wide_scope_tests {
         let arm = fields.promote(&e);
         let arael_sym::Expr::Branch(q, one, other) = arm.as_ref() else { panic!("{arm}") };
         assert!([q, one].iter().all(|e| with_wide_arg(e).is_some()) && with_wide_arg(other).is_none(), "{arm}");
-        // the condition of a branch inside a row, also in a scope of the
-        // body's own, and of its derivatives is the same
-        for row in [e.clone(), symbol("g") * e.clone(), with_wide(symbol("g") * e)] {
-            for e in [row.clone(), row.diff("x")] {
-                let (promoted, mut conditions) = (fields.promote_as(&e, &row), 0);
-                promoted.for_each_node(&mut |n| if let arael_sym::Expr::Branch(same, ..) = n.as_ref() {
-                    assert_eq!(q, same);
-                    conditions += 1;
-                });
-                assert_eq!(conditions, 1, "{promoted}");
-                assert!(!with_wide_arg(&promoted).is_some_and(|e| with_wide_arg(e).is_some()), "{promoted}");
-            }
+        let d = fields.promote_as(&e.diff("x"), &e);
+        assert!(matches!(d.as_ref(), arael_sym::Expr::Branch(same, ..) if same == q), "{d}");
+    }
+
+    #[test]
+    fn a_wide_row_and_its_partial_share_one_branch_in_the_wide_block() {
+        use arael_sym::cse::{Intermediate, Switch};
+        let fields = WideFields(HashSet::from(["a".to_string(), "b".to_string()]));
+        let (a, b, x, y) = (symbol("a"), symbol("b"), symbol("x"), symbol("y"));
+        let e = arael_sym::branch(a.clone() - b, a.clone() * x.clone(), x.clone() * y.clone());
+        let exposed = a + arael_sym::branch(y - symbol("z"), -x.clone(), x);
+        for row in [symbol("g") * e.clone(), with_wide(symbol("g") * e), exposed] {
+            let pair = [row.clone(), row.diff("x")].map(|v| fields.mark(&fields.promote_as(&v, &row)));
+            let (code, _) = arael_sym::cse_scoped(&pair);
+            let [Intermediate::Wide { inters, .. }] = code.as_slice() else { panic!("{code:?}") };
+            let switches: Vec<_> = inters.iter().filter_map(|i| match i {
+                Intermediate::Match { switch: Switch::Sign(_), names, .. } => Some(names.len()),
+                _ => None,
+            }).collect();
+            assert_eq!(switches, [2], "{row}: {code:?}");
         }
     }
 }

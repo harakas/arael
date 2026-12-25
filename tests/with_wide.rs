@@ -158,6 +158,39 @@ fn the_scope_composes_with_a_branch() {
     assert!(d_guard.iter().all(|&d| d == 1000.0));
 }
 
+#[arael::model]
+#[arael(constraint(hb, {
+    let q = self.c - identity(self.a + self.b);
+    let v = branch(q, -2.0 * self.x, 3.0 * self.x);
+    let m = match branch(q, 0.0, 1.0) { 0 => -2.0 * self.x, _ => 3.0 * self.x };
+    [with_wide(v - 6.0), v - 6.0,
+     with_wide(branch(-self.tiny * self.tiny, -2.0 * self.x, 3.0 * self.x)),
+     with_wide(m - 6.0)]
+}))]
+struct Decision {
+    a: f32, b: f32, c: f32, tiny: f32, x: Param<f32>,
+    hb: SelfBlock<Decision, f32>,
+}
+
+#[arael::model]
+#[arael(root, f32, jacobian)]
+struct Decisions { rows: refs::Vec<Decision> }
+
+#[test]
+fn wide_and_ordinary_uses_of_the_same_branch_keep_their_own_decisions() {
+    let mut rows = refs::Vec::new();
+    rows.push(Decision {
+        a: 16777216.0, b: 1.0, c: 16777216.0, tiny: 1e-25,
+        x: Param::new(1.0), hb: SelfBlock::new(),
+    });
+    let (r, d, _) = evaluate(&mut Decisions { rows });
+    // q is -1 in f64 and zero in f32. The third condition is negative
+    // in f64 but rounding it before comparing would produce -0.0.
+    // The match index is outside the wide arithmetic in both evaluations.
+    assert_eq!(r, [-3.0, -8.0, 3.0, -8.0]);
+    assert_eq!(d, [3.0, -2.0, 3.0, -2.0]);
+}
+
 /// A scope in an arm of a `branch` and in an arm of a `match`, each inside
 /// another scope.
 #[arael::model]

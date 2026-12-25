@@ -2,7 +2,7 @@
 //! f64 (or df32) digits while the solve is f32.
 use arael::angle::AngleParam;
 use arael::matrix::matrix3;
-use arael::model::{CrossBlock, EulerAngleParam, MixedEulerAngleParam, Model, Param, QuaternionParam, RecenteredParam, SelfBlock, SimpleEulerAngleParam};
+use arael::model::{CrossBlock, EulerAngleParam, JacobianModel, MixedEulerAngleParam, Model, Param, QuaternionParam, RecenteredParam, SelfBlock, SimpleEulerAngleParam};
 use arael::quatern::{quatern, quaternd};
 use arael::refs::{self, Ref};
 use arael::simple_lm::{LmConfig, LmProblem};
@@ -504,6 +504,65 @@ fn what_reads_an_f64_field_is_computed_in_f64() {
     assert!(promoted::error(&w) < 1e-6, "off by {}", promoted::error(&w));
 }
 
+// Only the additive offset is wide. Differentiating removes the addition
+// and exposes a branch that was inside the wide arithmetic.
+#[arael::model]
+#[arael(constraint(hb, {
+    let q = self.c - identity(self.big + self.b);
+    let chosen = branch(q, -2.0 * self.x, 3.0 * self.x);
+    let selected = match self.arm { 0 => chosen, _ => -self.x };
+    [self.offset + chosen,
+     self.offset + branch(self.b, chosen, 0.0),
+     self.offset + selected,
+     with_wide(chosen - 6.0),
+     // Only one arm is wide. Both offsets disappear in the derivative.
+     branch(self.b, self.local + chosen, self.offset + chosen),
+     match self.arm { 0 => self.local + chosen, _ => self.offset + chosen }]
+}))]
+struct Switched {
+    arm: u32, big: f32, b: f32, c: f32, local: f32, offset: f64, x: Param<f32>,
+    hb: SelfBlock<Switched, f32>,
+}
+
+#[arael::model]
+#[arael(root, f32, jacobian)]
+#[derive(Default)]
+struct Switches { rows: refs::Vec<Switched> }
+
+fn switches() -> Switches {
+    let mut m = Switches::default();
+    // At 2^24, adding 1 in f32 leaves q = 0. In f64 q = -1.
+    m.rows.push(Switched {
+        arm: 0, big: 16777216.0, b: 1.0, c: 16777216.0, local: 4.0, offset: -6.0,
+        x: Param::new(1.0), hb: SelfBlock::new(),
+    });
+    m
+}
+
+#[test]
+fn a_branch_exposed_by_differentiation_keeps_the_rows_precision() {
+    use arael::simple_lm::RootProblem;
+    let mut m = switches();
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    let jac = m.calc_jacobian(&x);
+    let lo = m.calc_jacobian(&[0.75]);
+    let hi = m.calc_jacobian(&[1.25]);
+    assert_eq!(jac.rows.len(), 6);
+    for (i, row) in jac.rows.iter().enumerate() {
+        let expected = if i < 4 { 3.0 } else { -2.0 };
+        assert_eq!(row.residual, -expected);
+        let slope = (hi.rows[i].residual - lo.rows[i].residual) / 0.5;
+        assert_eq!(slope, expected);
+        assert_eq!(row.entries, [(0, slope)]);
+    }
+    let (mut g, mut h) = ([0.0], [0.0]);
+    m.calc_grad_hessian_dense(&x, &mut g, &mut h);
+    assert_eq!((g, h), ([-88.0], [88.0]));
+    let result = m.solve_dense(&LmConfig::<f32>::default()).unwrap();
+    assert!(result.end_cost < 1e-10 && (m.rows[0].x.value - 2.0).abs() < 1e-5);
+}
+
 // --- data on the parent of a constraint ------------------------------------
 
 macro_rules! views { ($m:ident, $Root:ident, $View:ident, $Mark:ident, $Gain:ident, $Seen:ident, $Lens:ident, $root:tt, $real:ident, $kept:ident) => { mod $m {
@@ -745,6 +804,16 @@ mod device {
             let mut w = views_mixed::make();
             solve_on(&mut w, &gpu, SchurPolicy::Never, 1, &config(), &name);
             assert!(views_mixed::error(&w) < 1e-5, "{name}: {}", views_mixed::error(&w));
+        }
+    }
+
+    #[test]
+    fn a_branch_exposed_by_differentiation_solves_on_the_device() {
+        check(switches, "branches in wide rows");
+        for (name, gpu) in devices() {
+            let mut m = switches();
+            solve_on(&mut m, &gpu, SchurPolicy::Never, 1, &config(), &name);
+            assert!((m.rows[0].x.value - 2.0).abs() < 1e-5, "{name}: x = {}", m.rows[0].x.value);
         }
     }
 
