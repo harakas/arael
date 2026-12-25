@@ -1,9 +1,10 @@
-// Imported models on the device (feature gpu-cuda, gpu-hip or gpu-cpu): roots of an
-// imported generic entity, a `vect<T, 4>` parameter and a `matrix<T, 2, 4>`
-// datum, assemble on the device as on the CPU in f64 and f32.
-#![cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu"))]
+// Imported models on the device (feature gpu-cuda, gpu-hip, gpu-metal or
+// gpu-cpu): roots of an imported generic entity, a `vect<T, 4>` parameter and
+// a `matrix<T, 2, 4>` datum, assemble on the device as on the CPU in f64 and
+// f32. A device without f64 (Metal) takes the f32 roots, in df32.
+#![cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", all(feature = "gpu-metal", target_vendor = "apple")))]
 
-use arael::__gpu::Wide;
+use arael::__gpu::{Device, Wide};
 use arael::matrix::matrixd;
 use arael::model::{Param, RecenteredParam, SelfBlock};
 use arael::refs;
@@ -22,9 +23,18 @@ fn device() -> std::sync::Arc<arael::__gpu::cuda::CudaDevice> {
 fn device() -> std::sync::Arc<arael::__gpu::hip::HipDevice> {
     std::sync::Arc::new(arael::__gpu::hip::HipDevice::new(0).unwrap())
 }
-#[cfg(all(feature = "gpu-cpu", not(any(feature = "gpu-cuda", feature = "gpu-hip"))))]
+#[cfg(all(feature = "gpu-metal", target_vendor = "apple", not(any(feature = "gpu-cuda", feature = "gpu-hip"))))]
+fn device() -> std::sync::Arc<arael::__gpu::metal::MetalDevice> {
+    std::sync::Arc::new(arael::__gpu::metal::MetalDevice::new(0).unwrap())
+}
+#[cfg(all(feature = "gpu-cpu", not(any(feature = "gpu-cuda", feature = "gpu-hip", all(feature = "gpu-metal", target_vendor = "apple")))))]
 fn device() -> std::sync::Arc<arael::__gpu::cpu::CpuDevice> {
     std::sync::Arc::new(arael::__gpu::cpu::CpuDevice::new(0).unwrap())
+}
+
+/// The wide scalars the device computes in.
+fn wides() -> Vec<Wide> {
+    if device().arch().has_f64 { vec![Wide::F64, Wide::Df32] } else { vec![Wide::Df32] }
 }
 
 macro_rules! cals {
@@ -52,22 +62,24 @@ fn moved<T: arael::utils::Float>(x: &[T]) -> Vec<T> {
 
 #[test]
 fn imported_models_assemble_on_the_device_as_on_the_cpu() {
-    let mut w = CalWorld64 { cals: cals!(f64) };
-    assert_eq!(LmProblemInternals::<f64>::device_unsupported(&w), None);
-    let mut x = Vec::new();
-    w.serialize(&mut x);
-    let x1 = moved(&x);
-    for wide in [Wide::F64, Wide::Df32] {
-        let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
-        assert!((chk.device_cost - chk.host_cost).abs() <= 1e-11 * chk.host_cost, "f64 {wide:?}: {chk:?}");
-        assert!(chk.grad_err < 1e-11 && chk.hess_err < 1e-11, "f64 {wide:?}: {chk:?}");
+    if device().arch().has_f64 {
+        let mut w = CalWorld64 { cals: cals!(f64) };
+        assert_eq!(LmProblemInternals::<f64>::device_unsupported(&w), None);
+        let mut x = Vec::new();
+        w.serialize(&mut x);
+        let x1 = moved(&x);
+        for wide in wides() {
+            let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
+            assert!((chk.device_cost - chk.host_cost).abs() <= 1e-11 * chk.host_cost, "f64 {wide:?}: {chk:?}");
+            assert!(chk.grad_err < 1e-11 && chk.hess_err < 1e-11, "f64 {wide:?}: {chk:?}");
+        }
     }
     let mut w = CalWorld32 { cals: cals!(f32) };
     assert_eq!(LmProblemInternals::<f32>::device_unsupported(&w), None);
     let mut x = Vec::new();
     w.serialize(&mut x);
     let x1 = moved(&x);
-    for wide in [Wide::F64, Wide::Df32] {
+    for wide in wides() {
         let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
         assert!((chk.device_cost - chk.host_cost).abs() <= 1e-5 * chk.host_cost, "f32 {wide:?}: {chk:?}");
         assert!(chk.grad_err < 1e-4 && chk.hess_err < 1e-4, "f32 {wide:?}: {chk:?}");
@@ -93,7 +105,7 @@ fn imported_f64_fields_assemble_on_the_device_as_on_the_cpu() {
     w.serialize(&mut x);
     assert!(x.iter().all(|&v| v == 0.0), "the vector holds steps: {x:?}");
     let x1 = moved(&x);
-    for wide in [Wide::F64, Wide::Df32] {
+    for wide in wides() {
         let chk = arael::__gpu::device_check(&mut w, &x, &x1, &device(), wide);
         assert!((chk.device_cost - chk.host_cost).abs() <= 1e-5 * chk.host_cost, "{wide:?}: {chk:?}");
         assert!(chk.grad_err < 1e-4 && chk.hess_err < 1e-4, "{wide:?}: {chk:?}");
