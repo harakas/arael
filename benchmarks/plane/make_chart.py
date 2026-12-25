@@ -14,48 +14,48 @@
 # Per panel: (title, [ (label, full_iter_ms, first_iter_ms, kind) ]).
 # full-iter is one complete iteration (the second iteration of the full solve,
 # median of the rounds). first-iter is one iteration plus the setup paid once.
-# Their difference is the setup, drawn faded. 2026-11-29, 128 rounds (64 at 900
+# Their difference is the setup, drawn faded. 2026-12-25, 128 rounds (64 at 900
 # poses).
 # kind: "arael" solid blue, "other" neutral, "arael*" adds a star to the value.
 # full_iter None -> italic text row (no clean first iteration to measure).
 PANELS = [
-    ("60 poses, 24 planes (492 params)", [
-        ("arael (f32)", 0.10, 0.35, "arael"),
-        ("arael (f64)", 0.11, 0.36, "arael"),
-        ("SymForce (f32)", 0.23, 0.89, "other"),
-        ("SymForce (f64)", 0.24, 0.90, "other"),
-        ("Ceres", 0.47, 0.94, "other"),
+    ("60 poses, 24 planes (426 params)", [
+        ("arael (f32)", 0.09, 0.33, "arael"),
+        ("arael (f64)", 0.11, 0.35, "arael"),
+        ("SymForce (f32)", 0.22, 0.89, "other"),
+        ("SymForce (f64)", 0.23, 0.91, "other"),
+        ("Ceres", 0.47, 0.92, "other"),
         ("GTSAM", 0.62, 0.68, "other"),
-        ("factrs", 0.81, 1.19, "other"),
-        ("g2o", 1.11, 1.19, "other"),
+        ("factrs", 0.72, 1.11, "other"),
+        ("g2o", 1.10, 1.16, "other"),
     ]),
-    ("120 poses, 45 planes (975 params)", [
-        ("arael (f32)", 0.19, 0.93, "arael"),
-        ("arael (f64)", 0.22, 0.96, "arael"),
-        ("SymForce (f32)", 0.43, 1.76, "other"),
+    ("120 poses, 45 planes (849 params)", [
+        ("arael (f32)", 0.19, 0.92, "arael"),
+        ("arael (f64)", 0.21, 0.95, "arael"),
+        ("SymForce (f32)", 0.43, 1.81, "other"),
         ("SymForce (f64)", 0.46, 1.80, "other"),
-        ("Ceres", 0.91, 1.86, "other"),
-        ("GTSAM", 1.20, 1.32, "other"),
-        ("factrs", 1.53, 2.44, "other"),
-        ("g2o", 2.12, 2.29, "other"),
+        ("Ceres", 0.93, 1.88, "other"),
+        ("GTSAM", 1.21, 1.33, "other"),
+        ("factrs", 1.40, 2.28, "other"),
+        ("g2o", 2.11, 2.19, "other"),
     ]),
-    ("300 poses, 114 planes (2442 params)", [
-        ("arael (f32)", 0.48, 2.38, "arael"),
-        ("arael (f64)", 0.56, 2.48, "arael"),
-        ("SymForce (f32)", 1.12, 4.74, "other"),
-        ("SymForce (f64)", 1.18, 4.85, "other"),
-        ("Ceres", 2.35, 4.90, "other"),
-        ("GTSAM", 3.12, 3.40, "other"),
-        ("factrs", 3.43, 6.54, "other"),
-        ("g2o", 5.40, 5.87, "other"),
+    ("300 poses, 114 planes (2136 params)", [
+        ("arael (f32)", 0.47, 2.35, "arael"),
+        ("arael (f64)", 0.54, 2.43, "arael"),
+        ("SymForce (f32)", 1.12, 4.75, "other"),
+        ("SymForce (f64)", 1.18, 4.86, "other"),
+        ("Ceres", 2.43, 4.98, "other"),
+        ("GTSAM", 3.14, 3.46, "other"),
+        ("factrs", 3.44, 6.00, "other"),
+        ("g2o", 5.43, 5.60, "other"),
     ]),
-    ("900 poses, 339 planes (7317 params)", [
-        ("arael (f32)", 1.46, 7.33, "arael*"),
-        ("arael (f64)", 1.70, 7.60, "arael"),
-        ("SymForce (f32)", 3.52, 15.46, "other"),
-        ("SymForce (f64)", 3.70, 16.38, "other"),
-        ("Ceres", 7.10, 15.09, "other"),
-        ("g2o", 16.15, 17.64, "other"),
+    ("900 poses, 339 planes (6411 params)", [
+        ("arael (f32)", 1.44, 7.27, "arael*"),
+        ("arael (f64)", 1.69, 7.59, "arael"),
+        ("SymForce (f32)", 3.53, 15.47, "other"),
+        ("SymForce (f64)", 3.72, 16.18, "other"),
+        ("Ceres", 7.38, 15.10, "other"),
+        ("g2o", 16.26, 16.79, "other"),
         ("GTSAM", None, None, "other"),
         ("factrs", None, None, "other"),
     ]),
@@ -78,7 +78,7 @@ FOOT = [
      "reused by every later iteration."),
     ("Every bar is validated against its scene's common optimum (cost within "
      "1%, distance to the best solution under 5 cm; f32 rows 10x that)."),
-    ("* arael f32 at 900 poses passes the cost gate but sits 0.32 m from the "
+    ("* arael f32 at 900 poses passes the cost gate but sits 0.29 m from the "
      "f64 solution -- the single-precision floor on this scene."),
 ]
 

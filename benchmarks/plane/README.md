@@ -108,8 +108,8 @@ that compares across systems; [benchmarks/README.md](../README.md#reading-a-tabl
 explains it and the other columns.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.10.0/plane-setup-dark.svg">
-  <img alt="2x2 bar charts, one per scene size: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.10.0/plane-setup-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.11.0/plane-setup-dark.svg">
+  <img alt="2x2 bar charts, one per scene size: each system's bar is split into one complete iteration and the setup it pays once" src="../charts/v0.11.0/plane-setup-light.svg">
 </picture>
 
 Setup drawn alongside the iteration it is paid in: solid is one complete
@@ -118,63 +118,71 @@ is what a system does once and reuses -- assembly structure, fill-reducing
 ordering, symbolic factorization -- so on a solve of five iterations it is a
 fifth of the bill, and on a long-running estimator it rounds to nothing.
 
-## Results (2026-11-29, Apple M4 Pro, single core enforced by the harness, 128 interleaved rounds; 64 at 900 poses)
+## Results (2026-12-25, Apple M4 Pro, single core enforced by the harness, 128 interleaved rounds; 64 at 900 poses)
 
 full-norm is relative to `arael LM f64`. All eight rows reach the common optimum at all four sizes.
+
+The runs set glibc's malloc to keep freed memory in the process, for every
+system, as in [loc](../loc/README.md). It raises peak MB on some rows, by about
+3 MB at most:
+
+```sh
+export GLIBC_TUNABLES="glibc.malloc.arena_max=1:glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=8388608:glibc.malloc.mmap_threshold=8388608"
+```
 
 ### 60 poses (24 planes, 59 odometry pairs, 312 observations, 426 parameters)
 
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f32    |     0.59 |   4(4) |    0.15 |      0.10 | 0.5 |     0.863 |        0.35 |     5.1 |   866.5574 |
-| arael LM f64    |     0.87 |   6(6) |    0.14 |      0.11 | 0.5 |     1.000 |        0.36 |     4.9 |   866.5573 |
-| symforce LM f32 |     1.48 |   4(4) |    0.37 |      0.23 | 0.6 |     2.035 |        0.89 |     7.8 |   866.5574 |
-| symforce LM f64 |     2.01 |   6(6) |    0.33 |      0.24 | 0.6 |     2.143 |        0.90 |     8.2 |   866.5573 |
-| ceres LM        |     2.84 |   6(6) |    0.47 |      0.47 | 0.3 |     4.187 |        0.94 |     9.7 |   866.5573 |
-| gtsam LM        |     3.55 |   6(6) |    0.59 |      0.62 | 0.2 |     5.535 |        0.68 |     8.7 |   866.5573 |
-| factrs LM       |     4.73 |   6(6) |    0.79 |      0.81 | 0.2 |     7.293 |        1.19 |     5.9 |   866.5573 |
-| g2o LM          |     6.43 |   6(6) |    1.07 |      1.11 | 0.2 |     9.974 |        1.19 |     6.0 |   866.5573 |
+| arael LM f32    |     0.59 |   4(4) |    0.15 |      0.09 | 0.6 |     0.871 |        0.33 |     5.1 |   866.5574 |
+| arael LM f64    |     0.85 |   6(6) |    0.14 |      0.11 | 0.6 |     1.000 |        0.35 |     5.0 |   866.5573 |
+| symforce LM f32 |     1.49 |   4(4) |    0.37 |      0.22 | 0.5 |     2.057 |        0.89 |     7.7 |   866.5574 |
+| symforce LM f64 |     1.99 |   6(6) |    0.33 |      0.23 | 0.5 |     2.169 |        0.91 |     8.0 |   866.5573 |
+| ceres LM        |     2.92 |   6(6) |    0.49 |      0.47 | 0.3 |     4.362 |        0.92 |     9.6 |   866.5573 |
+| gtsam LM        |     3.52 |   6(6) |    0.59 |      0.62 | 0.2 |     5.691 |        0.68 |     8.7 |   866.5573 |
+| factrs LM       |     4.45 |   6(6) |    0.74 |      0.72 | 0.2 |     6.641 |        1.11 |     6.1 |   866.5573 |
+| g2o LM          |     6.35 |   6(6) |    1.06 |      1.10 | 0.2 |    10.130 |        1.16 |     6.1 |   866.5573 |
 
 ### 120 poses (45 planes, 119 odometry pairs, 585 observations, 849 parameters)
 
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f32    |     1.41 |   4(4) |    0.35 |      0.19 | 0.4 |     0.862 |        0.93 |     5.4 |  1630.3924 |
-| arael LM f64    |     1.72 |   5(5) |    0.34 |      0.22 | 0.4 |     1.000 |        0.96 |     5.3 |  1630.3923 |
-| symforce LM f32 |     2.96 |   4(4) |    0.74 |      0.43 | 0.2 |     1.972 |        1.76 |     9.7 |  1630.3924 |
-| symforce LM f64 |     3.49 |   5(5) |    0.70 |      0.46 | 0.2 |     2.073 |        1.80 |    10.0 |  1630.3923 |
-| ceres LM        |     4.87 |   5(5) |    0.97 |      0.91 | 0.3 |     4.163 |        1.86 |    10.6 |  1630.3924 |
-| gtsam LM        |     5.84 |   5(5) |    1.17 |      1.20 | 0.2 |     5.479 |        1.32 |     9.5 |  1630.3923 |
-| factrs LM       |     7.83 |   5(5) |    1.57 |      1.53 | 0.2 |     6.952 |        2.44 |     7.6 |  1630.3923 |
-| g2o LM          |    10.33 |   5(5) |    2.07 |      2.12 | 0.2 |     9.652 |        2.29 |     6.9 |  1630.3923 |
+| arael LM f32    |     1.45 |   4(4) |    0.36 |      0.19 | 0.5 |     0.903 |        0.92 |     5.8 |  1630.3924 |
+| arael LM f64    |     1.70 |   5(5) |    0.34 |      0.21 | 0.5 |     1.000 |        0.95 |     5.7 |  1630.3923 |
+| symforce LM f32 |     2.99 |   4(4) |    0.75 |      0.43 | 0.3 |     2.010 |        1.81 |     9.9 |  1630.3924 |
+| symforce LM f64 |     3.49 |   5(5) |    0.70 |      0.46 | 0.3 |     2.139 |        1.80 |    10.3 |  1630.3923 |
+| ceres LM        |     4.91 |   5(5) |    0.98 |      0.93 | 0.3 |     4.359 |        1.88 |    10.6 |  1630.3924 |
+| gtsam LM        |     5.89 |   5(5) |    1.18 |      1.21 | 0.2 |     5.651 |        1.33 |     9.5 |  1630.3923 |
+| factrs LM       |     7.53 |   5(5) |    1.51 |      1.40 | 0.2 |     6.545 |        2.28 |     8.2 |  1630.3923 |
+| g2o LM          |    10.15 |   5(5) |    2.03 |      2.11 | 0.2 |     9.856 |        2.19 |     7.1 |  1630.3923 |
 
 ### 300 poses (114 planes, 299 odometry pairs, 1482 observations, 2136 parameters)
 
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f32    |     3.60 |   4(4) |    0.90 |      0.48 | 0.1 |     0.859 |        2.38 |     6.6 |  4046.0552 |
-| arael LM f64    |     4.51 |   5(5) |    0.90 |      0.56 | 0.2 |     1.000 |        2.48 |     7.0 |  4046.0548 |
-| symforce LM f32 |     7.87 |   4(4) |    1.97 |      1.12 | 0.2 |     1.999 |        4.74 |    15.5 |  4046.0552 |
-| symforce LM f64 |     9.23 |   5(5) |    1.85 |      1.18 | 0.2 |     2.100 |        4.85 |    16.7 |  4046.0548 |
-| ceres LM        |    12.42 |   5(5) |    2.48 |      2.35 | 0.3 |     4.189 |        4.90 |    13.4 |  4046.0551 |
-| gtsam LM        |    15.29 |   5(5) |    3.06 |      3.12 | 0.1 |     5.560 |        3.40 |    11.9 |  4046.0548 |
-| factrs LM       |    19.76 |   5(5) |    3.95 |      3.43 | 0.2 |     6.122 |        6.54 |    14.0 |  4046.0548 |
-| g2o LM          |    26.62 |   5(5) |    5.32 |      5.40 | 0.2 |     9.646 |        5.87 |     9.6 |  4046.0548 |
+| arael LM f32    |     3.65 |   4(4) |    0.91 |      0.47 | 0.1 |     0.855 |        2.35 |     7.5 |  4046.0552 |
+| arael LM f64    |     4.40 |   5(5) |    0.88 |      0.54 | 0.1 |     1.000 |        2.43 |     7.5 |  4046.0548 |
+| symforce LM f32 |     7.84 |   4(4) |    1.96 |      1.12 | 0.2 |     2.061 |        4.75 |    14.9 |  4046.0552 |
+| symforce LM f64 |     9.24 |   5(5) |    1.85 |      1.18 | 0.2 |     2.171 |        4.86 |    16.9 |  4046.0548 |
+| ceres LM        |    12.82 |   5(5) |    2.56 |      2.43 | 0.3 |     4.465 |        4.98 |    13.6 |  4046.0551 |
+| gtsam LM        |    15.49 |   5(5) |    3.10 |      3.14 | 0.2 |     5.758 |        3.46 |    12.0 |  4046.0548 |
+| factrs LM       |    19.32 |   5(5) |    3.86 |      3.44 | 0.2 |     6.323 |        6.00 |    15.0 |  4046.0548 |
+| g2o LM          |    26.19 |   5(5) |    5.24 |      5.43 | 0.2 |     9.964 |        5.60 |     9.8 |  4046.0548 |
 
 ### 900 poses (339 planes, 899 odometry pairs, 4407 observations, 6411 parameters)
 
 | system          | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-----------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f32\*  |    16.99 |   8(8) |    2.12 |      1.46 | 0.1 |     0.858 |        7.33 |    11.8 | 12202.9133 |
-| arael LM f64    |    15.63 |   6(6) |    2.61 |      1.70 | 0.1 |     1.000 |        7.60 |    12.3 | 12202.8496 |
-| symforce LM f32 |    35.52 |   7(7) |    5.07 |      3.52 | 0.3 |     2.075 |       15.46 |    31.3 | 12202.8497 |
-| symforce LM f64 |    37.59 |   7(7) |    5.37 |      3.70 | 0.2 |     2.179 |       16.38 |    38.9 | 12202.8495 |
-| ceres LM        |    83.99 | 11(12) |    7.00 |      7.10 | 0.3 |     4.188 |       15.09 |    22.7 | 12202.8497 |
-| g2o LM          |   138.50 |  8(12) |   11.54 |     16.15 | 0.2 |     9.522 |       17.64 |    18.8 | 12202.8496 |
-| gtsam LM        |   102.22 |   6(6) |   17.04 |         - |   - |         - |           - |    20.4 | 12202.8496 |
-| factrs LM       |    80.17 |   6(8) |   10.02 |         - |   - |         - |           - |    32.6 | 12202.8496 |
+| arael LM f32\*  |    16.88 |   8(8) |    2.11 |      1.44 | 0.2 |     0.851 |        7.27 |    12.8 | 12202.8986 |
+| arael LM f64    |    15.87 |   6(6) |    2.65 |      1.69 | 0.1 |     1.000 |        7.59 |    13.7 | 12202.8496 |
+| symforce LM f32 |    35.44 |   7(7) |    5.06 |      3.53 | 0.2 |     2.088 |       15.47 |    30.6 | 12202.8497 |
+| symforce LM f64 |    37.70 |   7(7) |    5.39 |      3.72 | 0.2 |     2.202 |       16.18 |    36.8 | 12202.8495 |
+| ceres LM        |    86.31 | 11(12) |    7.19 |      7.38 | 0.2 |     4.369 |       15.10 |    22.7 | 12202.8497 |
+| g2o LM          |   137.31 |  8(12) |   11.44 |     16.26 | 0.2 |     9.632 |       16.79 |    19.3 | 12202.8496 |
+| gtsam LM        |   102.99 |   6(6) |   17.17 |         - |   - |         - |           - |    20.1 | 12202.8496 |
+| factrs LM       |    77.16 |   6(8) |    9.64 |         - |   - |         - |           - |    35.9 | 12202.8496 |
 
-\* arael f32 passes the cost gate but sits 0.32 m from the f64 solution,
+\* arael f32 passes the cost gate but sits 0.29 m from the f64 solution,
 outside the 5 cm geometric gate -- the single-precision floor on this scene.
 The harness marks the row and counts it against the looser f32 gate.
 
