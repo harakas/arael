@@ -23,24 +23,25 @@
 # f64.
 # kind: "arael" solid blue bar, "other" neutral bar.
 PANELS = [
-    # Desktop panels: 2026-11-29, 320 rounds at 60 poses, 32 at 300.
+    # Desktop panels: 60 poses 2026-12-25, 64 rounds; 300 poses 2026-12-24,
+    # 32 rounds.
     ("60 poses, 360 params -- Apple M4 Pro", 2, (6.0, 2.0), [
-        ("arael (f32)", 0.22, 0.21, "arael"),
-        ("arael (f64)", 0.22, 0.19, "arael"),
-        ("SymForce (f64)", 0.53, 3.84, "other"),
-        ("g2o (LM)", 1.32, 2.32, "other"),
-        ("Ceres (LM)", 2.04, 4.02, "other"),
-        ("factrs (LM)", 3.36, 5.22, "other"),
-        ("GTSAM (LM)", 3.50, 4.07, "other"),
+        ("arael (f32)", 0.22, 0.20, "arael"),
+        ("arael (f64)", 0.21, 0.19, "arael"),
+        ("SymForce (f64)", 0.52, 3.68, "other"),
+        ("g2o (LM)", 1.29, 2.25, "other"),
+        ("Ceres (LM)", 2.03, 3.99, "other"),
+        ("factrs (LM)", 3.29, 5.12, "other"),
+        ("GTSAM (LM)", 3.44, 4.00, "other"),
     ]),
     ("300 poses, 1,800 params -- Apple M4 Pro", 1, (48.0, 12.0), [
-        ("arael (f32)", 2.03, 1.96, "arael"),
-        ("arael (f64)", 2.09, 2.01, "arael"),
-        ("SymForce (f64)", 3.98, 33.78, "other"),
-        ("g2o (LM)", 10.58, 16.41, "other"),
-        ("Ceres (LM)", 15.30, 32.97, "other"),
-        ("factrs (LM)", 24.84, 40.18, "other"),
-        ("GTSAM (LM)", 27.88, 32.40, "other"),
+        ("arael (f32)", 2.02, 1.94, "arael"),
+        ("arael (f64)", 2.09, 2.02, "arael"),
+        ("SymForce (f64)", 3.93, 34.04, "other"),
+        ("g2o (LM)", 10.49, 16.29, "other"),
+        ("Ceres (LM)", 15.48, 33.30, "other"),
+        ("factrs (LM)", 24.78, 40.36, "other"),
+        ("GTSAM (LM)", 27.95, 32.36, "other"),
     ]),
     # Pi 5 panel: 2026-12-01, 32 rounds.
     ("60 poses, 360 params -- Raspberry Pi 5", 2, (24.0, 6.0), [

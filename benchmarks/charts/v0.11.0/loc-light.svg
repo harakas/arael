@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="834" height="508" viewBox="0 0 834 508" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="833" height="507" rx="8" fill="#fcfcfb" stroke="#e1e0d9"/>
+<text x="18" y="30" font-size="15" font-weight="600" fill="#0b0b0b">Fixed-map localization: per-iteration cost and one-time setup</text>
+<text x="816" y="30" font-size="11.5" text-anchor="end" fill="#85847c">arael 0.11.0</text>
+<text x="18" y="48" font-size="11.5" fill="#5f5e58">Solid: one complete iteration. Faded: the setup, paid once. Single thread, best validated configuration per system. Lower is better.</text>
+<text x="18" y="70" font-size="12.5" font-weight="600" fill="#0b0b0b">60 poses, 360 params -- Apple M4 Pro</text>
+<line x1="102.0" y1="78" x2="102.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="102.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="184.7" y1="78" x2="184.7" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="184.7" y="226" font-size="10" text-anchor="middle" fill="#85847c">2</text>
+<line x1="267.3" y1="78" x2="267.3" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="267.3" y="226" font-size="10" text-anchor="middle" fill="#85847c">4</text>
+<line x1="350.0" y1="78" x2="350.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="350.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">6 ms</text>
+<text x="94" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M102,81.5 L108.09333333333333,81.5 Q111.09333333333333,81.5 111.09333333333333,84.5 L111.09333333333333,90.5 Q111.09333333333333,93.5 108.09333333333333,93.5 L102,93.5 Z" fill="#2a78d6"/>
+<text x="119.1" y="91.0" font-size="10.5" font-weight="600" fill="#0b0b0b">0.22 + 0.00</text>
+<text x="94" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M102,100.5 L107.68,100.5 Q110.68,100.5 110.68,103.5 L110.68,109.5 Q110.68,112.5 107.68,112.5 L102,112.5 Z" fill="#2a78d6"/>
+<text x="118.7" y="110.0" font-size="10.5" font-weight="600" fill="#0b0b0b">0.21 + 0.00</text>
+<text x="94" y="129.0" font-size="11.5" text-anchor="end" fill="#5f5e58">SymForce (f64)</text>
+<path d="M102,119.5 L120.49333333333334,119.5 Q123.49333333333334,119.5 123.49333333333334,122.5 L123.49333333333334,128.5 Q123.49333333333334,131.5 120.49333333333334,131.5 L102,131.5 Z" fill="#8f8e86"/>
+<path d="M125.49333333333334,119.5 L253.10666666666668,119.5 Q256.1066666666667,119.5 256.1066666666667,122.5 L256.1066666666667,128.5 Q256.1066666666667,131.5 253.10666666666668,131.5 L125.49333333333334,131.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="262.1" y="129.0" font-size="10.5" fill="#0b0b0b">0.52 + 3.16</text>
+<text x="94" y="148.0" font-size="11.5" text-anchor="end" fill="#5f5e58">g2o (LM)</text>
+<path d="M102,138.5 L152.32,138.5 Q155.32,138.5 155.32,141.5 L155.32,147.5 Q155.32,150.5 152.32,150.5 L102,150.5 Z" fill="#8f8e86"/>
+<path d="M157.32,138.5 L194.0,138.5 Q197.0,138.5 197.0,141.5 L197.0,147.5 Q197.0,150.5 194.0,150.5 L157.32,150.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="203.0" y="148.0" font-size="10.5" fill="#0b0b0b">1.29 + 0.96</text>
+<text x="94" y="167.0" font-size="11.5" text-anchor="end" fill="#5f5e58">Ceres (LM)</text>
+<path d="M102,157.5 L182.90666666666667,157.5 Q185.90666666666667,157.5 185.90666666666667,160.5 L185.90666666666667,166.5 Q185.90666666666667,169.5 182.90666666666667,169.5 L102,169.5 Z" fill="#8f8e86"/>
+<path d="M187.90666666666667,157.5 L265.92,157.5 Q268.92,157.5 268.92,160.5 L268.92,166.5 Q268.92,169.5 265.92,169.5 L187.90666666666667,169.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="274.9" y="167.0" font-size="10.5" fill="#0b0b0b">2.03 + 1.96</text>
+<text x="94" y="186.0" font-size="11.5" text-anchor="end" fill="#5f5e58">factrs (LM)</text>
+<path d="M102,176.5 L234.98666666666668,176.5 Q237.98666666666668,176.5 237.98666666666668,179.5 L237.98666666666668,185.5 Q237.98666666666668,188.5 234.98666666666668,188.5 L102,188.5 Z" fill="#8f8e86"/>
+<path d="M239.98666666666668,176.5 L312.62666666666667,176.5 Q315.62666666666667,176.5 315.62666666666667,179.5 L315.62666666666667,185.5 Q315.62666666666667,188.5 312.62666666666667,188.5 L239.98666666666668,188.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="321.6" y="186.0" font-size="10.5" fill="#0b0b0b">3.29 + 1.83</text>
+<text x="94" y="205.0" font-size="11.5" text-anchor="end" fill="#5f5e58">GTSAM (LM)</text>
+<path d="M102,195.5 L241.18666666666667,195.5 Q244.18666666666667,195.5 244.18666666666667,198.5 L244.18666666666667,204.5 Q244.18666666666667,207.5 241.18666666666667,207.5 L102,207.5 Z" fill="#8f8e86"/>
+<path d="M246.18666666666667,195.5 L266.3333333333333,195.5 Q269.3333333333333,195.5 269.3333333333333,198.5 L269.3333333333333,204.5 Q269.3333333333333,207.5 266.3333333333333,207.5 L246.18666666666667,207.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="275.3" y="205.0" font-size="10.5" fill="#0b0b0b">3.44 + 0.56</text>
+<text x="428" y="70" font-size="12.5" font-weight="600" fill="#0b0b0b">300 poses, 1,800 params -- Apple M4 Pro</text>
+<line x1="512.0" y1="78" x2="512.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="512.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="574.0" y1="78" x2="574.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="574.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">12</text>
+<line x1="636.0" y1="78" x2="636.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="636.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">24</text>
+<line x1="698.0" y1="78" x2="698.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="698.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">36</text>
+<line x1="760.0" y1="78" x2="760.0" y2="214" stroke="#e1e0d9" stroke-width="1"/>
+<text x="760.0" y="226" font-size="10" text-anchor="middle" fill="#85847c">48 ms</text>
+<text x="504" y="91.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M512,81.5 L519.4366666666667,81.5 Q522.4366666666667,81.5 522.4366666666667,84.5 L522.4366666666667,90.5 Q522.4366666666667,93.5 519.4366666666667,93.5 L512,93.5 Z" fill="#2a78d6"/>
+<text x="530.4" y="91.0" font-size="10.5" font-weight="600" fill="#0b0b0b">2.0 + 0.0</text>
+<text x="504" y="110.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M512,100.5 L519.7983333333333,100.5 Q522.7983333333333,100.5 522.7983333333333,103.5 L522.7983333333333,109.5 Q522.7983333333333,112.5 519.7983333333333,112.5 L512,112.5 Z" fill="#2a78d6"/>
+<text x="530.8" y="110.0" font-size="10.5" font-weight="600" fill="#0b0b0b">2.1 + 0.0</text>
+<text x="504" y="129.0" font-size="11.5" text-anchor="end" fill="#5f5e58">SymForce (f64)</text>
+<path d="M512,119.5 L529.305,119.5 Q532.305,119.5 532.305,122.5 L532.305,128.5 Q532.305,131.5 529.305,131.5 L512,131.5 Z" fill="#8f8e86"/>
+<path d="M534.305,119.5 L686.8733333333332,119.5 Q689.8733333333332,119.5 689.8733333333332,122.5 L689.8733333333332,128.5 Q689.8733333333332,131.5 686.8733333333332,131.5 L534.305,131.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="695.9" y="129.0" font-size="10.5" fill="#0b0b0b">3.9 + 30.1</text>
+<text x="504" y="148.0" font-size="11.5" text-anchor="end" fill="#5f5e58">g2o (LM)</text>
+<path d="M512,138.5 L563.1983333333334,138.5 Q566.1983333333334,138.5 566.1983333333334,141.5 L566.1983333333334,147.5 Q566.1983333333334,150.5 563.1983333333334,150.5 L512,150.5 Z" fill="#8f8e86"/>
+<path d="M568.1983333333334,138.5 L595.1650000000001,138.5 Q598.1650000000001,138.5 598.1650000000001,141.5 L598.1650000000001,147.5 Q598.1650000000001,150.5 595.1650000000001,150.5 L568.1983333333334,150.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="604.2" y="148.0" font-size="10.5" fill="#0b0b0b">10.5 + 5.8</text>
+<text x="504" y="167.0" font-size="11.5" text-anchor="end" fill="#5f5e58">Ceres (LM)</text>
+<path d="M512,157.5 L588.98,157.5 Q591.98,157.5 591.98,160.5 L591.98,166.5 Q591.98,169.5 588.98,169.5 L512,169.5 Z" fill="#8f8e86"/>
+<path d="M593.98,157.5 L683.05,157.5 Q686.05,157.5 686.05,160.5 L686.05,166.5 Q686.05,169.5 683.05,169.5 L593.98,169.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="692.0" y="167.0" font-size="10.5" fill="#0b0b0b">15.5 + 17.8</text>
+<text x="504" y="186.0" font-size="11.5" text-anchor="end" fill="#5f5e58">factrs (LM)</text>
+<path d="M512,176.5 L637.03,176.5 Q640.03,176.5 640.03,179.5 L640.03,185.5 Q640.03,188.5 637.03,188.5 L512,188.5 Z" fill="#8f8e86"/>
+<path d="M642.03,176.5 L719.5266666666666,176.5 Q722.5266666666666,176.5 722.5266666666666,179.5 L722.5266666666666,185.5 Q722.5266666666666,188.5 719.5266666666666,188.5 L642.03,188.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="728.5" y="186.0" font-size="10.5" fill="#0b0b0b">24.8 + 15.6</text>
+<text x="504" y="205.0" font-size="11.5" text-anchor="end" fill="#5f5e58">GTSAM (LM)</text>
+<path d="M512,195.5 L653.4083333333333,195.5 Q656.4083333333333,195.5 656.4083333333333,198.5 L656.4083333333333,204.5 Q656.4083333333333,207.5 653.4083333333333,207.5 L512,207.5 Z" fill="#8f8e86"/>
+<path d="M658.4083333333333,195.5 L678.1933333333333,195.5 Q681.1933333333333,195.5 681.1933333333333,198.5 L681.1933333333333,204.5 Q681.1933333333333,207.5 678.1933333333333,207.5 L658.4083333333333,207.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="687.2" y="205.0" font-size="10.5" fill="#0b0b0b">27.9 + 4.4</text>
+<text x="18" y="263" font-size="12.5" font-weight="600" fill="#0b0b0b">60 poses, 360 params -- Raspberry Pi 5</text>
+<line x1="102.0" y1="271" x2="102.0" y2="407" stroke="#e1e0d9" stroke-width="1"/>
+<text x="102.0" y="419" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="164.0" y1="271" x2="164.0" y2="407" stroke="#e1e0d9" stroke-width="1"/>
+<text x="164.0" y="419" font-size="10" text-anchor="middle" fill="#85847c">6</text>
+<line x1="226.0" y1="271" x2="226.0" y2="407" stroke="#e1e0d9" stroke-width="1"/>
+<text x="226.0" y="419" font-size="10" text-anchor="middle" fill="#85847c">12</text>
+<line x1="288.0" y1="271" x2="288.0" y2="407" stroke="#e1e0d9" stroke-width="1"/>
+<text x="288.0" y="419" font-size="10" text-anchor="middle" fill="#85847c">18</text>
+<line x1="350.0" y1="271" x2="350.0" y2="407" stroke="#e1e0d9" stroke-width="1"/>
+<text x="350.0" y="419" font-size="10" text-anchor="middle" fill="#85847c">24 ms</text>
+<text x="94" y="284.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M102,274.5 L108.3,274.5 Q111.3,274.5 111.3,277.5 L111.3,283.5 Q111.3,286.5 108.3,286.5 L102,286.5 Z" fill="#2a78d6"/>
+<text x="119.3" y="284.0" font-size="10.5" font-weight="600" fill="#0b0b0b">0.90 + 0.00</text>
+<text x="94" y="303.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M102,293.5 L108.3,293.5 Q111.3,293.5 111.3,296.5 L111.3,302.5 Q111.3,305.5 108.3,305.5 L102,305.5 Z" fill="#2a78d6"/>
+<text x="119.3" y="303.0" font-size="10.5" font-weight="600" fill="#0b0b0b">0.90 + 0.00</text>
+<text x="94" y="322.0" font-size="11.5" text-anchor="end" fill="#5f5e58">SymForce (f64)</text>
+<path d="M102,312.5 L112.84666666666666,312.5 Q115.84666666666666,312.5 115.84666666666666,315.5 L115.84666666666666,321.5 Q115.84666666666666,324.5 112.84666666666666,324.5 L102,324.5 Z" fill="#8f8e86"/>
+<path d="M117.84666666666666,312.5 L274.1866666666667,312.5 Q277.1866666666667,312.5 277.1866666666667,315.5 L277.1866666666667,321.5 Q277.1866666666667,324.5 274.1866666666667,324.5 L117.84666666666666,324.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="283.2" y="322.0" font-size="10.5" fill="#0b0b0b">1.34 + 15.42</text>
+<text x="94" y="341.0" font-size="11.5" text-anchor="end" fill="#5f5e58">g2o (LM)</text>
+<path d="M102,331.5 L140.64333333333335,331.5 Q143.64333333333335,331.5 143.64333333333335,334.5 L143.64333333333335,340.5 Q143.64333333333335,343.5 140.64333333333335,343.5 L102,343.5 Z" fill="#8f8e86"/>
+<path d="M145.64333333333335,331.5 L182.11666666666667,331.5 Q185.11666666666667,331.5 185.11666666666667,334.5 L185.11666666666667,340.5 Q185.11666666666667,343.5 182.11666666666667,343.5 L145.64333333333335,343.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="191.1" y="341.0" font-size="10.5" fill="#0b0b0b">4.03 + 3.82</text>
+<text x="94" y="360.0" font-size="11.5" text-anchor="end" fill="#5f5e58">Ceres (LM)</text>
+<path d="M102,350.5 L155.21333333333334,350.5 Q158.21333333333334,350.5 158.21333333333334,353.5 L158.21333333333334,359.5 Q158.21333333333334,362.5 155.21333333333334,362.5 L102,362.5 Z" fill="#8f8e86"/>
+<path d="M160.21333333333334,350.5 L222.41666666666666,350.5 Q225.41666666666666,350.5 225.41666666666666,353.5 L225.41666666666666,359.5 Q225.41666666666666,362.5 222.41666666666666,362.5 L160.21333333333334,362.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="231.4" y="360.0" font-size="10.5" fill="#0b0b0b">5.44 + 6.31</text>
+<text x="94" y="379.0" font-size="11.5" text-anchor="end" fill="#5f5e58">factrs (LM)</text>
+<path d="M102,369.5 L231.88666666666666,369.5 Q234.88666666666666,369.5 234.88666666666666,372.5 L234.88666666666666,378.5 Q234.88666666666666,381.5 231.88666666666666,381.5 L102,381.5 Z" fill="#8f8e86"/>
+<path d="M236.88666666666666,369.5 L304.36,369.5 Q307.36,369.5 307.36,372.5 L307.36,378.5 Q307.36,381.5 304.36,381.5 L236.88666666666666,381.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="313.4" y="379.0" font-size="10.5" fill="#0b0b0b">12.86 + 6.82</text>
+<text x="94" y="398.0" font-size="11.5" text-anchor="end" fill="#5f5e58">GTSAM (LM)</text>
+<path d="M102,388.5 L242.11666666666665,388.5 Q245.11666666666665,388.5 245.11666666666665,391.5 L245.11666666666665,397.5 Q245.11666666666665,400.5 242.11666666666665,400.5 L102,400.5 Z" fill="#8f8e86"/>
+<path d="M247.11666666666665,388.5 L271.39666666666665,388.5 Q274.39666666666665,388.5 274.39666666666665,391.5 L274.39666666666665,397.5 Q274.39666666666665,400.5 271.39666666666665,400.5 L247.11666666666665,400.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="280.4" y="398.0" font-size="10.5" fill="#0b0b0b">13.85 + 2.64</text>
+<text x="428" y="263" font-size="12.5" font-weight="600" fill="#0b0b0b">60 poses, 360 params -- Raspberry Pi Zero (ARMv6)</text>
+<line x1="512.0" y1="271" x2="512.0" y2="331" stroke="#e1e0d9" stroke-width="1"/>
+<text x="512.0" y="343" font-size="10" text-anchor="middle" fill="#85847c">0</text>
+<line x1="594.7" y1="271" x2="594.7" y2="331" stroke="#e1e0d9" stroke-width="1"/>
+<text x="594.7" y="343" font-size="10" text-anchor="middle" fill="#85847c">200</text>
+<line x1="677.3" y1="271" x2="677.3" y2="331" stroke="#e1e0d9" stroke-width="1"/>
+<text x="677.3" y="343" font-size="10" text-anchor="middle" fill="#85847c">400</text>
+<line x1="760.0" y1="271" x2="760.0" y2="331" stroke="#e1e0d9" stroke-width="1"/>
+<text x="760.0" y="343" font-size="10" text-anchor="middle" fill="#85847c">600 ms</text>
+<text x="504" y="284.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f32)</text>
+<path d="M512,274.5 L516.7665333333333,274.5 Q519.7665333333333,274.5 519.7665333333333,277.5 L519.7665333333333,283.5 Q519.7665333333333,286.5 516.7665333333333,286.5 L512,286.5 Z" fill="#2a78d6"/>
+<text x="528.1" y="284.0" font-size="10.5" font-weight="600" fill="#0b0b0b">18.8 + 0.8</text>
+<text x="504" y="303.0" font-size="11.5" text-anchor="end" font-weight="600" fill="#0b0b0b">arael (f64)</text>
+<path d="M512,293.5 L520.532,293.5 Q523.532,293.5 523.532,296.5 L523.532,302.5 Q523.532,305.5 520.532,305.5 L512,305.5 Z" fill="#2a78d6"/>
+<text x="531.8" y="303.0" font-size="10.5" font-weight="600" fill="#0b0b0b">27.9 + 0.6</text>
+<text x="504" y="322.0" font-size="11.5" text-anchor="end" fill="#5f5e58">factrs (LM)</text>
+<path d="M512,312.5 L649.7648,312.5 Q652.7648,312.5 652.7648,315.5 L652.7648,321.5 Q652.7648,324.5 649.7648,324.5 L512,324.5 Z" fill="#8f8e86"/>
+<path d="M654.7648,312.5 L709.8753333333334,312.5 Q712.8753333333334,312.5 712.8753333333334,315.5 L712.8753333333334,321.5 Q712.8753333333334,324.5 709.8753333333334,324.5 L654.7648,324.5 Z" fill="#8f8e86" fill-opacity="0.38"/>
+<text x="718.9" y="322.0" font-size="10.5" fill="#0b0b0b">340.6 + 140.6</text>
+<text x="18" y="442" font-size="10.5" fill="#85847c">Setup is assembly, ordering and symbolic factorization: done once, reused by every later iteration. arael's band solver has almost none.</text>
+<text x="18" y="456" font-size="10.5" fill="#85847c">Ceres is sparse_cholesky (a fixed map leaves nothing to marginalize); SymForce is f64. Every bar reaches the common optimum.</text>
+<text x="18" y="470" font-size="10.5" fill="#85847c">The Pi Zero (ARMv6) has no C++ cross-build, so only arael and factrs run there.</text>
+<text x="18" y="484" font-size="10.5" fill="#85847c">The Pi Zero panel takes one iteration as a two-iteration solve minus a one-iteration solve; the others time it inside the solve.</text>
+</svg>
