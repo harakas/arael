@@ -661,6 +661,50 @@ impl E {
         walk(self, &mut std::collections::HashMap::new(), f)
     }
 
+    /// Rebuilds the expression with `f` in place of every outermost
+    /// [`branch`], one that is in no arm of another: `f` gets its condition
+    /// and its two arms. The condition decides as the branch does wherever it
+    /// is computed: of a branch in a [`with_wide`] scope it is a scope of its
+    /// own. What `f` returns is not visited.
+    ///
+    /// ```
+    /// use arael_sym::{branch, symbols, with_wide};
+    /// let (q, x) = symbols!(q, x);
+    /// let mut conditions = Vec::new();
+    /// let on = with_wide(branch(q, x.clone(), 0.0) * x).map_branches(&mut |q, a, _| {
+    ///     conditions.push(q.to_string());
+    ///     a.clone()
+    /// });
+    /// assert_eq!(on.to_string(), "with_wide(x * x)");
+    /// assert_eq!(conditions, ["with_wide(branch(q, 1, -1))"]);
+    /// ```
+    pub fn map_branches(&self, f: &mut dyn FnMut(&E, &E, &E) -> E) -> E {
+        type Memo = std::collections::HashMap<(*const Expr, bool), (E, E)>;
+        fn walk(e: &E, scoped: bool, memo: &mut Memo, f: &mut dyn FnMut(&E, &E, &E) -> E) -> E {
+            let key = (Rc::as_ptr(&e.0), scoped);
+            if let Some((_, r)) = memo.get(&key) {
+                return r.clone();
+            }
+            let r = match e.as_ref() {
+                Expr::Branch(q, a, b) if scoped => f(&wide_decision(q), a, b),
+                Expr::Branch(q, a, b) => f(q, a, b),
+                // an index is computed in its own scalar in a scope too
+                Expr::Select { index, arms, default } => select(
+                    walk(index, false, memo, f),
+                    arms.iter().map(|a| walk(a, scoped, memo, f)).collect(),
+                    default.as_ref().map(|d| walk(d, scoped, memo, f)),
+                ),
+                _ => {
+                    let scoped = scoped || with_wide_arg(e).is_some();
+                    crate::cse::map_children(e, &mut |c| walk(c, scoped, memo, f))
+                }
+            };
+            memo.insert(key, (e.clone(), r.clone()));
+            r
+        }
+        walk(self, false, &mut Memo::new(), f)
+    }
+
     /// The number of unique nodes reachable from this expression: the
     /// size of the DAG, a shared subexpression counted once.
     pub fn dag_size(&self) -> usize {
@@ -2413,6 +2457,17 @@ fn wide_branch_choices(e: &E) -> E {
     map_wide_scope::<true>(e)
 }
 
+/// The condition of a [`branch`] on `q` in a [`with_wide`] scope, for use
+/// outside it: the side taken, 1 or -1. Not `q` itself, since a negative one
+/// can round to -0 before the comparison.
+fn wide_decision(q: &E) -> E {
+    let q = strip_with_wide(q);
+    match q.as_ref() {
+        Expr::Branch(_, yes, no) if matches!((yes.as_ref(), no.as_ref()), (Expr::Const(1.0), Expr::Const(-1.0))) => with_wide(q),
+        _ => with_wide(branch(q, 1.0, -1.0)),
+    }
+}
+
 /// A select index stays in its own precision on both paths. Only its
 /// arms are part of the scope.
 fn map_wide_scope<const DERIVATIVE: bool>(e: &E) -> E {
@@ -2427,12 +2482,7 @@ fn map_wide_scope<const DERIVATIVE: bool>(e: &E) -> E {
         let widened = match e.as_ref() {
             Expr::Sym(_) if !DERIVATIVE => widen(e.clone()),
             _ if is_wide_leaf(e) || is_widen(e) => e.clone(),
-            Expr::Branch(q, a, b) if DERIVATIVE => {
-                // Narrow the decision, since a negative condition can
-                // round to -0 before the comparison.
-                let side = with_wide(branch(q.clone(), 1.0, -1.0));
-                branch(side, visit(a), visit(b))
-            }
+            Expr::Branch(q, a, b) if DERIVATIVE => branch(wide_decision(q), visit(a), visit(b)),
             Expr::Select { index, arms, default } => E::new(Expr::Select {
                 index: index.clone(),
                 arms: arms.iter().map(&mut visit).collect(),

@@ -112,6 +112,51 @@ impl Intermediate {
     }
 }
 
+/// Split statements into those `needed` takes, transitively, and the rest,
+/// each in its order: the first compute every name in `needed` on their own.
+/// A [`Wide`](Intermediate::Wide) block of which only some values are needed
+/// is split in two, and what both halves read inside it is in both.
+///
+/// ```
+/// use arael_sym::{cse::{cse_scoped, split_needed}, symbols, with_wide};
+/// let (a, b, x) = symbols!(a, b, x);
+/// // one block computes both scopes
+/// let (code, values) = cse_scoped(&[with_wide(a * b), with_wide(x.clone() * x)]);
+/// assert_eq!(code.len(), 1);
+/// let (first, rest) = split_needed(code, values[0].free_vars());
+/// assert_eq!((first.len(), rest.len()), (1, 1));
+/// assert_eq!(first[0].names(), [values[0].to_string()]);
+/// assert_eq!(rest[0].names(), [values[1].to_string()]);
+/// ```
+pub fn split_needed(inters: Vec<Intermediate>, mut needed: BTreeSet<String>) -> (Vec<Intermediate>, Vec<Intermediate>) {
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for it in inters.into_iter().rev() {
+        let (wanted, other) = match it {
+            Intermediate::Wide { names, witness, wide_ft, inters, values } => {
+                let half = |of_first: bool| {
+                    let (names, values): (Vec<_>, Vec<_>) = names.iter().cloned().zip(values.iter().cloned())
+                        .filter(|(n, _)| needed.contains(n) == of_first).unzip();
+                    let reads = values.iter().flat_map(|v| v.free_vars()).collect();
+                    let (inters, _) = split_needed(inters.clone(), reads);
+                    (!names.is_empty()).then(|| Intermediate::Wide {
+                        names, witness: witness.clone(), wide_ft: wide_ft.clone(), inters, values })
+                };
+                (half(true), half(false))
+            }
+            it if it.names().iter().any(|n| needed.contains(*n)) => (Some(it), None),
+            it => (None, Some(it)),
+        };
+        if let Some(it) = wanted {
+            needed.extend(it.free_vars());
+            first.push(it);
+        }
+        rest.extend(other);
+    }
+    first.reverse();
+    rest.reverse();
+    (first, rest)
+}
+
 /// Whether `e` is a [`with_wide`](crate::with_wide) scope, which the CSE
 /// never looks into: its inside is another scalar's business.
 fn is_wide(e: &E) -> bool {
@@ -1599,6 +1644,46 @@ mod tests {
         let mut visits = 0;
         e.for_each_node_while(&mut |_| { visits += 1; true });
         assert_eq!(visits, e.dag_size());
+    }
+
+    /// A value in a scope and its derivative outside it are switched by one
+    /// condition, a branch in an arm or a match's index apart.
+    #[test]
+    fn a_scoped_branch_and_its_derivative_have_one_condition() {
+        use crate::branch;
+        let (q, r, x, k) = (symbol("q"), symbol("r"), symbol("x"), symbol("k"));
+        let inner = branch(r.clone(), x.clone(), -x.clone());
+        let row = crate::with_wide(branch(q.clone(), inner * x.clone(), 0.0) * symbol("g"));
+        let mut conditions = Vec::new();
+        for e in [&row, &row.diff("x")] {
+            e.map_branches(&mut |q, _, b| { conditions.push(q.to_string()); b.clone() });
+        }
+        assert_eq!(conditions, ["with_wide(branch(q, 1, -1))"; 2]);
+        // an index is computed outside the scope around it
+        let picked = crate::with_wide(select(branch(q.clone(), 0.0, 1.0), vec![x.clone(), branch(r, k, x)], None));
+        let mut conditions = Vec::new();
+        picked.map_branches(&mut |q, a, _| { conditions.push(q.to_string()); a.clone() });
+        assert_eq!(conditions, ["q", "with_wide(branch(r, 1, -1))"]);
+    }
+
+    /// Splitting a wide block leaves what both halves read in both, and
+    /// each value in one.
+    #[test]
+    fn a_wide_block_splits_by_the_values_needed() {
+        let (a, b, x) = (symbol("a"), symbol("b"), symbol("x"));
+        let shared = crate::sin(a * b.clone());
+        let scopes = [crate::with_wide(shared.clone() - b), crate::with_wide(shared * x.clone() * x)];
+        let (code, values) = cse_scoped(&scopes);
+        assert_eq!(code.len(), 1);
+        let (first, rest) = split_needed(code.clone(), values[0].free_vars());
+        for (half, value) in [(&first, &values[0]), (&rest, &values[1])] {
+            let [Intermediate::Wide { names, inters, values: inside, .. }] = half.as_slice() else { panic!("{half:?}") };
+            assert_eq!((names, inside.len()), (&vec![value.to_string()], 1));
+            assert_eq!(inters.iter().filter(|i| i.to_rust("f32").contains("sin")).count(), 1, "{half:?}");
+        }
+        // nothing to split where all or none is needed
+        assert_eq!(split_needed(code.clone(), values.iter().flat_map(|v| v.free_vars()).collect()), (code.clone(), vec![]));
+        assert_eq!(split_needed(code.clone(), BTreeSet::new()), (vec![], code));
     }
 
     /// The symbol a scope narrows through is a bare one: a symbol under a

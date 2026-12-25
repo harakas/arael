@@ -193,7 +193,7 @@ sym! {
 
 ## Walking the Tree
 
-An expression is a DAG: a shared subexpression is one node. `e.for_each_node(&mut |n| ...)` calls the closure on every node once, children before parents. `e.for_each_node_while(&mut |n| ...)` visits top-down, parents first, and descends into a node's children only when the closure returns `true`, so a walk can stop at a kind of node (the outermost `branch` of every path, say). `e.map_nodes(&mut |n| ...)` rebuilds the expression bottom-up; the closure returns the replacement node, or `None` to keep it, and the result is not simplified. `e.dag_size()` counts the unique nodes.
+An expression is a DAG: a shared subexpression is one node. `e.for_each_node(&mut |n| ...)` calls the closure on every node once, children before parents. `e.for_each_node_while(&mut |n| ...)` visits top-down, parents first, and descends into a node's children only when the closure returns `true`, so a walk can stop at a kind of node (the outermost `branch` of every path, say). `e.map_nodes(&mut |n| ...)` rebuilds the expression bottom-up; the closure returns the replacement node, or `None` to keep it, and the result is not simplified. `e.map_branches(&mut |q, a, b| ...)` puts what the closure returns in place of every outermost `branch`; the condition of one inside a `with_wide` comes as a `with_wide` of its own, so that it decides the same outside. `e.dag_size()` counts the unique nodes.
 
 ## Linear Algebra
 
@@ -554,7 +554,7 @@ let df_dy = 200.0_f64 * __x0;
 - work used only inside arms stays inside the arm that uses it, so it runs only when that arm is chosen; work also used outside the switch is hoisted once and reused inside;
 - every `select` on the same index, and every `branch` on the same condition, in the batch becomes one `match` or `if` that yields one value per switch, so expressions that switch together (a loss and its derivative, say) share their work inside the arm. A switch nested in an arm gets the same treatment inside that arm, which is how `multibranch` and `piecewise` become `if / else if / else` ladders.
 
-A `match` with work inside it is a statement, not an expression, so `cse_scoped` returns `Vec<Intermediate>` instead of `(name, expr)` pairs: an `Intermediate` is a `Let` (`name`, `expr`) or a `Match`. `to_rust` / `to_rust_generic` render either as Rust; `as_let()` reads a plain `let`; `names()` lists what a statement defines and `free_vars()` what it reads, nested arms included. Everything else is as for `cse`, and a batch without `select` gives the same intermediates.
+A `match` with work inside it is a statement, not an expression, so `cse_scoped` returns `Vec<Intermediate>` instead of `(name, expr)` pairs: an `Intermediate` is a `Let` (`name`, `expr`) or a `Match`. `to_rust` / `to_rust_generic` render either as Rust; `as_let()` reads a plain `let`; `names()` lists what a statement defines and `free_vars()` what it reads, nested arms included. Everything else is as for `cse`, and a batch without `select` gives the same intermediates. `split_needed(intermediates, names)` separates the statements that `names` need from the rest, for code that tests a condition before the other work.
 
 Example: a robust loss picked by `k` from three kernels, and its weight `rho'(s)`. Both select on `k`, so they come out as one `match`. Inside the Huber arm the loss's and the weight's `branch` on `k2 - s` fuse into one `if`, with the square root on its else side only; the Cauchy reciprocal sits inside the Cauchy arm only:
 

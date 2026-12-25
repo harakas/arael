@@ -2885,36 +2885,27 @@ fn build_universal_rotvec_substitutions(var_base: &str, field_name: &str) -> Sub
 }
 
 /// The one `branch` condition every expression sits under, when replacing
-/// each `branch` by its other side leaves every expression exactly zero.
-/// `None` when there is no branch, more than one distinct outermost
-/// condition, or anything survives on the other side. A branch inside
-/// another's arm is that arm's business and does not count.
-fn off_branch_guard(exprs: &[arael_sym::E]) -> Option<arael_sym::E> {
+/// each `branch` by its other side leaves every expression exactly zero, and
+/// the expressions with each `branch` replaced by its on side. The condition
+/// decides in the scalar the branches do
+/// ([`map_branches`](arael_sym::E::map_branches)). `None` when there is no
+/// branch, more than one distinct outermost condition, or anything survives
+/// on the other side. A branch inside another's arm is that arm's business
+/// and does not count.
+fn off_branch_guard(exprs: &[arael_sym::E]) -> Option<(arael_sym::E, Vec<arael_sym::E>)> {
     let mut conds: Vec<arael_sym::E> = Vec::new();
-    for e in exprs {
-        e.for_each_node_while(&mut |n| {
-            if let arael_sym::Expr::Branch(q, _, _) = n.as_ref() {
-                if !conds.contains(q) {
-                    conds.push(q.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
+    let off: Vec<arael_sym::E> = exprs.iter().map(|e| e.map_branches(&mut |q, _, b| {
+        if !conds.contains(q) {
+            conds.push(q.clone());
+        }
+        b.clone()
+    })).collect();
+    // The other sides are rebuilt raw and simplified once: the answer is
+    // only whether that comes out zero.
+    if conds.len() != 1 || !off.iter().all(|e| e.simplify().is_zero()) {
+        return None;
     }
-    if conds.len() != 1 { return None; }
-    // Every branch taken on its other side, rebuilt raw and simplified
-    // once: the answer is only whether that comes out zero.
-    let mut other_side = |n: &arael_sym::E| match n.as_ref() {
-        arael_sym::Expr::Branch(_, _, b) => Some(b.clone()),
-        _ => None,
-    };
-    if exprs.iter().all(|e| e.map_nodes(&mut other_side).simplify().is_zero()) {
-        conds.pop()
-    } else {
-        None
-    }
+    Some((conds.pop()?, exprs.iter().map(|e| e.map_branches(&mut |_, a, _| a.clone())).collect()))
 }
 
 /// Whether a root's scalar is its wide scalar (an f64 root with the f64
@@ -4694,27 +4685,6 @@ fn fold_arm_consts(
         out.extend(cse_stmts(std::slice::from_ref(&folded), Some(""))?);
     }
     Ok(out)
-}
-
-/// Split a CSE result into the statements the guard condition `q` needs,
-/// transitively, and the rest, each run in its order: the first before the
-/// test, the rest behind it.
-fn split_before_guard(
-    inters: Vec<arael_sym::cse::Intermediate>, q: &E,
-) -> (Vec<arael_sym::cse::Intermediate>, Vec<arael_sym::cse::Intermediate>) {
-    let mut needed = q.free_vars();
-    let mut keep = vec![false; inters.len()];
-    for (i, it) in inters.iter().enumerate().rev() {
-        if it.names().iter().any(|n| needed.contains(*n)) {
-            keep[i] = true;
-            needed.extend(it.free_vars());
-        }
-    }
-    let (mut pre, mut rest) = (Vec::new(), Vec::new());
-    for (it, k) in inters.into_iter().zip(keep) {
-        if k { pre.push(it) } else { rest.push(it) }
-    }
-    (pre, rest)
 }
 
 // ---- The block store -----------------------------------------------
@@ -7292,21 +7262,16 @@ pub fn generate_root_methods(
         // The same guard for the device head: its statements and condition.
         let mut device_guard: Option<(Vec<arael_sym::cse::Intermediate>, arael_sym::E)> = None;
         let (gh_intermediates, gh_simplified) = match &off_guard {
-            Some(q) => {
-                let mut on_side = |n: &arael_sym::E| match n.as_ref() {
-                    arael_sym::Expr::Branch(c, a, _) if c == q => Some(a.clone()),
-                    _ => None,
-                };
-                for e in all_gh_exprs.iter_mut() { *e = e.map_nodes(&mut on_side); }
+            Some((q, on)) => {
                 // One CSE over the condition and the rows, so the rows
                 // reuse what the condition computes: the statements it
                 // needs run before the test, the rest behind it.
                 let mut joint = vec![q.clone()];
-                joint.extend(all_gh_exprs.iter().cloned());
+                joint.extend(on.iter().cloned());
                 finish_batch(&mut joint, proc_macro2::Span::call_site(), false)?;
                 let (ints, mut simplified) = arael_sym::cse_scoped_wide(&joint, wide);
                 let q_simplified = simplified.remove(0);
-                let (pre, rest) = split_before_guard(ints, &q_simplified);
+                let (pre, rest) = arael_sym::cse::split_needed(ints, q_simplified.free_vars());
                 guard_code = Some((cse_stmts(&pre, Some(""))?, parse_sym_code(&q_simplified.to_rust(""))?));
                 device_guard = Some((pre, q_simplified));
                 (rest, simplified)

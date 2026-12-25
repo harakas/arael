@@ -563,6 +563,53 @@ fn a_branch_exposed_by_differentiation_keeps_the_rows_precision() {
     assert!(result.end_cost < 1e-10 && (m.rows[0].x.value - 2.0).abs() < 1e-5);
 }
 
+// Rows that are off on the other side of a branch are skipped. Whether they
+// are is decided as the branch decides it: here -0.5 in f32, 0.5 in f64.
+macro_rules! skipped { ($m:ident, $Row:ident, $Root:ident, $body:tt) => { mod $m {
+    use super::*;
+    #[arael::model]
+    #[arael(constraint(hb, $body))]
+    pub struct $Row { pub big: f32, pub b: f32, pub c: f32, pub gain: f64, pub x: Param<f32>, pub hb: SelfBlock<$Row, f32> }
+    #[arael::model]
+    #[arael(root, f32, jacobian)]
+    #[derive(Default)]
+    pub struct $Root { pub rows: refs::Vec<$Row> }
+    /// On in f64 alone, and with `b` = 0 off in both.
+    pub fn make(b: f32) -> $Root {
+        let mut m = $Root::default();
+        m.rows.push($Row { big: 16777216.0, b, c: 16777216.0, gain: 2.0, x: Param::new(1.0), hb: SelfBlock::new() });
+        m
+    }
+    #[test]
+    fn a_row_is_skipped_where_its_branch_is_off() {
+        use arael::simple_lm::RootProblem;
+        for b in [1.0, 0.0] {
+            let mut m = make(b);
+            m.serialize(&mut Vec::new());
+            let r = if b == 1.0 { -4.0 } else { 0.0 };
+            assert_eq!(m.calc_jacobian(&[1.0]).rows[0].residual, r);
+            let (mut g, mut h) = ([0.0], [0.0]);
+            let cost = m.calc_grad_hessian_dense(&[1.0], &mut g, &mut h);
+            assert_eq!((cost, g[0], h[0]), if b == 1.0 { (16.0, -16.0, 8.0) } else { (0.0, 0.0, 0.0) });
+        }
+        let mut m = make(1.0);
+        m.solve_dense(&LmConfig::<f32>::default()).unwrap();
+        assert!((m.rows.iter().next().unwrap().x.value - 3.0).abs() < 1e-3);
+    }
+} } }
+skipped!(off_in_a_wide_row, OffRow, OffRows, {
+    [self.gain * branch(identity(self.big + self.b) - self.c - 0.5, self.x - 3.0, 0.0)]
+});
+skipped!(off_in_a_scope, OffScope, OffScopes, {
+    [with_wide(branch(identity(self.big + self.b) - self.c - 0.5, 2.0 * (self.x - 3.0), 0.0))]
+});
+// The branch on its own is decided in f32, as the one around it: the row
+// in its arm by a scope of its own.
+skipped!(off_in_two_scalars, OffTwice, OffTwices, {
+    let q = identity(self.big + self.b) - self.c - 0.5;
+    [branch(q + 1.0, with_wide(branch(q, 2.0 * (self.x - 3.0), 0.0)), 0.0)]
+});
+
 // --- data on the parent of a constraint ------------------------------------
 
 macro_rules! views { ($m:ident, $Root:ident, $View:ident, $Mark:ident, $Gain:ident, $Seen:ident, $Lens:ident, $root:tt, $real:ident, $kept:ident) => { mod $m {
@@ -815,6 +862,22 @@ mod device {
             solve_on(&mut m, &gpu, SchurPolicy::Never, 1, &config(), &name);
             assert!((m.rows[0].x.value - 2.0).abs() < 1e-5, "{name}: x = {}", m.rows[0].x.value);
         }
+    }
+
+    #[test]
+    fn a_row_is_skipped_where_its_branch_is_off_on_the_device() {
+        macro_rules! solve { ($($m:ident)*) => { $(
+            for b in [1.0, 0.0] {
+                check(|| $m::make(b), stringify!($m));
+            }
+            for (name, gpu) in devices() {
+                let mut m = $m::make(1.0);
+                solve_on(&mut m, &gpu, SchurPolicy::Never, 1, &config(), &name);
+                let x = m.rows.iter().next().unwrap().x.value;
+                assert!((x - 3.0).abs() < 1e-3, "{name}, {}: x = {x}", stringify!($m));
+            }
+        )* } }
+        solve!(off_in_a_wide_row off_in_a_scope off_in_two_scalars);
     }
 
     #[test]
