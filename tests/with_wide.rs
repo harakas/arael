@@ -230,6 +230,23 @@ struct Nested<T: Float> {
 #[arael(root, f32, jacobian)]
 struct NestedF32 { rows: refs::Vec<Nested<f32>> }
 
+#[arael::model]
+#[arael(root, f32, jacobian, wide = df32)]
+struct NestedDf { rows: refs::Vec<Nested<f32>> }
+
+#[test]
+fn a_branch_in_a_df32_scope_takes_the_nonnegative_arm_at_zero() {
+    let mut rows = refs::Vec::new();
+    for d in [-1.0, 0.0, 1.0] {
+        rows.push(Nested { v: Param::new(1.0), big: 0.0, d, kind: 0, hb: SelfBlock::new() });
+    }
+    let (r, slope, g) = evaluate(&mut NestedDf { rows });
+    // The first residual is zero for d < 0. The second always reads the sum.
+    assert_eq!(r, [0.0, 1001.0, 1000.0, 1000.0, 999.0, 999.0]);
+    assert_eq!(slope, [0.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0]);
+    assert_eq!(g, [2_002_000.0, 4_000_000.0, 3_996_000.0]);
+}
+
 /// A scope in an arm of another one is part of it: its value is not
 /// rounded on the way out of the arm.
 #[test]

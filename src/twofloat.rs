@@ -755,12 +755,21 @@ impl crate::utils::Float for df32 {
 }
 
 impl crate::utils::SelectIndex for df32 {
+    #[inline]
     fn select_index(self) -> i64 {
-        let v = self.to_f64();
-        if !v.is_finite() || v.fract() != 0.0 {
-            panic!("select index {} is not an integer", v);
-        }
-        v as i64
+        self.try_select_index().unwrap_or_else(|| {
+            panic!("select index (hi={}, lo={}) is not an integer", self.hi, self.lo)
+        })
+    }
+
+    #[inline]
+    fn try_select_index(self) -> Option<i64> {
+        let hi = self.hi.try_select_index()?;
+        if self.lo == 0.0 { return Some(hi); }
+        // As in arael_select_index, check both parts. Even an f64 sum
+        // can round away a small fractional part.
+        self.lo.try_select_index()?;
+        Some(self.to_f64() as i64)
     }
 }
 
@@ -800,6 +809,18 @@ impl<'de> serde::Deserialize<'de> for df32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_select_index_checks_both_halves() {
+        use crate::utils::SelectIndex;
+        let index = df32::from_f64(16_777_217.0);
+        assert_eq!(index.try_select_index(), Some(16_777_217));
+        assert_eq!(index.select_index(), 16_777_217);
+        for value in [0.5, 1.0 + 1e-10, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(df32::from_f64(value).try_select_index(), None);
+        }
+        assert_eq!((df32::ONE + df32::from_f32(1e-20)).try_select_index(), None);
+    }
 
     /// A small xorshift generator: the tests need spread, not quality.
     struct Rng(u64);

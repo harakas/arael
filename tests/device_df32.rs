@@ -267,13 +267,11 @@ KERNEL void k_helpers(GLOBAL const df32* a, GLOBAL const df32* b, GLOBAL df32* o
 /// The host's select index of `x` among `n` arms, as the device's: -2
 /// where the host panics.
 fn select_index(x: df32, n: i64) -> i32 {
-    let v = x.to_f64();
-    if !v.is_finite() || v.fract() != 0.0 {
-        -2
-    } else if v < 0.0 || v >= n as f64 {
-        -1
-    } else {
-        v as i32
+    use arael::utils::SelectIndex;
+    match x.try_select_index() {
+        None => -2,
+        Some(i) if (0..n).contains(&i) => i as i32,
+        Some(_) => -1,
     }
 }
 
@@ -294,6 +292,9 @@ fn device_df32_helpers_match_the_host() {
         let mut b = inputs(4000, seed + 100, max_exp);
         a.extend([2.0, 4.0, 5.0, -1.0, 1e9].map(df32::from_f64));
         b.extend([1.0, -2.0, 0.5, 3.0, 2.0].map(df32::from_f64));
+        // The fraction is lost if the two parts are summed in f64 first.
+        a.push(df32::ONE + df32::from_f32(1e-20));
+        b.push(df32::ONE);
         let n = a.len();
         let (da, db) = (up(&dev, &a), up(&dev, &b));
         let out = dev.alloc(8 * 7 * n).unwrap();

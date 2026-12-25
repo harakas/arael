@@ -179,6 +179,7 @@ pub trait SelectIndex {
     fn select_index(self) -> i64;
 
     /// [`select_index`](Self::select_index), or `None` where that panics.
+    /// Implementors must override this method if `select_index` can panic.
     ///
     /// ```
     /// use arael::utils::SelectIndex;

@@ -369,3 +369,45 @@ fn a_taken_match_needs_an_index() {
     m.serialize(&mut x);
     m.calc_grad_hessian_dense(&x, &mut [0.0; 2], &mut [0.0; 4]);
 }
+
+#[arael::model]
+#[arael(constraint(hb, {
+    [branch(self.gate, match self.index { 0 => self.x, 1 => self.x * self.y }, 0.0), self.y]
+}))]
+struct GatedDf {
+    gate: f32,
+    index: arael::df32,
+    x: Param<f32>,
+    y: Param<f32>,
+    hb: SelfBlock<GatedDf, f32>,
+}
+
+#[arael::model]
+#[arael(root, f32)]
+struct GatedDfRows { rows: refs::Vec<GatedDf> }
+
+fn assemble_df_index(gate: f32, index: f64) -> (f32, [f32; 2], [f32; 4]) {
+    let mut rows = refs::Vec::new();
+    rows.push(GatedDf {
+        gate, index: arael::df32::from_f64(index),
+        x: Param::new(2.0), y: Param::new(3.0), hb: SelfBlock::new(),
+    });
+    let mut m = GatedDfRows { rows };
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    let (mut g, mut h) = ([0.0; 2], [0.0; 4]);
+    (m.calc_grad_hessian_dense(&x, &mut g, &mut h), g, h)
+}
+
+#[test]
+fn an_untaken_match_ignores_an_invalid_df32_index() {
+    for index in [0.5, f64::NAN, f64::INFINITY] {
+        assert_eq!(assemble_df_index(-1.0, index), (9.0, [0.0, 6.0], [0.0, 0.0, 0.0, 2.0]));
+    }
+}
+
+#[test]
+#[should_panic(expected = "select index")]
+fn a_taken_match_rejects_an_invalid_df32_index() {
+    assemble_df_index(1.0, 0.5);
+}

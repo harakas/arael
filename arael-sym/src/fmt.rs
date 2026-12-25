@@ -692,15 +692,9 @@ impl Expr {
                 buf.push(')');
             }
             Expr::Branch(q, a, b) => {
-                // q >= 0 ? a : b, lazy (only the taken side runs). The `0.0`
-                // infers to the expression's float type from the comparison.
                 buf.push_str("(if ");
-                q.write_rust(buf, ft, 0);
-                if ft == GENERIC_FT {
-                    buf.push_str(" >= __c(0.0) { ");
-                } else {
-                    buf.push_str(" >= 0.0 { ");
-                }
+                Self::write_branch_condition(buf, ft, q);
+                buf.push_str(" { ");
                 a.write_rust(buf, ft, 0);
                 buf.push_str(" } else { ");
                 b.write_rust(buf, ft, 0);
@@ -808,6 +802,17 @@ impl Expr {
         buf.push(')');
     }
 
+    /// Inline and fused branches both take the else arm for NaN.
+    fn write_branch_condition(buf: &mut String, ft: &str, q: &Expr) {
+        q.write_rust(buf, ft, 0);
+        buf.push_str(" >= ");
+        if ft == GENERIC_FT || is_software_wide(ft) {
+            Expr::Const(0.0).write_rust(buf, ft, 0);
+        } else {
+            buf.push_str("0.0");
+        }
+    }
+
     /// `(index).select_index()`: the runtime conversion of a select index
     /// to the integer the `match` switches on.
     fn write_select_index(buf: &mut String, ft: &str, index: &Expr) {
@@ -912,17 +917,11 @@ impl Intermediate {
                 buf.push_str(" } };");
             }
             Intermediate::Match { switch: Switch::Sign(q), names, arms, default } => {
-                // Same comparison as the inline branch emitter, so NaN
-                // takes the else side either way.
                 buf.push_str("let ");
                 write_names(buf, names);
                 buf.push_str(" = if ");
-                q.write_rust(buf, ft, 0);
-                if ft == GENERIC_FT {
-                    buf.push_str(" >= __c(0.0) ");
-                } else {
-                    buf.push_str(" >= 0.0 ");
-                }
+                Expr::write_branch_condition(buf, ft, q);
+                buf.push(' ');
                 arms[0].write_rust(buf, ft, true);
                 buf.push_str(" else ");
                 default.as_ref().expect("a fused branch has an else side").write_rust(buf, ft, true);
