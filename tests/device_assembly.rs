@@ -3635,6 +3635,12 @@ pub struct CostWideF32 {
     pub terms: refs::Vec<CTerm<f32>>,
 }
 
+#[arael::model]
+#[arael(root, f32, wide_sums)]
+pub struct WideSumsF32 {
+    pub terms: refs::Vec<CTerm<f32>>,
+}
+
 /// 200k rows of data `m / 2^24`, `m` below 2^24 spread over its range:
 /// f32 holds each exactly and the wide scalar its square; the exact sum of
 /// the squares, formed in integers.
@@ -3651,8 +3657,8 @@ fn cost_terms() -> (refs::Vec<CTerm<f32>>, f64) {
 }
 
 /// The device sums an f32 root's cost as the CPU's f32 route does: in f32
-/// (`cost_kahan` too: the device's sums are trees), and with `cost_f64` in
-/// the wide scalar, there to the exact sum. The generated source says
+/// (`cost_kahan` too: the device's sums are trees), and with `cost_f64` or
+/// `wide_sums` in the wide scalar, there to the exact sum. The generated source says
 /// which.
 #[test]
 fn an_f32_root_s_cost_sums_on_the_device_as_its_keywords_say() {
@@ -3665,19 +3671,21 @@ fn an_f32_root_s_cost_sums_on_the_device_as_its_keywords_say() {
     let (terms, exact) = cost_terms();
     let mut plain = CostPlainF32 { terms: terms.clone() };
     let mut kahan = CostKahanF32 { terms: terms.clone() };
-    let mut wide_cost = CostWideF32 { terms };
+    let mut wide_cost = CostWideF32 { terms: terms.clone() };
+    let mut wide_sums = WideSumsF32 { terms };
     assert!(source(&plain).contains("typedef V CACC;") && source(&kahan).contains("typedef V CACC;"));
-    assert!(source(&wide_cost).contains("typedef W CACC;"));
+    assert!(source(&wide_cost).contains("typedef W CACC;") && source(&wide_sums).contains("typedef W CACC;"));
     for wide in check_wides() {
         for (what, c) in [("plain", cost_of(&mut plain, wide).device_cost), ("cost_kahan", cost_of(&mut kahan, wide).device_cost)] {
             assert_eq!(c as f32 as f64, c, "{what} {wide:?}: an f32 sum");
             assert!((c - exact).abs() <= 2e-6 * exact, "{what} {wide:?}: {c} against the exact {exact}");
         }
-        let chk = cost_of(&mut wide_cost, wide);
         let tol = if wide == arael::__gpu::Wide::F64 { 1e-13 } else { 1e-11 };
-        assert!((chk.device_cost - exact).abs() <= tol * exact, "cost_f64 {wide:?}: {} against the exact {exact}", chk.device_cost);
-        // the CPU's f64 sum rounded to f32
-        assert!((chk.device_cost - chk.host_cost).abs() <= 0.5 * f32::EPSILON as f64 * exact, "cost_f64 {wide:?}: {chk:?}");
+        for (what, chk) in [("cost_f64", cost_of(&mut wide_cost, wide)), ("wide_sums", cost_of(&mut wide_sums, wide))] {
+            assert!((chk.device_cost - exact).abs() <= tol * exact, "{what} {wide:?}: {} against the exact {exact}", chk.device_cost);
+            // the CPU's f64 sum rounded to f32
+            assert!((chk.device_cost - chk.host_cost).abs() <= 0.5 * f32::EPSILON as f64 * exact, "{what} {wide:?}: {chk:?}");
+        }
     }
 }
 

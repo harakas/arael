@@ -6116,7 +6116,7 @@ impl GpuBackend {
 
 /// The GPU's wide scalar ([`GpuDevice::with_wide`]): what the GPU computes
 /// in beyond an f32 root's own values. In it are an f64 root's values (H,
-/// the gradient, the step), an f32 root's cost with `cost_f64`, the
+/// the gradient, the step), an f32 root's cost with `cost_f64` or `wide_sums`, the
 /// system the GPU factorizes under [`MixedPrecision`] or for an f64 solve,
 /// and the refinement's residual. An f32 root's values are f32, as on the
 /// host. See docs/SOLVERS.md, "Precision".

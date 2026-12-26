@@ -1,0 +1,5 @@
+error: `wide_sums` sets the scalar of every sum: it cannot be combined with `cost_plain`, `cost_f64`, `grad_plain` or `grad_f64`
+ --> tests/constraint_attr_errors/root_wide_sums_combined.rs:8:9
+  |
+8 | #[arael(root, f32, wide_sums, cost_f64)]
+  |         ^^^^

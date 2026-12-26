@@ -77,11 +77,13 @@ struct RootKeywords {
     /// `grad_kahan` / `grad_f64`: how the gradient stashes sum.
     grad_kahan: bool,
     grad_f64: bool,
+    /// `wide_sums`: the cost, the gradient and the Hessian sum in `wide`.
+    wide_sums: bool,
     /// `seq`: the sweeps stay on one thread.
     seq: bool,
-    /// `wide = <type>`: the scalar the bodies' `with_wide` scopes compute
-    /// in, a type path implementing `arael::utils::Wide<T>`; `f64` when
-    /// absent.
+    /// `wide = <type>`: the scalar the bodies' `with_wide` scopes, the rows
+    /// that read a wide field and `wide_sums` compute in, a type path
+    /// implementing `arael::utils::Wide<T>`; `f64` when absent.
     wide: String,
 }
 use syn::{
@@ -988,6 +990,10 @@ fn extract_constraint_label(tokens: &[proc_macro2::TokenTree]) -> Option<String>
 ///   for the gradient: how each entity's gradient entries sum the terms
 ///   of its residuals in the block stores. docs/MODEL.md, "The gradient
 ///   sum".
+/// - `wide_sums` -- the cost, the gradient and the long sums of the
+///   Hessian add in the root's wide scalar on an f32 root: f64, or the
+///   type of `wide = <type>`. Ignored on an f64 root. docs/MODEL.md,
+///   "Wide sums".
 /// - `marginalize(field, ...)` -- marks landmark-style fields (small
 ///   parameter blocks coupled to other parameters but never to each
 ///   other) for the sparse solver to eliminate first. Generates
@@ -2661,6 +2667,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
             let mut grad_plain = false;
             let mut grad_kahan = false;
             let mut grad_f64 = false;
+            let mut wide_sums = false;
             let mut seq = false;
             let mut wide = "f64".to_string();
             let mut marginalize: Vec<syn::Ident> = Vec::new();
@@ -2695,6 +2702,8 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                             grad_kahan = true;
                         } else if kw_str == "grad_f64" {
                             grad_f64 = true;
+                        } else if kw_str == "wide_sums" {
+                            wide_sums = true;
                         } else if kw_str == "seq" {
                             seq = true;
                         } else if kw_str == "wide" {
@@ -2752,7 +2761,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                                 "fit(...) cannot be combined with root; use a separate #[arael(fit(...))] attribute")));
                         } else {
                             return Some(Err(syn::Error::new(kw.span(),
-                                format!("unknown root keyword `{}`, expected `f32`, `f64`, `extended`, `jacobian`, `fast_atan`, `cost_plain`, `cost_kahan`, `cost_f64`, `grad_plain`, `grad_kahan`, `grad_f64`, `seq`, `wide = <type>`, or `marginalize(...)`", kw_str))));
+                                format!("unknown root keyword `{}`, expected `f32`, `f64`, `extended`, `jacobian`, `fast_atan`, `cost_plain`, `cost_kahan`, `cost_f64`, `grad_plain`, `grad_kahan`, `grad_f64`, `wide_sums`, `seq`, `wide = <type>`, or `marginalize(...)`", kw_str))));
                         }
                         pos += 1;
                         // Skip a group following a keyword (e.g. a stray
@@ -2775,9 +2784,13 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
                 return Some(Err(syn::Error::new(id.span(),
                     "`grad_plain` cannot be combined with `grad_kahan` or `grad_f64`")));
             }
+            if wide_sums && (cost_plain || cost_f64 || grad_plain || grad_f64) {
+                return Some(Err(syn::Error::new(id.span(),
+                    "`wide_sums` sets the scalar of every sum: it cannot be combined with `cost_plain`, `cost_f64`, `grad_plain` or `grad_f64`")));
+            }
             return Some(Ok(RootKeywords {
                 precision, custom, jacobian, fast_atan, marginalize,
-                cost_kahan, cost_f64, grad_kahan, grad_f64, seq, wide,
+                cost_kahan, cost_f64, grad_kahan, grad_f64, wide_sums, seq, wide,
             }));
         }
         None
@@ -2795,6 +2808,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
     let root_cost_f64 = root_info.as_ref().is_some_and(|r| r.cost_f64);
     let root_grad_kahan = root_info.as_ref().is_some_and(|r| r.grad_kahan);
     let root_grad_f64 = root_info.as_ref().is_some_and(|r| r.grad_f64);
+    let root_wide_sums = root_info.as_ref().is_some_and(|r| r.wide_sums);
     let root_seq = root_info.as_ref().is_some_and(|r| r.seq);
     let root_wide = root_info.as_ref().map(|r| r.wide.clone()).unwrap_or_else(|| "f64".to_string());
 
@@ -2976,7 +2990,7 @@ fn impl_model(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
         let methods = constraint::generate_root_methods(
             name, fields, precision, root_custom, root_jacobian,
             root_fast_atan, root_cost_kahan, root_cost_f64, root_grad_kahan, root_grad_f64,
-            &root_wide, &marginalize_hint_fn, &marginalize_candidates_fn, uses_coo, par, serde)?;
+            root_wide_sums, &root_wide, &marginalize_hint_fn, &marginalize_candidates_fn, uses_coo, par, serde)?;
         // ARAEL_DUMP_ROOT=<RootName> prints the root's generated code to
         // stderr at compile time, for reading what a body became.
         if std::env::var("ARAEL_DUMP_ROOT").is_ok_and(|n| n == name.to_string()) {

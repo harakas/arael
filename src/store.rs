@@ -1296,9 +1296,9 @@ fn self_mapped<const N: usize, const M: usize, T: crate::utils::Float, F: crate:
 }
 
 /// How an entity's gradient stash accumulates, chosen by the root keywords
-/// `grad_kahan` and `grad_f64` (docs/MODEL.md, "The gradient sum"): in the
-/// root's scalar with plain adds (the default), in f64 on an f32 root,
-/// with compensated adds, or both. The plain policy keeps the stash inside
+/// `grad_kahan`, `grad_f64` and `wide_sums` (docs/MODEL.md, "The gradient
+/// sum"): in the root's scalar with plain adds (the default), in a wider
+/// one on an f32 root, with compensated adds, or both. The plain policy keeps the stash inside
 /// the block's value run, next to the triangle a residual writes with it;
 /// the others hold it in an array of its own.
 pub trait GradPolicy<T: crate::utils::Float>: Clone + Default + 'static {
@@ -1318,12 +1318,13 @@ pub struct GradPlain;
 /// Compensated adds in the root's scalar (`grad_kahan`).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct GradKahan;
-/// An f64 stash on an f32 root (`grad_f64`); on an f64 root, plain adds.
+/// A stash in `W` on an f32 root: f64 (`grad_f64`) or the root's wide
+/// scalar (`wide_sums`); on an f64 root, plain adds.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct GradWide;
-/// An f64 stash with compensated adds (`grad_f64, grad_kahan`).
+pub struct GradWide<W = f64>(std::marker::PhantomData<W>);
+/// [`GradWide`] with compensated adds.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct GradWideKahan;
+pub struct GradWideKahan<W = f64>(std::marker::PhantomData<W>);
 
 impl<T: crate::utils::Float> GradPolicy<T> for GradPlain {
     type Acc = T;
@@ -1339,28 +1340,28 @@ impl<T: crate::utils::Float> GradPolicy<T> for GradKahan {
     #[inline(always)]
     fn widen(x: T) -> T { x }
 }
-impl GradPolicy<f32> for GradWide {
-    type Acc = f64;
+impl<W: crate::utils::Wide<f32> + Default> GradPolicy<f32> for GradWide<W> {
+    type Acc = W;
     const KAHAN: bool = false;
     const APART: bool = true;
     #[inline(always)]
-    fn widen(x: f32) -> f64 { x as f64 }
+    fn widen(x: f32) -> W { W::widen(x) }
 }
-impl GradPolicy<f64> for GradWide {
+impl<W: Clone + Default + 'static> GradPolicy<f64> for GradWide<W> {
     type Acc = f64;
     const KAHAN: bool = false;
     const APART: bool = false;
     #[inline(always)]
     fn widen(x: f64) -> f64 { x }
 }
-impl GradPolicy<f32> for GradWideKahan {
-    type Acc = f64;
+impl<W: crate::utils::Wide<f32> + Default> GradPolicy<f32> for GradWideKahan<W> {
+    type Acc = W;
     const KAHAN: bool = true;
     const APART: bool = true;
     #[inline(always)]
-    fn widen(x: f32) -> f64 { x as f64 }
+    fn widen(x: f32) -> W { W::widen(x) }
 }
-impl GradPolicy<f64> for GradWideKahan {
+impl<W: Clone + Default + 'static> GradPolicy<f64> for GradWideKahan<W> {
     type Acc = f64;
     const KAHAN: bool = true;
     const APART: bool = true;
@@ -3666,6 +3667,339 @@ pub fn block_partition_from_spans(spans: &[(u32, u32)], n: usize) -> std::vec::V
         part.push(n);
     }
     part
+}
+
+// ---------------------------------------------------------------------------
+// The sums of the block a sweep is on
+// ---------------------------------------------------------------------------
+
+/// The sums of one self block, on the stack of the sweep that writes it.
+///
+/// All rows of an inner loop write to the block of the entity around the
+/// loop, or of an entity it refers to: a camera's observations to the
+/// camera's block. They add here, in `S`, and [`flush`](Self::flush) adds
+/// the sums into the stored block.
+///
+/// Thousands of rows added one by one in f32 are off by enough to make the
+/// Hessian indefinite. A sum in the root's own f32 is therefore flushed
+/// every `ROWS` rows, so no sum is long; one in f64 or in the root's wide
+/// scalar only when the block changes (`ROWS` 0).
+///
+/// ```ignore
+/// let mut sum = store.cameras.sum::<f64, 0>();
+/// for obs in observations {
+///     sum.at(&mut store.cameras, split, slot).add_residual(r, &dr);
+/// }
+/// sum.flush(&mut store.cameras, split);
+/// ```
+pub struct SelfSum<const N: usize, T: crate::utils::Float, S, P: GradPolicy<T>, const ROWS: usize> {
+    /// The global slot of the block summed; [`NO_BLOCK`] before the first.
+    slot: usize,
+    /// The rows summed, counted where `ROWS` limits them.
+    rows: usize,
+    /// Entry `(i, j)` of the triangle, `i <= j`.
+    hessian: [[S; N]; N],
+    /// The gradient, under a policy that keeps it in the root's scalar.
+    grad: [S; N],
+    /// The gradient under a policy with a stash of its own: summed as the
+    /// policy says, with the Kahan remainders in `carry`.
+    apart: [P::Acc; N],
+    carry: [P::Acc; N],
+}
+
+/// The sums of one cross block, as [`SelfSum`] is of a self block.
+pub struct CrossSum<const NA: usize, const NB: usize, S, const ROWS: usize> {
+    slot: usize,
+    rows: usize,
+    hessian: [[S; NB]; NA],
+}
+
+/// No slot.
+const NO_BLOCK: usize = usize::MAX;
+
+/// An array of self blocks a [`SelfSum`] is added to.
+pub trait SelfBlocks<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> {
+    /// Add `sum` into its block.
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &SelfSum<N, T, S, P, ROWS>);
+}
+
+/// An array of cross blocks a [`CrossSum`] is added to.
+pub trait CrossBlocks<const NA: usize, const NB: usize, T: crate::utils::Float> {
+    /// Add `sum` into its block.
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &CrossSum<NA, NB, S, ROWS>);
+}
+
+/// `0, 1, .., N - 1`: the positions of a write over every parameter.
+#[inline(always)]
+fn every<const N: usize>() -> [usize; N] {
+    std::array::from_fn(|i| i)
+}
+
+impl<const N: usize, T, S, P, const ROWS: usize> SelfSum<N, T, S, P, ROWS>
+where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
+    fn new() -> Self {
+        SelfSum {
+            slot: NO_BLOCK,
+            rows: 0,
+            hessian: [[S::zero(); N]; N],
+            grad: [S::zero(); N],
+            apart: [<P::Acc as num::Zero>::zero(); N],
+            carry: [<P::Acc as num::Zero>::zero(); N],
+        }
+    }
+
+    /// The sums of the block at the marker's global `slot`, for one more
+    /// row, after flushing those of another block or of `ROWS` rows.
+    #[inline(always)]
+    pub fn at(&mut self, blocks: &mut impl SelfBlocks<N, T, P>, split: bool, slot: usize) -> &mut Self {
+        if slot != self.slot || (ROWS != 0 && self.rows == ROWS) {
+            self.flush(blocks, split);
+            self.slot = slot;
+        }
+        if ROWS != 0 {
+            self.rows += 1;
+        }
+        self
+    }
+
+    /// Add the sums into their block and start again from zero.
+    #[inline(never)]
+    pub fn flush(&mut self, blocks: &mut impl SelfBlocks<N, T, P>, split: bool) {
+        if self.slot != NO_BLOCK {
+            blocks.add_sum(split, self);
+            *self = Self::new();
+        }
+    }
+
+    /// Add one residual: `2 r dr` to the gradient, `2 dr dr^T` to the
+    /// triangle.
+    #[inline(always)]
+    pub fn add_residual(&mut self, r: T, dr: &[T; N]) {
+        self.add(T::two(), r, dr, &every());
+    }
+
+    /// [`add_residual`](Self::add_residual) scaled by the loss weight `w`.
+    #[inline(always)]
+    pub fn add_residual_with_loss(&mut self, w: T, r: T, dr: &[T; N]) {
+        self.add(T::two() * w, r, dr, &every());
+    }
+
+    /// [`add_residual`](Self::add_residual) over the `K` parameters at the
+    /// positions `at` (ascending, below `N`).
+    #[inline(always)]
+    pub fn add_residual_at<const K: usize>(&mut self, r: T, dr: &[T; K], at: &[usize; K]) {
+        self.add(T::two(), r, dr, at);
+    }
+
+    /// [`add_residual_at`](Self::add_residual_at) scaled by the loss
+    /// weight `w`.
+    #[inline(always)]
+    pub fn add_residual_with_loss_at<const K: usize>(&mut self, w: T, r: T, dr: &[T; K], at: &[usize; K]) {
+        self.add(T::two() * w, r, dr, at);
+    }
+
+    #[inline(always)]
+    fn add<const K: usize>(&mut self, scale: T, r: T, dr: &[T; K], at: &[usize; K]) {
+        debug_assert!(at.windows(2).all(|w| w[0] < w[1]) && at.last().is_none_or(|&l| l < N),
+            "positions must ascend and lie below the entity's parameter count");
+        if P::APART {
+            let sr = scale * r;
+            for i in 0..K {
+                let x = P::widen(sr * dr[i]);
+                if P::KAHAN {
+                    crate::utils::kahan_add(&mut self.apart[at[i]], &mut self.carry[at[i]], x);
+                } else {
+                    self.apart[at[i]] += x;
+                }
+            }
+        }
+        let (scale, r) = (S::widen(scale), S::widen(r));
+        let d: [S; K] = std::array::from_fn(|i| S::widen(dr[i]));
+        let sr = scale * r;
+        for i in 0..K {
+            if !P::APART {
+                self.grad[at[i]] += sr * d[i];
+            }
+            let sd = scale * d[i];
+            let row = &mut self.hessian[at[i]];
+            for j in i..K {
+                row[at[j]] += sd * d[j];
+            }
+        }
+    }
+
+    /// Add entry `i` of the gradient into entry `ci` of a block's stash:
+    /// `data` in the root's scalar, or `stash`, `w` sums and their
+    /// remainders, under a policy with one of its own.
+    #[inline(always)]
+    fn add_grad(&self, i: usize, data: &mut [T], stash: &mut [P::Acc], w: usize, ci: usize) {
+        if !P::APART {
+            data[ci] += self.grad[i].narrow();
+        } else if P::KAHAN {
+            let (sum, comp) = stash.split_at_mut(w);
+            crate::utils::kahan_add(&mut sum[ci], &mut comp[ci], self.apart[i]);
+            crate::utils::kahan_add(&mut sum[ci], &mut comp[ci], -self.carry[i]);
+        } else {
+            stash[ci] += self.apart[i];
+        }
+    }
+}
+
+impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> CrossSum<NA, NB, S, ROWS> {
+    fn new() -> Self {
+        CrossSum { slot: NO_BLOCK, rows: 0, hessian: [[S::zero(); NB]; NA] }
+    }
+
+    /// The sums of the block at the marker's global `slot`, for one more
+    /// row, after flushing those of another block or of `ROWS` rows.
+    #[inline(always)]
+    pub fn at<T: crate::utils::Float>(&mut self, blocks: &mut impl CrossBlocks<NA, NB, T>, split: bool, slot: usize) -> &mut Self
+    where S: crate::utils::Wide<T> {
+        if slot != self.slot || (ROWS != 0 && self.rows == ROWS) {
+            self.flush(blocks, split);
+            self.slot = slot;
+        }
+        if ROWS != 0 {
+            self.rows += 1;
+        }
+        self
+    }
+
+    /// Add the sums into their block and start again from zero.
+    #[inline(never)]
+    pub fn flush<T: crate::utils::Float>(&mut self, blocks: &mut impl CrossBlocks<NA, NB, T>, split: bool)
+    where S: crate::utils::Wide<T> {
+        if self.slot != NO_BLOCK {
+            blocks.add_sum(split, self);
+            *self = Self::new();
+        }
+    }
+
+    /// Add one residual's cross pairs `2 dr_a dr_b^T`.
+    #[inline(always)]
+    pub fn add_residual_cross<T: crate::utils::Float>(&mut self, dr_a: &[T; NA], dr_b: &[T; NB])
+    where S: crate::utils::Wide<T> {
+        self.add(T::two(), dr_a, &every(), dr_b, &every());
+    }
+
+    /// [`add_residual_cross`](Self::add_residual_cross) scaled by the loss
+    /// weight `w`.
+    #[inline(always)]
+    pub fn add_residual_cross_with_loss<T: crate::utils::Float>(&mut self, w: T, dr_a: &[T; NA], dr_b: &[T; NB])
+    where S: crate::utils::Wide<T> {
+        self.add(T::two() * w, dr_a, &every(), dr_b, &every());
+    }
+
+    /// [`add_residual_cross`](Self::add_residual_cross) over the A side's
+    /// parameters at the positions `at_a` and the B side's at `at_b`
+    /// (ascending).
+    #[inline(always)]
+    pub fn add_residual_cross_at<T: crate::utils::Float, const KA: usize, const KB: usize>(
+        &mut self, dr_a: &[T; KA], at_a: &[usize; KA], dr_b: &[T; KB], at_b: &[usize; KB],
+    ) where S: crate::utils::Wide<T> {
+        self.add(T::two(), dr_a, at_a, dr_b, at_b);
+    }
+
+    /// [`add_residual_cross_at`](Self::add_residual_cross_at) scaled by the
+    /// loss weight `w`.
+    #[inline(always)]
+    pub fn add_residual_cross_with_loss_at<T: crate::utils::Float, const KA: usize, const KB: usize>(
+        &mut self, w: T, dr_a: &[T; KA], at_a: &[usize; KA], dr_b: &[T; KB], at_b: &[usize; KB],
+    ) where S: crate::utils::Wide<T> {
+        self.add(T::two() * w, dr_a, at_a, dr_b, at_b);
+    }
+
+    #[inline(always)]
+    fn add<T: crate::utils::Float, const KA: usize, const KB: usize>(
+        &mut self, scale: T, dr_a: &[T; KA], at_a: &[usize; KA], dr_b: &[T; KB], at_b: &[usize; KB],
+    ) where S: crate::utils::Wide<T> {
+        let scale = S::widen(scale);
+        let b: [S; KB] = std::array::from_fn(|j| S::widen(dr_b[j]));
+        for i in 0..KA {
+            let sa = scale * S::widen(dr_a[i]);
+            let row = &mut self.hessian[at_a[i]];
+            for j in 0..KB {
+                row[at_b[j]] += sa * b[j];
+            }
+        }
+    }
+}
+
+impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> SelfBlockArray<N, M, T, P> {
+    /// An empty sum for this array's blocks, in `S`, of at most `ROWS` rows
+    /// where that is not 0.
+    pub fn sum<S: crate::utils::Wide<T>, const ROWS: usize>(&self) -> SelfSum<N, T, S, P, ROWS> { SelfSum::new() }
+}
+
+impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> SelfBlocks<N, T, P> for SelfBlockArray<N, M, T, P> {
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &SelfSum<N, T, S, P, ROWS>) {
+        let k = self.slab_of(split, sum.slot);
+        let (h, g) = self.data[k * Self::STRIDE..(k + 1) * Self::STRIDE].split_at_mut(M);
+        let stash = if P::APART { &mut self.grad[k * Self::GSTRIDE..(k + 1) * Self::GSTRIDE] } else { &mut [][..] };
+        for i in 0..N {
+            sum.add_grad(i, g, stash, N, i);
+            for j in i..N {
+                h[tri_idx(N, i, j)] += sum.hessian[i][j].narrow();
+            }
+        }
+    }
+}
+
+impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray<N, T, P> {
+    /// An empty sum for this array's blocks, in `S`, of at most `ROWS` rows
+    /// where that is not 0.
+    pub fn sum<S: crate::utils::Wide<T>, const ROWS: usize>(&self) -> SelfSum<N, T, S, P, ROWS> { SelfSum::new() }
+}
+
+impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> SelfBlocks<N, T, P> for VarSelfBlockArray<N, T, P> {
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &SelfSum<N, T, S, P, ROWS>) {
+        let m = self.meta[self.slab_of(split, sum.slot)];
+        let (w, off, goff) = (m.w as usize, m.off as usize, m.goff as usize);
+        let (h, g) = self.data[off..off + m.len()].split_at_mut(m.tri());
+        let stash = if P::APART { &mut self.grad[goff..goff + if P::KAHAN { 2 * w } else { w }] } else { &mut [][..] };
+        let live = &m.live[..w];
+        for (ci, &i) in live.iter().enumerate() {
+            sum.add_grad(i as usize, g, stash, w, ci);
+            for (cj, &j) in live.iter().enumerate().skip(ci) {
+                h[tri_idx(w, ci, cj)] += sum.hessian[i as usize][j as usize].narrow();
+            }
+        }
+    }
+}
+
+impl<const NA: usize, const NB: usize, const P: usize, T: crate::utils::Float> CrossBlockArray<NA, NB, P, T> {
+    /// An empty sum for this array's blocks, in `S`, of at most `ROWS` rows
+    /// where that is not 0.
+    pub fn sum<S: crate::utils::Wide<T>, const ROWS: usize>(&self) -> CrossSum<NA, NB, S, ROWS> { CrossSum::new() }
+}
+
+impl<const NA: usize, const NB: usize, const P: usize, T: crate::utils::Float> CrossBlocks<NA, NB, T> for CrossBlockArray<NA, NB, P, T> {
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &CrossSum<NA, NB, S, ROWS>) {
+        let block = self.block_mut(split, sum.slot);
+        for (cells, row) in block.values.chunks_exact_mut(NB).zip(&sum.hessian) {
+            for (cell, v) in cells.iter_mut().zip(row) {
+                *cell += v.narrow();
+            }
+        }
+    }
+}
+
+impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArray<NA, NB, T> {
+    /// An empty sum for this array's blocks, in `S`, of at most `ROWS` rows
+    /// where that is not 0.
+    pub fn sum<S: crate::utils::Wide<T>, const ROWS: usize>(&self) -> CrossSum<NA, NB, S, ROWS> { CrossSum::new() }
+}
+
+impl<const NA: usize, const NB: usize, T: crate::utils::Float> CrossBlocks<NA, NB, T> for VarCrossBlockArray<NA, NB, T> {
+    fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &CrossSum<NA, NB, S, ROWS>) {
+        let block = self.block_mut(split, sum.slot);
+        let wb = block.live_b.len();
+        for (ca, &i) in block.live_a.iter().enumerate() {
+            for (cb, &j) in block.live_b.iter().enumerate() {
+                block.values[ca * wb + cb] += sum.hessian[i as usize][j as usize].narrow();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1262,7 +1262,7 @@ impl Record {
 
 /// The device items of a root whose every constraint has a device form,
 /// and their C++ (the root's `device_cpp`). The cost sums in the root's
-/// scalar, or with `cost_f64` in the wide one; a `par` root's walks may run
+/// scalar, or with `cost_f64` or `wide_sums` in the wide one; a `par` root's walks may run
 /// on several threads. `entity_walks(type)` are the walks over the entities
 /// of `type`, in slot order, their body reading one as `__ent`;
 /// `idx_stmts(type, acc, idx)` fills `idx` with the parameters' global
@@ -1390,7 +1390,7 @@ pub(crate) fn device_root(
     );
     cpp.push_str(&format!(
         "// CACC: the scalar of the cost's terms and sums, {}.\ntypedef {} CACC;\n//\n",
-        if cost_f64 { "the wide one (the root's `cost_f64`)" } else { "the root's (V)" },
+        if cost_f64 { "the wide one (the root's `cost_f64` or `wide_sums`)" } else { "the root's (V)" },
         if cost_f64 { "W" } else { "V" }
     ));
     cpp.push_str("// Entity tables, a row per entity in slot order: E<e>_EV its parameter values, E<e>_IDX their\n\

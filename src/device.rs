@@ -3286,7 +3286,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'C', "DW") => (w, "W", "per instance: one datum of the constraint in the wide scalar"),
                 (b'C', "REC") => (f, "F", "per instance: its record, the residual rows and each side's partials up to its last parameter live in some entity (RGEO); then a tail of the widest entity's partials"),
                 (b'C', "RGEO") => ("u32", "", "the record's geometry: the values of a row, then per side the offset of its partials in a row and their count"),
-                (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64), an 8-byte slot each"),
+                (b'C', "PART") => ("bytes", "CACC", "per block of 256 instances: its part of the cost, in the root's CACC (V, or W with cost_f64 or wide_sums), an 8-byte slot each"),
                 (b'R', "ROOT") => (f, "F", "the root's record of data the constraints read (W values first, then F values)"),
                 _ if c.elem == 4 && group == "structure" => ("u32", "", "structure words"),
                 _ => ("bytes", "", ""),

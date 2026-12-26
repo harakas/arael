@@ -718,8 +718,9 @@ struct Path {
 | `#[arael(root, cost_plain)]` | the cost is summed with plain adds in the root's precision, one partial per loop (the default; see [The cost sum](#the-cost-sum)) |
 | `#[arael(root, cost_kahan)]` | every add of the cost sum is compensated (Kahan), so the sum's rounding does not grow with the row count |
 | `#[arael(root, cost_f64)]` | the cost sum is accumulated in f64 on an f32 root; ignored on an f64 root; combines with `cost_kahan` |
-| `#[arael(root, wide = <type>)]` | the scalar the bodies' `with_wide` scopes compute in, a type path implementing `arael::utils::Wide<T>` over the body scalar: `f64` when absent, or `arael::df32`, two f32s with 48 bits of significand for a target without f64. A `MixedEulerAngleParam<T, H>` in the model must have the same `H` |
+| `#[arael(root, wide = <type>)]` | the scalar the bodies' `with_wide` scopes compute in, and [`wide_sums`](#wide-sums) with them, a type path implementing `arael::utils::Wide<T>` over the body scalar: `f64` when absent, or `arael::df32`, two f32s with 48 bits of significand for a target without f64. A `MixedEulerAngleParam<T, H>` in the model must have the same `H` |
 | `#[arael(root, grad_plain)]` / `grad_kahan` / `grad_f64` | the same three choices for the gradient: how each entity's gradient entries sum the terms of its residuals in the block stores (see [The gradient sum](#the-gradient-sum)) |
+| `#[arael(root, wide_sums)]` | the cost, the gradient and the Hessian's long sums add in the wide scalar on an f32 root; ignored on an f64 root (see [Wide sums](#wide-sums)) |
 | `#[arael(root, seq)]` | keep the cost and assembly sweeps, and a GPU solve's reading of the model, on one thread whatever `num_threads` says; the linear solve still threads. For a root that is not `Sync` (a `Cell`, `RefCell` or `Rc` field) or one that should stay sequential. Without it, under the `threads` cargo feature, every root's sweeps thread (see [docs/SOLVERS.md, Threads](SOLVERS.md#threads)). |
 | `#[arael(root, marginalize(field, ...))]` | mark landmark-style fields (small blocks coupled to poses but never to each other) for the sparse solver to marginalize. Generates `LmProblemInternals::marginalize_hint()` with the fields' parameter ranges, which `SparseFaer` reads off the model itself. Optional: without it the solver finds the marginalizable families in the model's coupling graph anyway. Use it to override that -- the named blocks are used as given, and must be mutually uncoupled |
 | `#[arael(fit(coll, \|e\| body))]` / `fit64(...)` | shorthand: sum-of-squares fit of a residual body over one collection (f32; `fit64` is f64). Implements `FitProblem`, whose `fit()` / `fit_with()` run the dense LM round trip |
@@ -798,10 +799,11 @@ default there.
 What none of them change is the rounding of the residuals themselves:
 a residual computed in f32 carries about `f32::EPSILON` times its
 intermediate magnitudes, and the sum of those errors over the rows
-remains after the accumulation is exact. That is the floor a solver
-in that precision works against. For an f32 model `cost_f64` is the
-setting to use; for an f64 model the default is enough, and
-`cost_kahan` removes what is left of the accumulation.
+remains after the accumulation is exact. That is the floor a solver in
+that precision works against. For an f32 model `cost_f64` is the setting
+to use where f64 is fast, or [`wide_sums`](#wide-sums); for an f64 model
+the default is enough, and `cost_kahan` removes what is left of the
+accumulation.
 
 ### The gradient sum
 
@@ -836,14 +838,76 @@ there.
 
 The keywords cover the block stores (`SelfBlock` and `VarSelfBlock`
 entities). A residual whose gradient goes straight into the gradient
-vector, as the `coo` storage's does, sums in the root's precision. The
-Hessian blocks sum in the root's precision in every case: a block entry
-is a sum of a few hundred squares at most, without the cancellation of
-the gradient.
+vector, as the `coo` storage's does, sums in the root's precision.
 
 On the GPU's device assembly the gradient and the Hessian sum in the
 root's scalar, in trees; `grad_kahan` and `grad_f64` apply to the CPU's
 block stores only.
+
+### The Hessian sums
+
+An entry of an entity's Hessian block is a sum over all residuals that
+touch the entity, thousands of them for a camera. Added one by one in f32
+it is off by tens of f32 epsilons, enough to leave a poorly conditioned
+Hessian indefinite: its factorization fails until the solver raises the
+damping.
+
+An assembly on the host therefore sums the blocks around its innermost
+loop on the stack, and adds each sum to the stored block:
+
+- Residuals computed in f32 are summed in f32, at most 64 at a time.
+- Residuals that read a [wide field](#fields-in-the-wide-scalar-of-an-f32-model)
+  are summed in the root's wide scalar, and so are all residuals under
+  [`wide_sums`](#wide-sums).
+- An f64 root sums in f64.
+
+This takes no memory in the model. A block is around the innermost loop
+when it belongs to the element that holds the collection looped over, to
+an entity that element refers to, or to the root:
+
+```rust,ignore
+#[arael::model]
+struct Image {
+    #[arael(ref = root.cams)] cam: Ref<Cam<f32>>,
+    #[arael(ref = root.poses)] pose: Ref<Pose<f32>>,
+    pose_cam: CrossBlock<Pose<f32>, Cam<f32>, f32>,
+    obs: std::vec::Vec<Observation>,   // the innermost loop
+}
+// On the stack: the blocks of the image's pose and camera, and pose_cam.
+// In the store: the block of each observation's point.
+```
+
+A flat list of observations that each refer to a camera and a point has
+no such block: each residual is added to the stored blocks. In an f32
+model hold the observations in the image, or in whatever collects the
+most of them. A block of more than 4096 entries (64 by 64) is summed in
+the store too.
+
+The gradient of such a block is summed with it under `grad_plain`.
+`grad_kahan` and `grad_f64` keep their meaning.
+
+### Wide sums
+
+`wide_sums` makes the assembly and the cost of an f32 root add in the
+root's wide scalar: the cost, the gradient, and the blocks of
+[the Hessian](#the-hessian-sums) summed on the stack. The wide scalar is
+f64, or the type `wide` names:
+
+```rust,ignore
+#[arael(root, f32, wide_sums)]                       // sums in f64
+#[arael(root, f32, wide_sums, wide = arael::df32)]   // two f32, for a target without f64
+```
+
+The residuals and the stored blocks stay f32. On an f64 root the keyword
+does nothing. It combines with `cost_kahan` and `grad_kahan`. It takes
+the place of `cost_f64` and `grad_f64`, which widen one sum each to f64,
+and cannot be combined with them.
+
+An f32 root that asks for nothing wide, neither here nor by those two
+keywords, a wide field or `with_wide`, is assembled in f32 only.
+
+On the GPU's device assembly `wide_sums` widens the cost, as `cost_f64`
+does; the gradient and the Hessian sum in f32, in trees.
 
 ### Generic models
 

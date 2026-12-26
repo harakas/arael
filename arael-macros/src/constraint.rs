@@ -2940,6 +2940,12 @@ fn wide_is_scalar(precision: &str, wide: &str) -> bool {
     wide.rsplit("::").next().unwrap_or(wide).trim() == precision
 }
 
+/// Whether [`apply_substitutions`] has a row of `rows` computed in the
+/// wide scalar, its derivatives with it.
+fn rows_are_wide(rows: &[arael_sym::E], subs: &Substitutions, drop_wide: bool) -> bool {
+    !drop_wide && rows.iter().any(|r| subs.fields.is_wide(&arael_sym::cse::replace_many(r, &subs.subs)))
+}
+
 /// Apply substitutions to a list of expressions, in place: groups of
 /// `group`, each a row, or the loss, and its derivatives. `drop_wide`
 /// ([`wide_is_scalar`]) removes the `with_wide` scopes instead of pointing
@@ -3670,6 +3676,83 @@ enum BlockWrite {
     /// The cross pairs of the spans into the solve's list, written when two
     /// of them are live.
     Coo { spans: Vec<(usize, usize)> },
+}
+
+/// The most entries a block may have to be summed on a sweep's stack: 32 kB
+/// in f64.
+const MAX_SUM_ENTRIES: usize = 4096;
+
+/// The most rows an f32 root adds into a sum in f32 before the sum goes
+/// into the store.
+const F32_SUM_ROWS: usize = 64;
+
+/// The blocks the assembly sums on a sweep's stack before it adds them into
+/// the store (`arael::store::SelfSum`, `CrossSum`): those that every row of
+/// an inner loop writes to. Entry `k` is the local `__sum<k>`. A sweep
+/// declares the ones its writes name.
+#[derive(Default)]
+struct BlockSums(Vec<BlockSum>);
+
+struct BlockSum {
+    /// The store's array.
+    arr: syn::Ident,
+    /// The block's place in the loop.
+    place: String,
+    /// Summed in the root's wide scalar.
+    wide: bool,
+}
+
+impl BlockSums {
+    const PREFIX: &'static str = "__sum";
+
+    fn local(k: usize) -> syn::Ident {
+        syn::Ident::new(&format!("{}{k}", Self::PREFIX), proc_macro2::Span::call_site())
+    }
+
+    /// The local summing the block `target` of the store array `arr`.
+    fn of(&mut self, arr: &syn::Ident, target: &TokenStream2, wide: bool) -> syn::Ident {
+        let place = target.to_string();
+        let k = self.0.iter().position(|s| s.arr == *arr && s.place == place && s.wide == wide).unwrap_or_else(|| {
+            self.0.push(BlockSum { arr: arr.clone(), place, wide });
+            self.0.len() - 1
+        });
+        Self::local(k)
+    }
+
+    /// The declarations of the sums a sweep's writes name and the flushes
+    /// that end it, for a root of `precision` and its `wide` scalar.
+    fn around(&self, sweep: &TokenStream2, precision: &str, wide: &syn::Type) -> (TokenStream2, TokenStream2) {
+        let mut named = std::collections::BTreeSet::new();
+        each_ident(sweep, &mut |id| {
+            if let Some(k) = id.to_string().strip_prefix(Self::PREFIX).and_then(|k| k.parse::<usize>().ok()) {
+                named.insert(k);
+            }
+        });
+        let (mut open, mut close) = (quote! {}, quote! {});
+        for k in named {
+            let (sum, arr) = (Self::local(k), &self.0[k].arr);
+            let (scalar, rows) = if self.0[k].wide {
+                (quote! { #wide }, 0)
+            } else {
+                let scalar = syn::Ident::new(precision, proc_macro2::Span::call_site());
+                (quote! { #scalar }, if precision == "f32" { F32_SUM_ROWS } else { 0 })
+            };
+            open.extend(quote! { let mut #sum = __store.#arr.sum::<#scalar, #rows>(); });
+            close.extend(quote! { #sum.flush(&mut __store.#arr, __split); });
+        }
+        (open, close)
+    }
+}
+
+/// Every identifier of `tokens`, those in groups included.
+fn each_ident(tokens: &TokenStream2, f: &mut impl FnMut(&syn::Ident)) {
+    for t in tokens.clone() {
+        match t {
+            proc_macro2::TokenTree::Ident(id) => f(&id),
+            proc_macro2::TokenTree::Group(g) => each_ident(&g.stream(), f),
+            _ => {}
+        }
+    }
 }
 
 /// The mixed parent-cross form: a bracketed block list holding the
@@ -5054,6 +5137,7 @@ pub fn generate_root_methods(
     cost_f64: bool,
     grad_kahan: bool,
     grad_f64: bool,
+    wide_sums: bool,
     wide: &str,
     marginalize_hint_fn: &Option<TokenStream2>,
     marginalize_candidates_fn: &Option<TokenStream2>,
@@ -5083,24 +5167,55 @@ pub fn generate_root_methods(
     let cast_type: syn::Type = syn::parse_str(precision)
         .map_err(|e| syn::Error::new(proc_macro2::Span::call_site(),
             format!("invalid precision type '{}': {}", precision, e)))?;
+    let wide_type: syn::Type = syn::parse_str(wide)?;
+    // `wide_sums` (docs/MODEL.md, "Wide sums") widens the sums of an f32
+    // root, unless its wide scalar is f32 itself.
+    let wide_sums = wide_sums && precision == "f32" && !drop_wide;
     // The gradient stash's policy in the block stores (docs/MODEL.md, "The
-    // gradient sum"): `grad_f64` widens it on an f32 root, `grad_kahan`
-    // compensates its adds.
-    let grad_policy: TokenStream2 = match (grad_f64, grad_kahan) {
+    // gradient sum"): `grad_f64` and `wide_sums` widen it on an f32 root,
+    // `grad_kahan` compensates its adds.
+    let grad_policy: TokenStream2 = match (grad_f64 || wide_sums, grad_kahan) {
         (false, false) => quote! { arael::store::GradPlain },
         (false, true) => quote! { arael::store::GradKahan },
+        (true, false) if wide_sums => quote! { arael::store::GradWide<#wide_type> },
+        (true, true) if wide_sums => quote! { arael::store::GradWideKahan<#wide_type> },
         (true, false) => quote! { arael::store::GradWide },
         (true, true) => quote! { arael::store::GradWideKahan },
     };
     // The cost accumulator: `cost_f64` widens it to f64 (a no-op on an f64
-    // root), `cost_kahan` compensates the rounding of every add. Both cost
-    // paths, the cost-only sweep and the one fused into the block assembly,
-    // use the same declaration and add.
-    let acc_type: syn::Type = if cost_f64 { syn::parse_str("f64").unwrap() } else { cast_type.clone() };
-    let cost_decl: TokenStream2 = if cost_kahan {
-        quote! { let mut __cost = 0.0 as #acc_type; let mut __cost_c = 0.0 as #acc_type; }
+    // root), `wide_sums` to the root's wide scalar, `cost_kahan` compensates
+    // the rounding of every add. Both cost paths, the cost-only sweep and
+    // the one fused into the block assembly, use the same declaration and
+    // add.
+    let acc_type: syn::Type = if wide_sums {
+        wide_type.clone()
+    } else if cost_f64 {
+        syn::parse_quote!(f64)
     } else {
-        quote! { let mut __cost = 0.0 as #acc_type; }
+        cast_type.clone()
+    };
+    // Into the accumulator's scalar and back into the root's: a cast, or
+    // the conversions of a software scalar.
+    let acc_is_cast = !wide_sums || wide == "f64";
+    let to_acc = |x: TokenStream2| -> TokenStream2 {
+        if acc_is_cast {
+            quote! { (#x as #acc_type) }
+        } else {
+            quote! { <#acc_type as arael::utils::Wide<#cast_type>>::widen(#x as #cast_type) }
+        }
+    };
+    let from_acc = |x: TokenStream2| -> TokenStream2 {
+        if acc_is_cast {
+            quote! { (#x as #cast_type) }
+        } else {
+            quote! { <#acc_type as arael::utils::Wide<#cast_type>>::narrow(#x) }
+        }
+    };
+    let acc_zero = to_acc(quote! { 0.0 });
+    let cost_decl: TokenStream2 = if cost_kahan {
+        quote! { let mut __cost = #acc_zero; let mut __cost_c = #acc_zero; }
+    } else {
+        quote! { let mut __cost = #acc_zero; }
     };
     // `term` is already at the accumulator's precision.
     let cost_add = |term: TokenStream2| -> TokenStream2 {
@@ -5140,9 +5255,9 @@ pub fn generate_root_methods(
         let part_c_id = syn::Ident::new(&part_c, proc_macro2::Span::call_site());
         let inner = rename_ident(rename_ident(t, "__cost", &part), "__cost_c", &part_c);
         let decl = if cost_kahan {
-            quote! { let mut #part_id = 0.0 as #acc_type; let mut #part_c_id = 0.0 as #acc_type; }
+            quote! { let mut #part_id = #acc_zero; let mut #part_c_id = #acc_zero; }
         } else {
-            quote! { let mut #part_id = 0.0 as #acc_type; }
+            quote! { let mut #part_id = #acc_zero; }
         };
         let flush = cost_merge(quote! { #part_id }, quote! { #part_c_id });
         quote! { #decl #inner #flush }
@@ -5217,6 +5332,7 @@ pub fn generate_root_methods(
     // cost shadowed into a per-label table entry (jacobian roots only).
     let mut ct_loops: Vec<TokenStream2> = Vec::new();
     let mut grad_hessian_loops: Vec<TokenStream2> = Vec::new();
+    let block_sums = std::cell::RefCell::new(BlockSums::default());
     let mut jacobian_loops: Vec<TokenStream2> = Vec::new();
     let mut set_block_indices_loops: Vec<TokenStream2> = Vec::new();
     // What a split store claims before it sweeps: a place in a self slab
@@ -6270,6 +6386,9 @@ pub fn generate_root_methods(
         // math; measured at parity with the old aliased-pointer code).
         let mut resolve_reread_stmts = Vec::new();
         let mut entity_index_copies: Vec<TokenStream2> = Vec::new();
+        // The index locals of the refs the innermost loop's element holds:
+        // a block reached through one changes from row to row.
+        let mut inner_index_copies: HashSet<String> = HashSet::new();
         // field name -> "self."-rooted index path (e.g. "self.poses"),
         // used to build the WRITE access path for an entity's blocks:
         // `self.poses[__frine.pose].hb_pose` -- a temporary exclusive
@@ -6635,6 +6754,9 @@ pub fn generate_root_methods(
                         &format!("{}.{}", idx_owner, field_name)
                     ).map_err(|e| syn::Error::new(proc_macro2::Span::call_site(),
                         format!("failed to parse index owner: {}", e)))?;
+                    if idx_owner == "__frine" {
+                        inner_index_copies.insert(ei_ident.to_string());
+                    }
                     entity_index_copies.push(quote! {
                         #[allow(unused_variables)]
                         let #ei_ident = #idx_expr;
@@ -7163,7 +7285,7 @@ pub fn generate_root_methods(
                 let w_code: Expr = parse_sym_code(&simplified[1].to_rust(""))?;
                 quote! { let __w = (#w_code) as #cast_type; }
             } else { quote! {} };
-            let rho_add = cost_add(quote! { (#rho_code) as #acc_type });
+            let rho_add = cost_add(to_acc(quote! { (#rho_code) }));
             Ok(quote! {
                 #(#stmts)*
                 #weight_stmt
@@ -7190,7 +7312,7 @@ pub fn generate_root_methods(
                 let (ints, simplified) = arael_sym::cse_scoped_wide(&exprs, wide);
                 let stmts = cse_stmts(&ints, Some(""))?;
                 let rho_code: Expr = parse_sym_code(&simplified[0].to_rust(""))?;
-                let rho_add = cost_add(quote! { (#rho_code) as #acc_type });
+                let rho_add = cost_add(to_acc(quote! { (#rho_code) }));
                 Some(quote! { #(#stmts)* #rho_add })
             }
             _ => None,
@@ -7219,12 +7341,13 @@ pub fn generate_root_methods(
         // statements with the accumulator shadowed, so this constraint's
         // robustified cost (rho(s) under a loss, the raw row sum without)
         // lands on its label.
+        let cost_of_label = from_acc(quote! { __cost });
         let ct_wrap = |blob: &TokenStream2| -> TokenStream2 {
             quote! {
                 {
                     #cost_decl
                     #blob
-                    *__table.entry(#label_literal).or_insert(0.0 as #cast_type) += __cost as #cast_type;
+                    *__table.entry(#label_literal).or_insert(0.0 as #cast_type) += #cost_of_label;
                 }
             }
         };
@@ -7235,7 +7358,8 @@ pub fn generate_root_methods(
             if loss_present {
                 quote! { __block_cost += #r_ident * #r_ident; }
             } else {
-                cost_add(quote! { (#r_ident as #acc_type) * (#r_ident as #acc_type) })
+                let r = to_acc(quote! { #r_ident });
+                cost_add(quote! { #r * #r })
             }
         };
 
@@ -7589,6 +7713,20 @@ pub fn generate_root_methods(
             }));
         }
 
+        // The block of an entity around the innermost loop takes the rows
+        // of all of it, and is summed on the sweep's stack: in the scalar
+        // the rows are computed in, or wide under `wide_sums`.
+        let sums_wide = wide_sums || (precision == "f32" && rows_are_wide(&residual_exprs, &all_subs, drop_wide));
+        let innermost = if is_self_block { "__item" } else { "__frine" };
+        let summed = |arr: &syn::Ident, target: &TokenStream2, entries: usize| -> Option<TokenStream2> {
+            let mut inner = false;
+            each_ident(target, &mut |id| inner |= id == innermost || inner_index_copies.contains(&id.to_string()));
+            (!inner && entries <= MAX_SUM_ENTRIES).then(|| {
+                let sum = block_sums.borrow_mut().of(arr, target, sums_wide);
+                quote! { #sum.at(&mut __store.#arr, __split, #target.slot() as usize) }
+            })
+        };
+
         // The epilogue of the sweep: the rows (residual, cost, partials and
         // the block writes), the loss finalize and the deferred writes.
         // `flags` are the zero flags of the batch outputs for one arm of a
@@ -7700,17 +7838,24 @@ pub fn generate_root_methods(
                 let self_write = |arr: &syn::Ident, slot: TokenStream2, start: usize, count: usize| -> TokenStream2 {
                     if span_zero(start, count) { return quote! {}; }
                     let live: Vec<usize> = (0..count).filter(|&i| !dr_zero[start + i]).collect();
+                    let sum = summed(arr, &slot, count * count);
                     if !masked || live.len() == count {
                         let entity_dr = &dr_f64[start..start + count];
-                        quote! {
-                            __store.#arr.#s_add(__split,
-                                #slot.slot() as usize, #wr, &[#(#entity_dr),*]);
+                        match sum {
+                            Some(sum) => quote! { #sum.#s_add(#wr, &[#(#entity_dr),*]); },
+                            None => quote! {
+                                __store.#arr.#s_add(__split,
+                                    #slot.slot() as usize, #wr, &[#(#entity_dr),*]);
+                            },
                         }
                     } else {
                         let vals = live.iter().map(|&i| &dr_f64[start + i]);
-                        quote! {
-                            __store.#arr.#s_add_at(__split,
-                                #slot.slot() as usize, #wr, &[#(#vals),*], &[#(#live),*]);
+                        match sum {
+                            Some(sum) => quote! { #sum.#s_add_at(#wr, &[#(#vals),*], &[#(#live),*]); },
+                            None => quote! {
+                                __store.#arr.#s_add_at(__split,
+                                    #slot.slot() as usize, #wr, &[#(#vals),*], &[#(#live),*]);
+                            },
                         }
                     }
                 };
@@ -7720,18 +7865,20 @@ pub fn generate_root_methods(
                     if span_zero(a_start, a_count) || span_zero(b_start, b_count) { return quote! {}; }
                     let live_a: Vec<usize> = (0..a_count).filter(|&i| !dr_zero[a_start + i]).collect();
                     let live_b: Vec<usize> = (0..b_count).filter(|&i| !dr_zero[b_start + i]).collect();
+                    let tile = summed(arr, &target, a_count * b_count).unwrap_or_else(||
+                        quote! { __store.#arr.block_mut(__split,#target.slot() as usize) });
                     if !masked || (live_a.len() == a_count && live_b.len() == b_count) {
                         let dr_a = &dr_f64[a_start..a_start + a_count];
                         let dr_b = &dr_f64[b_start..b_start + b_count];
                         quote! {
-                            __store.#arr.block_mut(__split,#target.slot() as usize)
+                            #tile
                                 .#m_cross(#w_only &[#(#dr_a),*], &[#(#dr_b),*]);
                         }
                     } else {
                         let va = live_a.iter().map(|&i| &dr_f64[a_start + i]);
                         let vb = live_b.iter().map(|&i| &dr_f64[b_start + i]);
                         quote! {
-                            __store.#arr.block_mut(__split,#target.slot() as usize)
+                            #tile
                                 .#m_cross_at(#w_only &[#(#va),*], &[#(#live_a),*], &[#(#vb),*], &[#(#live_b),*]);
                         }
                     }
@@ -9683,9 +9830,9 @@ pub fn generate_root_methods(
     // single body already formed.
     // The accumulator's value at the end of a sweep, the remainder included.
     let cost_ret: TokenStream2 = if cost_kahan {
-        quote! { (__cost - __cost_c) as #prec_type }
+        from_acc(quote! { (__cost - __cost_c) })
     } else {
-        quote! { __cost as #prec_type }
+        from_acc(quote! { __cost })
     };
     // A sweep method hands back its partial with its remainder, so the
     // caller's merge loses nothing at the boundary.
@@ -9737,6 +9884,7 @@ pub fn generate_root_methods(
         // a single body with both paths in it costs the short residuals a
         // few percent of the sweep however the flag reaches the write,
         // and the whole-store copy must not pay for the map at all.
+        let (open_sums, close_sums) = block_sums.borrow().around(sweep, precision, &wide_type);
         gh_sweep_methods.push(quote! {
             #[inline(never)]
             #[allow(unused_variables)]
@@ -9746,7 +9894,9 @@ pub fn generate_root_methods(
                 #sweep_self_ref
                 let __split: bool = SPLIT;
                 #cost_decl
+                #open_sums
                 #sweep
+                #close_sums
                 #sweep_ret
             }
         });
@@ -10430,7 +10580,7 @@ pub fn generate_root_methods(
         quote! { __cost += arael::model::ExtendedModel::extended_cost(self, params); };
     // The extended model's cost joins the sum like any other term.
     let extended_cost_call_acc =
-        cost_add(quote! { arael::model::ExtendedModel::extended_cost(self, params) as #acc_type });
+        cost_add(to_acc(quote! { arael::model::ExtendedModel::extended_cost(self, params) }));
     // The hook runs after the join, on the calling thread, and pushes
     // into the first store's COO list -- its entries follow that store's
     // own in the position stream.
@@ -11041,7 +11191,7 @@ pub fn generate_root_methods(
                 })).collect()
             };
             let idx_fill = |ty: &str, acc: &TokenStream2, out: &syn::Ident| store_idx_stmts(ty, acc, out).1;
-            let (items, cpp) = crate::device::device_root(root_name, precision, (cost_f64, par), &device_constraints, &groups, &entity_walks, &idx_fill);
+            let (items, cpp) = crate::device::device_root(root_name, precision, (cost_f64 || wide_sums, par), &device_constraints, &groups, &entity_walks, &idx_fill);
             crate::device::dump_kernels(&root_str, Ok(&cpp)).map_err(|e| syn::Error::new(root_name.span(), e))?;
             (items, quote! { None }, quote! {
                 ::arael::__gpu_items! {
@@ -12667,6 +12817,21 @@ mod wide_scope_tests {
         assert!([q, one].iter().all(|e| with_wide_arg(e).is_some()) && with_wide_arg(other).is_none(), "{arm}");
         let d = fields.promote_as(&e.diff("x"), &e);
         assert!(matches!(d.as_ref(), arael_sym::Expr::Branch(same, ..) if same == q), "{d}");
+    }
+
+    /// An f32 root sums f32 rows in f32, a few at a time, and wide ones wide.
+    #[test]
+    fn a_block_is_summed_in_the_scalar_of_its_rows() {
+        let mut sums = BlockSums::default();
+        let arr = syn::parse_quote!(cams);
+        let place = quote! { self.cams[__ei_cam].hb };
+        let (narrow, wide) = (sums.of(&arr, &place, false), sums.of(&arr, &place, true));
+        assert_ne!(narrow, wide);
+        assert_eq!(narrow, sums.of(&arr, &place, false));
+        let open = |sum: &syn::Ident, precision| sums.around(&quote! { { #sum.at(); } }, precision, &syn::parse_quote!(arael::df32)).0.to_string();
+        assert_eq!(open(&narrow, "f32"), quote! { let mut __sum0 = __store.cams.sum::<f32, 64usize>(); }.to_string());
+        assert_eq!(open(&narrow, "f64"), quote! { let mut __sum0 = __store.cams.sum::<f64, 0usize>(); }.to_string());
+        assert_eq!(open(&wide, "f32"), quote! { let mut __sum1 = __store.cams.sum::<arael::df32, 0usize>(); }.to_string());
     }
 
     #[test]
