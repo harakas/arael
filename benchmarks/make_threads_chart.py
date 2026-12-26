@@ -28,20 +28,20 @@ THREADS = [1, 2, 4, 8]
 # The GPU runs add ARAEL_GPU=cuda and --features gpu-cuda at BENCH_THREADS=8,
 # with Ceres's cuda row (benchmarks/README.md, "Ceres with CUDA").
 #
-# The data: 2026-12-23, arael 0.11.0-dev (427a46f7), rustc 1.99.1 with the
+# The data: 2026-12-26, arael 0.11.0-dev (d0c29276), rustc 1.99.1 with the
 # repository's flags, Ceres master bda17cf3 (unreleased) with SuiteSparse
 # 7.6.1, OpenBLAS 0.3.26 and cuDSS 1.0.0, CUDA 12.9; one run of each.
-# full-iter's standard error is at most 1.0% in every cell but Ceres's
-# bundle adjustment at 2 threads (2.2%).
+# full-iter's standard error is at most 0.7% in every cell but two of the
+# bundle adjustment: arael f32 at 8 threads (1.6%), Ceres at 2 (1.9%).
 PANELS = [
     # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
     # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky$', on the
     # GPU 'arael LM f64$,arael LM f32$,ceres sparse_cholesky cuda$'.
     # Ceres is sparse_cholesky, its best validated configuration on this scene.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [263.94, 146.67, 86.53, 59.76], "arael", 17.25),
-        ("arael (f32)", [194.84, 106.32, 60.62, 41.34], "arael", 4.46),
-        ("Ceres (LM)", [956.14, 652.90, 492.37, 407.28], "other", 79.04),
+        ("arael (f64)", [263.42, 146.85, 86.28, 59.14], "arael", 17.25),
+        ("arael (f32)", [193.12, 106.43, 60.59, 41.45], "arael", 4.47),
+        ("Ceres (LM)", [954.48, 651.23, 490.43, 407.55], "other", 78.84),
     ]),
     # benchmarks/bal: BAL_ONLY=372
     # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur$',
@@ -49,9 +49,9 @@ PANELS = [
     # arael is its Schur route, Ceres sparse_schur; the iterative rows are
     # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [178.43, 101.18, 63.04, 44.26], "arael", 8.93),
-        ("arael (f32)", [117.58, 66.18, 39.90, 27.52], "arael", 2.47),
-        ("Ceres (LM)", [253.59, 160.60, 91.84, 60.97], "other", 92.49),
+        ("arael (f64)", [178.26, 101.48, 62.97, 44.11], "arael", 8.93),
+        ("arael (f32)", [119.71, 67.39, 40.39, 28.22], "arael", 2.47),
+        ("Ceres (LM)", [253.90, 156.72, 91.50, 60.95], "other", 93.01),
     ]),
 ]
 
