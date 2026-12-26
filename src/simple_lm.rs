@@ -6342,6 +6342,9 @@ pub struct SparseFaerOptions {
     pub schur_grouping_max_width: usize,
     /// Multiplier for the GPU L2 cache threshold, one by default.
     pub schur_grouping_l2_factor: f64,
+    /// Whether an f32 reduction on the host sums the reduced system in short
+    /// runs (see [`Self::with_schur_short_sums`]). On by default.
+    pub schur_short_sums: bool,
     /// Elimination ordering of the factorized system -- see [`SolveOrdering`].
     pub ordering: SolveOrdering,
     /// Factorize supernodally (dense panels, BLAS3) in faer's scalar
@@ -6397,6 +6400,7 @@ impl SparseFaerOptions {
             schur_grouping: SchurGrouping::Off,
             schur_grouping_max_width: DEFAULT_GROUPING_MAX_WIDTH,
             schur_grouping_l2_factor: DEFAULT_GROUPING_L2_FACTOR,
+            schur_short_sums: true,
             ordering: SolveOrdering::default(),
             scalar_supernodal: true,
             narrow_band: false,
@@ -6455,6 +6459,29 @@ impl SparseFaerOptions {
     /// the cache check. The factor must be finite and nonnegative.
     pub fn with_schur_grouping_l2_factor(mut self, factor: f64) -> Self {
         self.schur_grouping_l2_factor = factor;
+        self
+    }
+
+    /// Set whether an f32 reduction on the host keeps the sums that form the
+    /// reduced system short. On by default.
+    ///
+    /// Each marginalized block adds a product to every pair of kept blocks
+    /// it couples. One f32 sum over thousands of them rounds enough that the
+    /// reduced system can stop being positive definite, and the
+    /// factorization fails until the damping is raised. With short sums the
+    /// products are summed in runs of 128 and the runs' sums added up.
+    ///
+    /// Off, the reduction is a few percent faster, which suits a small,
+    /// well-conditioned solve. The setting changes nothing in an f64
+    /// reduction, on a GPU, or where no kept block couples to 128 or more
+    /// marginalized ones.
+    ///
+    /// ```
+    /// use arael::simple_lm::SparseFaerOptions;
+    /// let options = SparseFaerOptions::default().with_schur_short_sums(false);
+    /// ```
+    pub fn with_schur_short_sums(mut self, on: bool) -> Self {
+        self.schur_short_sums = on;
         self
     }
 
@@ -7931,6 +7958,7 @@ impl<T> SparseFaer<T> {
         solver.schur_grouping = opts.schur_grouping;
         solver.schur_grouping_max_width = opts.schur_grouping_max_width;
         solver.schur_grouping_l2_factor = opts.schur_grouping_l2_factor;
+        solver.ctx.set_short_sums(opts.schur_short_sums);
         solver.ordering = opts.ordering;
         solver.supernodal = opts.scalar_supernodal;
         solver.narrow_band_enabled = opts.narrow_band;
@@ -11138,6 +11166,15 @@ pub(crate) fn solve_spd_band_f32(n: usize, kd: usize, band: &mut [f32], b: &mut 
 #[cfg(test)]
 mod tests {
     use super::{ordering_for, ReducedOrdering};
+
+    /// The reduction gets the solver's `schur_short_sums`, on by default.
+    #[test]
+    fn schur_short_sums_reaches_the_reduction() {
+        let opts = SparseFaerOptions::default();
+        assert!(SparseFaer::<f32>::new().ctx.short_sums());
+        assert!(SparseFaer::<f32>::from_options(&opts).ctx.short_sums());
+        assert!(!SparseFaer::<f32>::from_options(&opts.with_schur_short_sums(false)).ctx.short_sums());
+    }
 
     /// The diagonal positions are the diagonal tiles' diagonals: blocks of
     /// widths 2, 1, 3, each column's diagonal its last block; then a column

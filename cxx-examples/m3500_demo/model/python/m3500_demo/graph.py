@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _graph_ffi as _f
-if getattr(_f, "_ABI", None) != b"1:717afd5064d245f6e67cb9dc9189ecd7":
+if getattr(_f, "_ABI", None) != b"2:717afd5064d245f6e67cb9dc9189ecd7":
     raise ImportError("Graph and _graph_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols

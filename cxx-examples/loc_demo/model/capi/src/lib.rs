@@ -518,6 +518,9 @@ pub struct CSparseOptions {
     pub schur_grouping: u32,
     pub schur_grouping_max_width: u32,
     pub schur_grouping_l2_factor: f64,
+    /// Whether an f32 reduction on the host sums the reduced system in
+    /// short runs. On by default.
+    pub schur_short_sums: bool,
 }
 
 impl CSparseOptions {
@@ -563,6 +566,7 @@ impl CSparseOptions {
             .with_policy(policy)
             .with_schur_grouping_max_width(self.schur_grouping_max_width as usize)
             .with_schur_grouping_l2_factor(self.schur_grouping_l2_factor)
+            .with_schur_short_sums(self.schur_short_sums)
             .with_schur_grouping(match self.schur_grouping {
                 0 => arael::simple_lm::SchurGrouping::Off,
                 1 => arael::simple_lm::SchurGrouping::Auto,
@@ -689,6 +693,7 @@ pub unsafe extern "C" fn path_sparse_options(out: *mut CSparseOptions) {
         },
         schur_grouping_max_width: d.schur_grouping_max_width as u32,
         schur_grouping_l2_factor: d.schur_grouping_l2_factor,
+        schur_short_sums: d.schur_short_sums,
     };
 }
 
@@ -1641,7 +1646,7 @@ pub extern "C" fn path_gpu_flush() {
 /// The solver ABI revision and model ID. Returns a static C string.
 #[no_mangle]
 pub extern "C" fn path_arael_abi() -> *const c_char {
-    c"1:98b15190e8795cc728d5db0705e6cfbe".as_ptr()
+    c"2:98b15190e8795cc728d5db0705e6cfbe".as_ptr()
 }
 
 /// The arael version the shim was built with; `pre` points at a static

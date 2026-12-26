@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _path_ffi as _f
-if getattr(_f, "_ABI", None) != b"1:38e06436a9c5a882d83afef6ac374943":
+if getattr(_f, "_ABI", None) != b"2:38e06436a9c5a882d83afef6ac374943":
     raise ImportError("Path and _path_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols

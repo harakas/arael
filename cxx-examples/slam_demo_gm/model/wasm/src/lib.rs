@@ -1888,6 +1888,10 @@ pub struct SparseOptions {
     pub schur_grouping_max_width: u32,
     #[wasm_bindgen(js_name = "schurGroupingL2Factor")]
     pub schur_grouping_l2_factor: f64,
+    /// Whether a single-precision reduction sums the reduced system in
+    /// short runs. On by default.
+    #[wasm_bindgen(js_name = "schurShortSums")]
+    pub schur_short_sums: bool,
     #[wasm_bindgen(js_name = "cgMaxIters")]
     pub cg_max_iters: u32,
     #[wasm_bindgen(js_name = "cgRestartEvery")]
@@ -1952,6 +1956,7 @@ impl SparseOptions {
             },
             schur_grouping_max_width: d.schur_grouping_max_width as u32,
             schur_grouping_l2_factor: d.schur_grouping_l2_factor,
+            schur_short_sums: d.schur_short_sums,
             cg_max_iters: 0,
             cg_restart_every: 0,
             block_supernodal: match d.block_supernodal {
@@ -2003,6 +2008,7 @@ impl SparseOptions {
             .with_policy(policy)
             .with_schur_grouping_max_width(self.schur_grouping_max_width as usize)
             .with_schur_grouping_l2_factor(self.schur_grouping_l2_factor)
+            .with_schur_short_sums(self.schur_short_sums)
             .with_schur_grouping(match self.schur_grouping {
                 0 => arael::simple_lm::SchurGrouping::Off,
                 1 => arael::simple_lm::SchurGrouping::Auto,

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 // Bump for incompatible changes to shared layouts, tags, calls or packing.
 // A change to a user's exported fields is covered by the model ID below.
-pub(crate) const REVISION: u32 = 1;
+pub(crate) const REVISION: u32 = 2;
 
 /// Hash only the exported shape. Source locations, constraints, other roots
 /// and build features have no bearing on the layout of a call.

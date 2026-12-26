@@ -466,6 +466,11 @@ struct SparseOptionsT {
     uint32_t schur_grouping_max_width;
     /// GPU L2 threshold multiplier, 1.0 by default. Zero skips the cache check.
     double schur_grouping_l2_factor;
+    /// Sum the reduced system of an f32 reduction on the host in short
+    /// runs, so that rounding does not leave it not positive definite. On
+    /// by default; off is a little faster, for small well-conditioned
+    /// solves.
+    bool schur_short_sums;
 };
 
 /// Where a solve's one-time setup went: the parts of LmTiming::analysis
@@ -926,4 +931,4 @@ struct CovError {
 
 } // namespace arael
 
-namespace arael { constexpr unsigned solver_abi_revision = 1; }
+namespace arael { constexpr unsigned solver_abi_revision = 2; }

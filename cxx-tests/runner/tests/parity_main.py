@@ -224,6 +224,7 @@ pi("so_schur", int(so.schur))
 pi("so_grouping", int(so.schur_grouping))
 pi("so_grouping_width", so.schur_grouping_max_width)
 p("so_grouping_l2", so.schur_grouping_l2_factor)
+pi("so_short_sums", 1 if so.schur_short_sums else 0)
 pi("so_ordering", int(so.ordering))
 pi("so_envelope", int(so.envelope))
 pi("so_panel", so.envelope_panel_width)
@@ -270,6 +271,7 @@ so11.schur = fit.SchurPolicy.FORCE
 so11.schur_grouping = fit.SchurGrouping.AUTO
 so11.schur_grouping_max_width = 12
 so11.schur_grouping_l2_factor = 0.5
+so11.schur_short_sums = False
 pi("so_grouping_auto", int(so11.schur_grouping))
 so11.ordering = fit.SolveOrdering.NATURAL
 so11.envelope = fit.EnvelopeMode.ALWAYS

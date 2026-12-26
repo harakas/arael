@@ -170,6 +170,27 @@ chooses Schur.
 matching. `plan.grouping_summary()` returns the text shown in the solve
 report. Parameter indices and the elimination set stay the same.
 
+### Short sums in an f32 reduction
+
+`with_schur_short_sums` sets whether an f32 reduction on the host keeps
+the sums that form the reduced system short. On by default:
+
+```rust,ignore
+SparseFaerOptions::default()
+    .with_schur_short_sums(false)   // one f32 sum per entry
+```
+
+Each marginalized block adds a product to every pair of kept blocks it
+couples, as each point does for the cameras that see it. One f32 sum over
+thousands of products rounds enough that the reduced system can stop being
+positive definite, and the factorization fails until the damping is raised.
+With short sums the products are summed in runs of 128 and the runs' sums
+added up.
+
+Off, the reduction is a few percent faster, which suits a small,
+well-conditioned solve. The setting changes nothing in an f64 reduction, on
+a GPU, or where no kept block couples to 128 or more marginalized ones.
+
 ### The block supernodal Cholesky
 
 `SparseFaer` factorizes in block form by default: the model's blocks are

@@ -63,6 +63,7 @@ const sparse = new w.SparseOptions();
 p("schur_grouping_default", sparse.schurGrouping);
 p("schur_grouping_width", sparse.schurGroupingMaxWidth);
 p("schur_grouping_l2", sparse.schurGroupingL2Factor);
+p("schur_short_sums", sparse.schurShortSums ? 1 : 0);
 p("grouping_status_order", w.SchurGroupingStatus.ExplicitOrdering);
 sparse.schurGrouping = w.SchurGrouping.Auto;
 p("schur_grouping_auto", sparse.schurGrouping);

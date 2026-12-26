@@ -55,6 +55,11 @@ pub trait SchurReal:
     + core::ops::Div<Output = Self>
 {
     const ZERO: Self;
+    /// The products a tile of S sums before [`schur_reduce`] moves the sum
+    /// aside and starts the next from zero, with
+    /// [`SchurContext::set_short_sums`] on: 128 in f32, 0 in f64, which has
+    /// one sum of any length.
+    const SUM_RUN: u8;
     fn sqrt(self) -> Self;
 
     /// Widen to f64. Iterative solvers accumulate their reductions here
@@ -105,9 +110,10 @@ const TRANS_PACK_MAX: usize = 12 * 12;
 /// The [`SchurReal`] impl for one scalar. nano-gemm's constructors are inherent
 /// methods on the concrete scalar, not a trait, so the impl is generated per type.
 macro_rules! impl_schur_real {
-    ($t:ty, $colmajor:ident, $strided:ident) => {
+    ($t:ty, $sum_run:literal, $colmajor:ident, $strided:ident) => {
         impl SchurReal for $t {
             const ZERO: Self = 0.0;
+            const SUM_RUN: u8 = $sum_run;
             fn sqrt(self) -> Self {
                 <$t>::sqrt(self)
             }
@@ -241,8 +247,8 @@ macro_rules! impl_schur_real {
     };
 }
 
-impl_schur_real!(f32, new_colmajor_lhs_and_dst_f32, new_f32);
-impl_schur_real!(f64, new_colmajor_lhs_and_dst_f64, new_f64);
+impl_schur_real!(f32, 128, new_colmajor_lhs_and_dst_f32, new_f32);
+impl_schur_real!(f64, 0, new_colmajor_lhs_and_dst_f64, new_f64);
 
 /// Why a Schur reduction cannot proceed: the eliminated set is not
 /// eliminable, or a diagonal tile failed to factor.
@@ -625,6 +631,9 @@ pub struct SchurContext<T> {
     /// kept columns a thread's range is walked in at a time, 0 for the
     /// whole range
     chunk: usize,
+    /// whether the tiles of S are summed in runs of
+    /// [`SchurReal::SUM_RUN`] products
+    short_sums: bool,
     /// S block index -> H block index for the kept-kept tiles, built lazily
     /// by the implicit product ([`schur_apply`]), which reads H through S's
     /// geometry. `usize::MAX` where S has a tile the elimination created.
@@ -651,6 +660,7 @@ impl<T> Default for SchurContext<T> {
             cut: ColumnCut::default(),
             threads: 1,
             chunk: DEFAULT_CHUNK_COLUMNS,
+            short_sums: true,
             s_to_h: Vec::new(),
             s_to_h_of: None,
             timing: None,
@@ -684,6 +694,19 @@ impl<T> SchurContext<T> {
     /// The chunk width [`set_chunk_columns`](Self::set_chunk_columns) set.
     pub fn chunk_columns(&self) -> usize {
         self.chunk
+    }
+    /// Whether an f32 [`schur_reduce`] sums each tile of S in runs of 128
+    /// products ([`SchurReal::SUM_RUN`]) and then the runs' sums. On by
+    /// default. The rounding of one f32 sum over thousands of products can
+    /// leave S not positive definite. Off, a tile is one sum: a little
+    /// faster, for systems where few eliminated blocks meet in a tile. The
+    /// f64 reduction always sums that way.
+    pub fn set_short_sums(&mut self, on: bool) {
+        self.short_sums = on;
+    }
+    /// The setting [`set_short_sums`](Self::set_short_sums) gave.
+    pub fn short_sums(&self) -> bool {
+        self.short_sums
     }
     /// gather a per-stage [`SchurTiming`] on every subsequent
     /// [`schur_reduce`] call (a few clock reads per call)
@@ -1849,8 +1872,10 @@ fn gemm_row<T: SchurReal, I: Index, const W: usize, const WE: usize, const TRANS
 
 /// [`gemm_row`] for a width and orientation only known at run time. Returns
 /// false when the shape has no unrolled kernel, leaving the caller to run the
-/// pair-at-a-time loop.
+/// pair-at-a-time loop. Always inline: a call for each row costs a percent or
+/// two of the reduction.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn gemm_row_dispatch<T: SchurReal, I: Index>(
     w: usize,
     we: usize,
@@ -2182,16 +2207,109 @@ fn size_efactors<I: Index, T: SchurReal>(sym: &SchurSymbolic<I>, ctx: &mut Schur
 }
 
 /// One thread's scratch: the solve panel `Z` of the eliminated block at
-/// hand, `we x (sum of its observers' widths in the range)`, and the
-/// eliminated blocks of each chunk of the thread's columns.
+/// hand, `we x (sum of its observers' widths in the range)`, the
+/// eliminated blocks of each chunk of the thread's columns, and the sums
+/// moved out of the tiles of the chunk at hand.
 struct ColumnScratch<T> {
     panel: Vec<T>,
     chunks: ChunkBlocks,
+    sums: TileSums<T>,
 }
 
 impl<T> Default for ColumnScratch<T> {
     fn default() -> Self {
-        ColumnScratch { panel: Vec::new(), chunks: ChunkBlocks::default() }
+        ColumnScratch { panel: Vec::new(), chunks: ChunkBlocks::default(), sums: TileSums::default() }
+    }
+}
+
+/// The sums [`schur_reduce`] moves out of the tiles of a chunk of columns:
+/// after every [`SchurReal::SUM_RUN`] products a tile's values are added to
+/// its sum here and start again from zero, so no sum gets long. A tile is
+/// named by its entry in the [`TileTable`], from the chunk's first column's
+/// on. Only a tile that takes that many products has a sum here.
+struct TileSums<T> {
+    /// each entry's products since its values were last moved
+    products: Vec<u8>,
+    /// each entry's position in `tiles`, `u32::MAX` without a sum
+    tile_of: Vec<u32>,
+    tiles: Vec<MovedTile>,
+    vals: Vec<T>,
+}
+
+/// A tile with a sum in [`TileSums`].
+struct MovedTile {
+    entry: usize,
+    /// its first value in the range's slice of S
+    dst: usize,
+    /// its values in [`TileSums::vals`]
+    vals: core::ops::Range<usize>,
+}
+
+impl<T> Default for TileSums<T> {
+    fn default() -> Self {
+        TileSums { products: Vec::new(), tile_of: Vec::new(), tiles: Vec::new(), vals: Vec::new() }
+    }
+}
+
+impl<T: SchurReal> TileSums<T> {
+    /// Starts a chunk whose columns have `entries` table entries.
+    fn start(&mut self, entries: usize) {
+        self.products.clear();
+        self.products.resize(entries, 0);
+        if self.tile_of.len() < entries {
+            self.tile_of.resize(entries, u32::MAX);
+        }
+    }
+
+    /// Counts a product into each tile `(k, b)` of a column `b`, `k` over
+    /// `kept` and the column's entries `column`, its topmost row `top`.
+    /// Returns whether a run is full.
+    #[inline(always)]
+    fn count<I: Index>(&mut self, column: core::ops::Range<usize>, top: usize, kept: &[I]) -> bool {
+        let products = &mut self.products[column];
+        let mut full = false;
+        for &k in kept {
+            let n = &mut products[k.zx() - top];
+            *n += 1;
+            full |= *n == T::SUM_RUN;
+        }
+        full
+    }
+
+    #[inline(always)]
+    fn is_full(&self, entry: usize) -> bool {
+        self.products[entry] == T::SUM_RUN
+    }
+
+    /// Adds `tile`, the values of `entry`'s tile from `dst` on, to the
+    /// tile's sum here, and starts it again from zero.
+    fn move_out(&mut self, entry: usize, tile: &mut [T], dst: usize) {
+        self.products[entry] = 0;
+        if self.tile_of[entry] == u32::MAX {
+            self.tile_of[entry] = self.tiles.len() as u32;
+            let start = self.vals.len();
+            self.vals.extend_from_slice(tile);
+            self.tiles.push(MovedTile { entry, dst, vals: start..self.vals.len() });
+        } else {
+            let moved = self.tiles[self.tile_of[entry] as usize].vals.clone();
+            for (m, &v) in core::iter::zip(&mut self.vals[moved], &*tile) {
+                *m = *m + v;
+            }
+        }
+        tile.fill(T::ZERO);
+    }
+
+    /// Ends the chunk: adds the moved sums to their tiles.
+    fn finish(&mut self, s_vals: &mut [T]) {
+        for tile in &self.tiles {
+            let vals = &self.vals[tile.vals.clone()];
+            for (d, &m) in core::iter::zip(&mut s_vals[tile.dst..], vals) {
+                *d = *d + m;
+            }
+            self.tile_of[tile.entry] = u32::MAX;
+        }
+        self.tiles.clear();
+        self.vals.clear();
     }
 }
 
@@ -2529,6 +2647,211 @@ struct ColumnTask<'a, T> {
     took: f64,
 }
 
+/// What the ranges of the columns stage of [`schur_reduce`] read: the
+/// structure and H, the kept rhs, S's tile table, and every eliminated
+/// block's factor and `z` with where each starts.
+struct Columns<'a, I: Index, T> {
+    sym: &'a SchurSymbolic<I>,
+    h_vals: &'a [T],
+    hs: &'a SymbolicSparseBlockColMat<I>,
+    rhs: &'a [T],
+    table: &'a TileTable<I>,
+    efactors: &'a [T],
+    efactor_at: &'a [usize],
+    z: &'a [T],
+    z_at: &'a [usize],
+    /// kept columns a range is walked in at a time, 0 for all of it
+    chunk: usize,
+    /// whether each range is timed
+    timed: bool,
+}
+
+impl<I: Index, T: SchurReal> Columns<'_, I, T> {
+    /// Forms the range of `task`: its columns of S and its slice of the
+    /// reduced rhs. `SHORT` sums each tile in runs of
+    /// [`SchurReal::SUM_RUN`] products; without it no product is counted.
+    fn form<const SHORT: bool>(&self, task: &mut ColumnTask<'_, T>) {
+        let &Columns { sym, h_vals, hs, rhs, table, efactors, efactor_at, z, z_at, chunk, timed } = self;
+        let (vbase, rbase) = (task.vbase, task.rbase);
+        let (c0, c1) = (task.cols.start, task.cols.end);
+        let s_vals: &mut [T] = &mut *task.s_vals;
+        let rhs_out: &mut [T] = &mut *task.rhs_out;
+        let ColumnScratch { panel, chunks, sums } = &mut *task.scratch;
+        let panel: &mut [T] = panel;
+        s_vals.fill(T::ZERO);
+        rhs_out.fill(T::ZERO);
+        let width = if chunk == 0 { c1 - c0 } else { chunk }.max(1);
+        // With several chunks each visits the eliminated blocks that
+        // have an observer in it, by its list, where the lists are
+        // short enough to pay; else a chunk walks them all.
+        let listed = c1 - c0 > width && chunks.prepare(sym, c0..c1, width);
+        // the range's time, without its lists' building
+        let started = timed.then(std::time::Instant::now);
+
+        let mut k0 = c0;
+        while k0 < c1 {
+        let k1 = (k0 + width).min(c1);
+        let whole = k0 == 0 && k1 == sym.kept.len();
+        // the chunk's list, or every eliminated block, in one loop: a
+        // chained iterator over both was about 1% slower on one thread
+        let list: &[u32] = if listed { chunks.of((k0 - c0) / width) } else { &[] };
+        let visits = if listed { list.len() } else { sym.elim_diag.len() };
+        let slot_of = |visit: usize| if listed { list[visit] as usize } else { visit };
+        let entries = table.ptr[k0];
+        if SHORT {
+            sums.start(table.ptr[k1] - entries);
+        }
+        for visit in 0..visits {
+            let slot = slot_of(visit);
+            let start = sym.elim_obs_ptr[slot].zx();
+            let end = sym.elim_obs_ptr[slot + 1].zx();
+            let kept = &sym.obs_kept[start..end];
+            // The block's observers in this chunk: they are ascending,
+            // so one contiguous run of its list.
+            let (lo, hi) = if whole {
+                (0, kept.len())
+            } else if kept.is_empty() || kept[0].zx() >= k1 || kept[kept.len() - 1].zx() < k0 {
+                continue;
+            } else {
+                (
+                    kept.partition_point(|&k| k.zx() < k0),
+                    kept.partition_point(|&k| k.zx() < k1),
+                )
+            };
+            if lo == hi {
+                continue;
+            }
+            let we = sym.elim_w[slot].zx();
+
+            // Z = D_e^-1 [C_b^T for every observer b in the range]
+            let mut pc = 0usize;
+            for o in start + lo..start + hi {
+                let wo = sym.obs_w[o].zx();
+                let ca = sym.obs_ca_off[o].zx();
+                let tile = &h_vals[ca..ca + wo * we];
+                let dst = &mut panel[pc * we..(pc + wo) * we];
+                if sym.obs_trans[o] {
+                    // stored (e, kept): the tile IS C^T (we x wo)
+                    dst.copy_from_slice(tile);
+                } else {
+                    // stored (kept, e) as wo x we: transpose into the panel
+                    for cc in 0..wo {
+                        for rr in 0..we {
+                            dst[rr + cc * we] = tile[cc + rr * wo];
+                        }
+                    }
+                }
+                pc += wo;
+            }
+            let f = &efactors[efactor_at[slot]..efactor_at[slot + 1]];
+            llt_solve_panel(f, &mut panel[..pc * we], we, pc);
+            let z = &z[z_at[slot]..z_at[slot + 1]];
+            let uw = sym.elim_uw[slot].zx();
+            let utrans = sym.elim_utrans[slot];
+
+            let mut pc = 0usize;
+            for bi in lo..hi {
+                let ob = start + bi;
+                let wb = sym.obs_w[ob].zx();
+                let b = kept[bi].zx();
+                let zb = &panel[pc * we..(pc + wb) * we];
+                let (top, at) = table.col(b);
+
+                // S(a, b) -= C_a Z_b for every observer a <= b of e
+                let krun = &sym.obs_kept[start..=ob];
+                let cas = &sym.obs_ca_off[start..=ob];
+                let uniform = uw != 0
+                    && gemm_row_dispatch(
+                        uw, we, utrans, s_vals, vbase, h_vals, zb, at, top, krun, cas,
+                    );
+                if !uniform {
+                    for (ai, (&k, &ca)) in core::iter::zip(krun, cas).enumerate() {
+                        let oa = start + ai;
+                        let wa = sym.obs_w[oa].zx();
+                        let d = at[k.zx() - top] as usize - vbase;
+                        let ca = ca.zx();
+                        gemm_sub(
+                            &mut s_vals[d..d + wa * wb],
+                            &h_vals[ca..ca + wa * we],
+                            sym.obs_trans[oa],
+                            wa,
+                            we,
+                            zb,
+                            wb,
+                        );
+                    }
+                }
+                if SHORT {
+                    let entry = table.ptr[b] - entries;
+                    if sums.count(entry..entry + at.len(), top, krun) {
+                        for (oa, &k) in (start..).zip(krun) {
+                            let row = k.zx() - top;
+                            if sums.is_full(entry + row) {
+                                let d = at[row] as usize - vbase;
+                                sums.move_out(entry + row, &mut s_vals[d..d + sym.obs_w[oa].zx() * wb], d);
+                            }
+                        }
+                    }
+                }
+
+                // rhs_out(b) -= C_b z_e
+                let ca = sym.obs_ca_off[ob].zx();
+                let off = sym.obs_kept_off[ob].zx() - rbase;
+                gemm_sub(
+                    &mut rhs_out[off..off + wb],
+                    &h_vals[ca..ca + wb * we],
+                    sym.obs_trans[ob],
+                    wb,
+                    we,
+                    z,
+                    1,
+                );
+                pc += wb;
+            }
+        }
+        if SHORT {
+            sums.finish(s_vals);
+        }
+        k0 = k1;
+        }
+
+        // Hkk's tiles and the kept rhs of the range's columns, on top of
+        // the accumulated coupling terms. Diagonal tiles are upper-only
+        // in H, so only S's upper triangle is touched.
+        for ci in sym.copy_ptr[c0].zx()..sym.copy_ptr[c1].zx() {
+            let src = hs.val_range(sym.copy_src[ci].zx());
+            let dst = sym.s.val_range(sym.copy_dst[ci].zx());
+            let sdst = &mut s_vals[dst.start - vbase..dst.end - vbase];
+            for (d, &v) in core::iter::zip(sdst.iter_mut(), &h_vals[src]) {
+                *d = *d + v;
+            }
+        }
+        for kc in c0..c1 {
+            let src = hs.col_span(sym.kept[kc].zx());
+            let dst = sym.s.col_span(kc);
+            let w = dst.len();
+            let rdst = &mut rhs_out[dst.start - rbase..dst.end - rbase];
+            for (d, &v) in core::iter::zip(rdst.iter_mut(), &rhs[src]) {
+                *d = *d + v;
+            }
+            // The diagonal tile is the column's last, when it has one.
+            let col = sym.s.col_range(kc);
+            if col.end > col.start && sym.s.blk_row(col.end - 1) == kc {
+                let range = sym.s.val_range(col.end - 1);
+                let tile = &mut s_vals[range.start - vbase..range.end - vbase];
+                for j in 0..w {
+                    for i in j + 1..w {
+                        tile[i + j * w] = T::ZERO;
+                    }
+                }
+            }
+        }
+        if let Some(started) = started {
+            task.took = started.elapsed().as_secs_f64();
+        }
+    }
+}
+
 /// S block index -> H block index for the kept-kept tiles, `usize::MAX` where
 /// S has a tile that the elimination created and H never had. Kept for the
 /// next call with the same symbolic, built again for another.
@@ -2582,6 +2905,9 @@ fn build_s_to_h<I: Index, T>(sym: &SchurSymbolic<I>, ctx: &mut SchurContext<T>) 
 ///    - `S(a, b) -= C_a Z_b` for every observer `a <= b` of `e`, the
 ///      target found through the column's tile table, and
 ///      `rhs_out(b) -= C_b z_e`;
+///    - in f32 a tile's products are summed in runs of 128 and the runs'
+///      sums added up apart, unless [`SchurContext::set_short_sums`] is
+///      off;
 ///    - afterwards the range's tiles of `Hkk` and its slice of the kept
 ///      rhs are folded in, after the coupling terms, so f32 sums the many
 ///      small contributions among themselves before meeting the large
@@ -2637,8 +2963,9 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
 
     // stage 2: the kept columns, one range per thread
     {
-        let SchurContext { efactors, efactor_at, z, z_at, workers, threads, chunk, cut, .. } =
+        let SchurContext { efactors, efactor_at, z, z_at, workers, threads, chunk, short_sums, cut, .. } =
             &mut *ctx;
+        let short_sums = *short_sums;
         let (efactors, efactor_at, z, z_at, chunk) = (&*efactors, &*efactor_at, &*z, &*z_at, *chunk);
         cut.prepare::<I, T>(sym, *threads);
         let table = sym.tile_table(*threads);
@@ -2662,168 +2989,19 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
             });
         }
         let h_vals = h.vals();
-        let nk = sym.kept.len();
         // Several ranges are timed, for the next reduction's cut; one
         // range reads no clock.
         let timed = tasks.len() > 1;
+        let columns = Columns { sym, h_vals, hs, rhs, table, efactors, efactor_at, z, z_at, chunk, timed };
         let run = |task: &mut ColumnTask<'_, T>| {
-            let (vbase, rbase) = (task.vbase, task.rbase);
-            let (c0, c1) = (task.cols.start, task.cols.end);
-            let s_vals: &mut [T] = &mut *task.s_vals;
-            let rhs_out: &mut [T] = &mut *task.rhs_out;
-            let ColumnScratch { panel, chunks } = &mut *task.scratch;
-            let panel: &mut [T] = panel;
-            s_vals.fill(T::ZERO);
-            rhs_out.fill(T::ZERO);
-            let width = if chunk == 0 { c1 - c0 } else { chunk }.max(1);
-            // With several chunks each visits the eliminated blocks that
-            // have an observer in it, by its list, where the lists are
-            // short enough to pay; else a chunk walks them all.
-            let listed = c1 - c0 > width && chunks.prepare(sym, c0..c1, width);
-            // the range's time, without its lists' building
-            let started = timed.then(std::time::Instant::now);
-
-            let mut k0 = c0;
-            while k0 < c1 {
-            let k1 = (k0 + width).min(c1);
-            let whole = k0 == 0 && k1 == nk;
-            // the chunk's list, or every eliminated block, in one loop: a
-            // chained iterator over both was about 1% slower on one thread
-            let list: &[u32] = if listed { chunks.of((k0 - c0) / width) } else { &[] };
-            let visits = if listed { list.len() } else { sym.elim_diag.len() };
-            let slot_of = |visit: usize| if listed { list[visit] as usize } else { visit };
-            for visit in 0..visits {
-                let slot = slot_of(visit);
-                let start = sym.elim_obs_ptr[slot].zx();
-                let end = sym.elim_obs_ptr[slot + 1].zx();
-                let kept = &sym.obs_kept[start..end];
-                // The block's observers in this chunk: they are ascending,
-                // so one contiguous run of its list.
-                let (lo, hi) = if whole {
-                    (0, kept.len())
-                } else if kept.is_empty() || kept[0].zx() >= k1 || kept[kept.len() - 1].zx() < k0 {
-                    continue;
-                } else {
-                    (
-                        kept.partition_point(|&k| k.zx() < k0),
-                        kept.partition_point(|&k| k.zx() < k1),
-                    )
-                };
-                if lo == hi {
-                    continue;
-                }
-                let we = sym.elim_w[slot].zx();
-
-                // Z = D_e^-1 [C_b^T for every observer b in the range]
-                let mut pc = 0usize;
-                for o in start + lo..start + hi {
-                    let wo = sym.obs_w[o].zx();
-                    let ca = sym.obs_ca_off[o].zx();
-                    let tile = &h_vals[ca..ca + wo * we];
-                    let dst = &mut panel[pc * we..(pc + wo) * we];
-                    if sym.obs_trans[o] {
-                        // stored (e, kept): the tile IS C^T (we x wo)
-                        dst.copy_from_slice(tile);
-                    } else {
-                        // stored (kept, e) as wo x we: transpose into the panel
-                        for cc in 0..wo {
-                            for rr in 0..we {
-                                dst[rr + cc * we] = tile[cc + rr * wo];
-                            }
-                        }
-                    }
-                    pc += wo;
-                }
-                let f = &efactors[efactor_at[slot]..efactor_at[slot + 1]];
-                llt_solve_panel(f, &mut panel[..pc * we], we, pc);
-                let z = &z[z_at[slot]..z_at[slot + 1]];
-                let uw = sym.elim_uw[slot].zx();
-                let utrans = sym.elim_utrans[slot];
-
-                let mut pc = 0usize;
-                for bi in lo..hi {
-                    let ob = start + bi;
-                    let wb = sym.obs_w[ob].zx();
-                    let b = kept[bi].zx();
-                    let zb = &panel[pc * we..(pc + wb) * we];
-                    let (top, at) = table.col(b);
-
-                    // S(a, b) -= C_a Z_b for every observer a <= b of e
-                    let krun = &sym.obs_kept[start..=ob];
-                    let cas = &sym.obs_ca_off[start..=ob];
-                    let uniform = uw != 0
-                        && gemm_row_dispatch(
-                            uw, we, utrans, s_vals, vbase, h_vals, zb, at, top, krun, cas,
-                        );
-                    if !uniform {
-                        for (ai, (&k, &ca)) in core::iter::zip(krun, cas).enumerate() {
-                            let oa = start + ai;
-                            let wa = sym.obs_w[oa].zx();
-                            let d = at[k.zx() - top] as usize - vbase;
-                            let ca = ca.zx();
-                            gemm_sub(
-                                &mut s_vals[d..d + wa * wb],
-                                &h_vals[ca..ca + wa * we],
-                                sym.obs_trans[oa],
-                                wa,
-                                we,
-                                zb,
-                                wb,
-                            );
-                        }
-                    }
-
-                    // rhs_out(b) -= C_b z_e
-                    let ca = sym.obs_ca_off[ob].zx();
-                    let off = sym.obs_kept_off[ob].zx() - rbase;
-                    gemm_sub(
-                        &mut rhs_out[off..off + wb],
-                        &h_vals[ca..ca + wb * we],
-                        sym.obs_trans[ob],
-                        wb,
-                        we,
-                        z,
-                        1,
-                    );
-                    pc += wb;
-                }
-            }
-            k0 = k1;
-            }
-
-            // Hkk's tiles and the kept rhs of the range's columns, on top of
-            // the accumulated coupling terms. Diagonal tiles are upper-only
-            // in H, so only S's upper triangle is touched.
-            for ci in sym.copy_ptr[c0].zx()..sym.copy_ptr[c1].zx() {
-                let src = hs.val_range(sym.copy_src[ci].zx());
-                let dst = sym.s.val_range(sym.copy_dst[ci].zx());
-                let sdst = &mut s_vals[dst.start - vbase..dst.end - vbase];
-                for (d, &v) in core::iter::zip(sdst.iter_mut(), &h_vals[src]) {
-                    *d = *d + v;
-                }
-            }
-            for kc in c0..c1 {
-                let src = hs.col_span(sym.kept[kc].zx());
-                let dst = sym.s.col_span(kc);
-                let w = dst.len();
-                let rdst = &mut rhs_out[dst.start - rbase..dst.end - rbase];
-                for (d, &v) in core::iter::zip(rdst.iter_mut(), &rhs[src]) {
-                    *d = *d + v;
-                }
-                // The diagonal tile is the column's last, when it has one.
-                let col = sym.s.col_range(kc);
-                if col.end > col.start && sym.s.blk_row(col.end - 1) == kc {
-                    let range = sym.s.val_range(col.end - 1);
-                    let tile = &mut s_vals[range.start - vbase..range.end - vbase];
-                    for j in 0..w {
-                        for i in j + 1..w {
-                            tile[i + j * w] = T::ZERO;
-                        }
-                    }
-                }
-            }
-            if let Some(started) = started {
-                task.took = started.elapsed().as_secs_f64();
+            // A tile takes at most one product for each observer in its
+            // column: without a column of a whole run's there is nothing
+            // to count.
+            let run_fits = |c: usize| sym.col_obs[c + 1] - sym.col_obs[c] >= T::SUM_RUN as usize;
+            if T::SUM_RUN != 0 && short_sums && task.cols.clone().any(run_fits) {
+                columns.form::<true>(task);
+            } else {
+                columns.form::<false>(task);
             }
         };
         if tasks.len() == 1 {
@@ -3777,6 +3955,165 @@ mod tests {
         let (h, rhs, elim) = trajectory(12, 30, 4);
         let part: Vec<usize> = h.symbolic().col_part().iter().map(|&p| p).collect();
         check_vs_dense(&h, &rhs, &part, &elim);
+    }
+
+    /// `h` and `rhs` rounded to f32, and that system again in f64.
+    #[allow(clippy::type_complexity)]
+    fn rounded(h: &SparseBlockColMat<usize, f64>, rhs: &[f64]) -> ((SparseBlockColMat<usize, f32>, Vec<f32>), (SparseBlockColMat<usize, f64>, Vec<f64>)) {
+        let narrow: Vec<f32> = h.vals().iter().map(|&v| v as f32).collect();
+        let wide = narrow.iter().map(|&v| v as f64).collect();
+        let rhs32: Vec<f32> = rhs.iter().map(|&v| v as f32).collect();
+        let rhs64 = rhs32.iter().map(|&v| v as f64).collect();
+        (
+            (SparseBlockColMat::new(h.symbolic().clone(), narrow), rhs32),
+            (SparseBlockColMat::new(h.symbolic().clone(), wide), rhs64),
+        )
+    }
+
+    /// The largest error of the f32 S over its tiles, each against the
+    /// tile's largest value, with the f64 reduction of the same system as
+    /// the truth.
+    fn worst_f32_tile(h: &SparseBlockColMat<usize, f64>, rhs: &[f64], elim: &[usize], chunk: usize, short_sums: bool) -> f64 {
+        let ((h32, rhs32), (h64, rhs64)) = rounded(h, rhs);
+        let sym = schur_symbolic(h.symbolic(), elim).unwrap();
+        let (mut s32, mut s64) = (sym.alloc_s::<f32>(), sym.alloc_s::<f64>());
+        let n = s64.symbolic().nrows();
+        let mut ctx = SchurContext::new();
+        ctx.set_chunk_columns(chunk);
+        ctx.set_short_sums(short_sums);
+        schur_reduce(&sym, &h32, &rhs32, &mut ctx, &mut s32, &mut vec![0.0; n]).unwrap();
+        schur_reduce(&sym, &h64, &rhs64, &mut SchurContext::new(), &mut s64, &mut vec![0.0; n]).unwrap();
+        let mut worst = 0.0f64;
+        for t in 0..s64.symbolic().nblocks() {
+            let range = s64.symbolic().val_range(t);
+            let (got, want) = (&s32.vals()[range.clone()], &s64.vals()[range]);
+            let largest = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let error = core::iter::zip(got, want).fold(0.0f64, |m, (&g, &w)| m.max((g as f64 - w).abs()));
+            worst = worst.max(error / largest);
+        }
+        worst
+    }
+
+    /// A tile of the f32 S that thousands of eliminated blocks add to is
+    /// as good as one that few add to: with one observer width (the run of
+    /// products of a fixed shape) and with two (the products one by one),
+    /// and in chunks of columns. Without the short sums it is not.
+    #[test]
+    fn a_long_f32_sum_of_s_stays_precise() {
+        for widths in [[6, 6, 6], [6, 3, 6]] {
+            let landmarks = 20_000;
+            let mut part = vec![0usize];
+            for w in widths.into_iter().chain((0..landmarks).map(|_| 3)) {
+                part.push(part.last().unwrap() + w);
+            }
+            let mut cells: Vec<(usize, usize)> = (0..part.len() - 1).map(|b| (b, b)).collect();
+            for l in 0..landmarks {
+                cells.extend((0..3).map(|p| (p, 3 + l)));
+            }
+            let (mut h, rhs) = build_upper(&part, &cells, 5);
+            // couplings of one sign: every tile's sum grows with each product
+            let diagonal: Vec<bool> = {
+                let hs = h.symbolic();
+                let mut diagonal = vec![false; h.vals().len()];
+                for c in 0..hs.nblk_cols() {
+                    for t in hs.col_range(c).filter(|&t| hs.blk_row(t) == c) {
+                        diagonal[hs.val_range(t)].fill(true);
+                    }
+                }
+                diagonal
+            };
+            for (v, diagonal) in core::iter::zip(h.vals_mut(), diagonal) {
+                if !diagonal {
+                    *v = v.abs();
+                }
+            }
+            let elim: Vec<usize> = (3..3 + landmarks).collect();
+            for chunk in [0, 1, 2] {
+                let worst = worst_f32_tile(&h, &rhs, &elim, chunk, true);
+                assert!(worst < 1e-6, "widths {widths:?}, chunk {chunk}: {worst:e}");
+            }
+            let worst = worst_f32_tile(&h, &rhs, &elim, 0, false);
+            assert!(worst > 4e-6, "widths {widths:?}, one sum: {worst:e}");
+        }
+    }
+
+    /// In f32 too the result is the same at any chunk width and thread
+    /// count, with tiles that take many runs of products, one, and part of
+    /// one, and a context used again.
+    #[test]
+    fn f32_runs_do_not_depend_on_the_cut() {
+        let (h, rhs, elim) = trajectory(12, 1500, 4);
+        let ((h, rhs), _) = rounded(&h, &rhs);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let mut ctx = SchurContext::new();
+        let mut reduce = |threads: usize, chunk: usize| {
+            let mut s = sym.alloc_s::<f32>();
+            ctx.set_threads(threads);
+            ctx.set_chunk_columns(chunk);
+            let mut rk = vec![0.0; s.symbolic().nrows()];
+            schur_reduce(&sym, &h, &rhs, &mut ctx, &mut s, &mut rk).unwrap();
+            (s.vals().to_vec(), rk)
+        };
+        let base = reduce(1, 0);
+        for (threads, chunk) in [(1, 0), (1, 1), (1, 3), (1, 5), (2, 0), (4, 2), (16, 0), (3, 5)] {
+            assert_eq!(reduce(threads, chunk), base, "{threads} threads, chunk {chunk}");
+        }
+    }
+
+    /// The products are counted only where a tile can fill a run: with the
+    /// short sums on, in f32, and a kept block that a whole run of
+    /// eliminated ones observe.
+    #[test]
+    fn products_are_counted_only_where_a_run_can_fill() {
+        let run = <f32 as SchurReal>::SUM_RUN as usize;
+        for (landmarks, short_sums, counted) in [(run - 1, true, false), (run, true, true), (run, false, false)] {
+            // every landmark seen from all four poses
+            let (h, rhs, elim) = trajectory(4, landmarks, 4);
+            let ((h32, rhs32), _) = rounded(&h, &rhs);
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let mut ctx = SchurContext::new();
+            assert!(ctx.short_sums());
+            ctx.set_short_sums(short_sums);
+            schur_reduce(&sym, &h32, &rhs32, &mut ctx, &mut sym.alloc_s(), &mut [0.0; 12]).unwrap();
+            assert_eq!(!ctx.workers[0].sums.products.is_empty(), counted, "{landmarks} landmarks, {short_sums}");
+            let mut ctx = SchurContext::new();
+            schur_reduce(&sym, &h, &rhs, &mut ctx, &mut sym.alloc_s(), &mut [0.0; 12]).unwrap();
+            assert!(ctx.workers[0].sums.products.is_empty());
+        }
+    }
+
+    /// Every product counted into a tile is in the tile after `finish`,
+    /// whether it filled no run, one or several, and only a tile that
+    /// filled one has a sum aside. The next chunk starts empty.
+    #[test]
+    fn moved_sums_return_to_their_tiles() {
+        let run = <f32 as SchurReal>::SUM_RUN as usize;
+        let products = [0, 1, run - 1, run, run + 1, 3 * run, 4 * run + 7];
+        let mut sums = TileSums::<f32>::default();
+        for chunk in 0..3 {
+            // a tile of two values an entry, in another order than theirs
+            let place = |entry: usize| 2 * ((entry + chunk) % products.len());
+            let mut vals = vec![0.0f32; 2 * products.len()];
+            sums.start(products.len());
+            for i in 0..5 * run {
+                for (entry, _) in products.iter().enumerate().filter(|(_, n)| i < **n) {
+                    let d = place(entry);
+                    vals[d] += 1.0;
+                    vals[d + 1] -= 2.0;
+                    let full = sums.count(0..products.len(), 5, &[5 + entry]);
+                    assert_eq!(full, sums.is_full(entry));
+                    if full {
+                        sums.move_out(entry, &mut vals[d..d + 2], d);
+                    }
+                }
+            }
+            assert_eq!(sums.tiles.len(), products.iter().filter(|&&n| n >= run).count());
+            sums.finish(&mut vals);
+            for (entry, &n) in products.iter().enumerate() {
+                assert_eq!(vals[place(entry)..][..2], [n as f32, -2.0 * n as f32], "chunk {chunk}, {n} products");
+            }
+            assert!(sums.tiles.is_empty() && sums.vals.is_empty());
+        }
     }
 
     #[test]

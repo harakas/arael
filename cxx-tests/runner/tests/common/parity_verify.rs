@@ -323,6 +323,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert_eq!(g("so_grouping_auto"), 1.0);
         assert_eq!(g("so_grouping_width"), d.schur_grouping_max_width as f64);
         assert_eq!(g("so_grouping_l2"), d.schur_grouping_l2_factor);
+        assert_eq!(g("so_short_sums"), d.schur_short_sums as u8 as f64);
         assert!(matches!(d.ordering, SolveOrdering::Auto));
         assert_eq!(g("so_ordering"), 0.0);
         assert!(matches!(d.envelope, EnvelopeMode::Auto));
@@ -355,6 +356,7 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
             .with_schur_grouping(arael::simple_lm::SchurGrouping::Auto)
             .with_schur_grouping_max_width(12)
             .with_schur_grouping_l2_factor(0.5)
+            .with_schur_short_sums(false)
             .with_ordering(SolveOrdering::Natural)
             .with_envelope_schur(EnvelopeMode::Always));
         let r11 = f11.solve_with(&mut s11, &cfg).unwrap();

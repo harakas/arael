@@ -20,7 +20,7 @@
 
 namespace cxx_fit {
 
-static_assert(arael::solver_abi_revision == 1,
+static_assert(arael::solver_abi_revision == 2,
               "Fit and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
@@ -659,8 +659,8 @@ int32_t fit_session_assemble_covariance_with(FitSession*, Fit*, uint32_t, uint32
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = fit_arael_abi();
-        if (!actual || std::strcmp(actual, "1:e08587a79feaeb81eb83344493be1a0d") != 0)
-            throw std::runtime_error(std::string("Fit ABI mismatch, expected 1:e08587a79feaeb81eb83344493be1a0d, got ") +
+        if (!actual || std::strcmp(actual, "2:e08587a79feaeb81eb83344493be1a0d") != 0)
+            throw std::runtime_error(std::string("Fit ABI mismatch, expected 2:e08587a79feaeb81eb83344493be1a0d, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;

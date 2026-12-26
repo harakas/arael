@@ -431,6 +431,8 @@ describes each field:
   `schur_grouping_l2_factor` defaults to 1.0. Zero skips the cache check.
   The plan reports `grouped_pairs`, `grouping_candidates`, `grouping_width`
   and `grouping_status` (`SchurGroupingStatus`).
+- `schur_short_sums`, on by default:
+  [short sums in an f32 reduction](SOLVERS.md#short-sums-in-an-f32-reduction);
 - `schur_solve` (`SchurMethod`: Cholesky, or preconditioned conjugate
   gradients on the formed or the implicit reduced system; the
   iterative ones need `schur = SchurPolicy.FORCE`), with `cg_tol`,

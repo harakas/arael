@@ -8,8 +8,8 @@ import ctypes
 from .arael import math as _m
 from .arael import solver as _solver
 
-_ABI = b"1:f3689cff014856ea6b5454a22887c0f9"
-if getattr(_solver, "_ABI_REVISION", None) != 1:
+_ABI = b"2:f3689cff014856ea6b5454a22887c0f9"
+if getattr(_solver, "_ABI_REVISION", None) != 2:
     raise ImportError("Decay and arael/solver.py have different ABIs. Regenerate the bindings.")
 
 _T = _solver.lm_types(ctypes.c_float)

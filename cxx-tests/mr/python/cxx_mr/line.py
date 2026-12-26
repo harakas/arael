@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _line_ffi as _f
-if getattr(_f, "_ABI", None) != b"1:0491ab4cbb4dff31a9482cfcb2e20872":
+if getattr(_f, "_ABI", None) != b"2:0491ab4cbb4dff31a9482cfcb2e20872":
     raise ImportError("Line and _line_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols

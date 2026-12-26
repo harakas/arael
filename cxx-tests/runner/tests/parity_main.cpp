@@ -331,6 +331,7 @@ int main() {
     pi("so_grouping", long(so.schur_grouping));
     pi("so_grouping_width", so.schur_grouping_max_width);
     p("so_grouping_l2", so.schur_grouping_l2_factor);
+    pi("so_short_sums", so.schur_short_sums ? 1 : 0);
     pi("so_ordering", long(so.ordering));
     pi("so_envelope", long(so.envelope));
     pi("so_panel", so.envelope_panel_width);
@@ -371,6 +372,7 @@ int main() {
     so11.schur_grouping = SchurGrouping::Auto;
     so11.schur_grouping_max_width = 12;
     so11.schur_grouping_l2_factor = 0.5;
+    so11.schur_short_sums = false;
     pi("so_grouping_auto", long(so11.schur_grouping));
     so11.ordering = SolveOrdering::Natural;
     so11.envelope = EnvelopeMode::Always;

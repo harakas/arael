@@ -142,6 +142,7 @@ fn wasm_interface_matches_rust_exactly() {
     assert_eq!(g("schur_grouping_default"), 0.0);
     assert_eq!(g("schur_grouping_width"), 8.0);
     assert_eq!(g("schur_grouping_l2"), 1.0);
+    assert_eq!(g("schur_short_sums"), 1.0);
     assert_eq!(g("grouping_status_order"), arael::simple_lm::SchurGroupingStatus::ExplicitOrdering as u32 as f64);
     assert_eq!(g("schur_grouping_auto"), 1.0);
     assert_eq!(g("iterations"), r.iterations as f64);

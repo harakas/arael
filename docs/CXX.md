@@ -404,6 +404,8 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
     `schur_grouping_l2_factor` defaults to 1.0. Zero skips the cache check.
     The plan reports `grouped_pairs`, `grouping_candidates`, `grouping_width`
     and `grouping_status` (`SchurGroupingStatus`).
+  - `schur_short_sums`, on by default:
+    [short sums in an f32 reduction](SOLVERS.md#short-sums-in-an-f32-reduction);
   - `schur_solve`, how the reduced system is solved (`SchurMethod`
     Factorize / Iterative / IterativeImplicit: Cholesky, or
     preconditioned conjugate gradients on the formed or the implicit

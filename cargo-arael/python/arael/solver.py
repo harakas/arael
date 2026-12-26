@@ -398,6 +398,10 @@ class SparseOptions(ctypes.Structure):
         schur_grouping_max_width: maximum combined live width, eight by default.
         schur_grouping_l2_factor: GPU L2 threshold multiplier, 1.0 by default.
             Zero skips just the cache check.
+        schur_short_sums: sum the reduced system of an f32 reduction on
+            the host in short runs, so that rounding does not leave it
+            not positive definite. On by default; off is a little
+            faster, for small well-conditioned solves.
         ordering: SolveOrdering, the elimination ordering of the
             factorized system.
         envelope: EnvelopeMode, whether the reduced system is factored
@@ -472,6 +476,7 @@ class SparseOptions(ctypes.Structure):
         ("_schur_grouping", ctypes.c_uint32),
         ("schur_grouping_max_width", ctypes.c_uint32),
         ("schur_grouping_l2_factor", ctypes.c_double),
+        ("schur_short_sums", ctypes.c_bool),
     ]
 
     schur = _enum_property("_schur", SchurPolicy)

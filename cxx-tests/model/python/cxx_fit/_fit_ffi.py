@@ -8,8 +8,8 @@ import ctypes
 from .arael import math as _m
 from .arael import solver as _solver
 
-_ABI = b"1:e08587a79feaeb81eb83344493be1a0d"
-if getattr(_solver, "_ABI_REVISION", None) != 1:
+_ABI = b"2:e08587a79feaeb81eb83344493be1a0d"
+if getattr(_solver, "_ABI_REVISION", None) != 2:
     raise ImportError("Fit and arael/solver.py have different ABIs. Regenerate the bindings.")
 
 _T = _solver.lm_types(ctypes.c_double)
