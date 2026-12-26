@@ -7,11 +7,80 @@
 //! `wide_sums`, and close to it where they add in f32.
 
 use arael::df32;
-use arael::model::{CrossBlock, Param, SelfBlock, VarSelfBlock};
+use arael::model::{CrossBlock, Param, SelfBlock, VarCrossBlock, VarSelfBlock};
 use arael::refs::{self, Ref};
 use arael::simple_lm::{LmProblem, LmProblemInternals, RootProblem};
 use arael::threads::Context;
 use arael::vect::vect2;
+
+// Both arms contribute to the same self and cross sums. A field named
+// like a generated local must not be interpreted as another sum.
+#[arael::model]
+#[arael(constraint(parent.hb, {
+    [match self.kind {
+        0 => parent.a.offset + parent.a.x[1] + parent.b.x[13] - self.__sum42,
+        _ => parent.a.x[14] + parent.b.offset + parent.b.x[2] - self.__sum42,
+    }]
+}))]
+struct Reading {
+    kind: u32,
+    __sum42: f32,
+}
+
+#[arael::model]
+struct Sensor {
+    offset: Param<f32>,
+    x: Param<arael::vect::vectf<16>>,
+    hb: VarSelfBlock<Sensor, f32>,
+}
+
+#[arael::model]
+struct Pair {
+    #[arael(ref = root.sensors)] a: Ref<Sensor>,
+    #[arael(ref = root.sensors)] b: Ref<Sensor>,
+    hb: VarCrossBlock<Sensor, Sensor, f32>,
+    rows: Vec<Reading>,
+}
+
+#[arael::model]
+#[arael(root, f32)]
+struct Readings {
+    sensors: refs::Vec<Sensor>,
+    pairs: Vec<Pair>,
+}
+
+#[test]
+fn each_arm_of_a_sum_is_cleared_between_groups() {
+    let mut sensors = refs::Vec::new();
+    for _ in 0..2 {
+        sensors.push(Sensor {
+            offset: Param::fixed(0.0),
+            x: Param::new(arael::vect::vectf::new([0.0; 16])),
+            hb: VarSelfBlock::new(),
+        });
+    }
+    let pair = Pair {
+        a: sensors.ref_at(0),
+        b: sensors.ref_at(1),
+        hb: VarCrossBlock::new(),
+        rows: (0..129).map(|i| Reading { kind: i % 2, __sum42: 1.0 }).collect(),
+    };
+    let mut m = Readings { sensors, pairs: vec![pair] };
+    let mut x = Vec::new();
+    m.serialize(&mut x);
+    let (mut g, mut h) = ([0.0; 32], [0.0; 32 * 32]);
+    assert_eq!(m.calc_grad_hessian_dense(&x, &mut g, &mut h), 129.0);
+    let mut grad = [0.0; 32];
+    let mut hessian = [0.0; 32 * 32];
+    for (a, b, count) in [(1, 16 + 13, 65.), (14, 16 + 2, 64.)] {
+        for i in [a, b] {
+            grad[i] = -2.0 * count;
+            for j in [a, b] { hessian[i * 32 + j] = 2.0 * count; }
+        }
+    }
+    assert_eq!(g, grad);
+    assert_eq!(h, hessian);
+}
 
 /// Rows of each view.
 const ROWS: usize = 40_000;

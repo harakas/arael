@@ -6,7 +6,7 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Expr, Stmt, Pat};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use arael_sym::{self, E, vect2sym, vect3sym, matrix2sym, matrix3sym, quaternsym};
 
@@ -3693,6 +3693,27 @@ const F32_SUM_ROWS: usize = 64;
 #[derive(Default)]
 struct BlockSums(Vec<BlockSum>);
 
+/// Positions a sweep can write to each sum, across all rows and match
+/// arms. A cross block has a second mask for the other axis.
+#[derive(Clone, Default)]
+struct SumWrites(BTreeMap<usize, (u64, Option<u64>)>);
+
+impl SumWrites {
+    fn include(&mut self, k: usize, a: u64, b: Option<u64>) {
+        let entry = self.0.entry(k).or_default();
+        entry.0 |= a;
+        if let Some(b) = b { *entry.1.get_or_insert(0) |= b; }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (&k, &(a, b)) in &other.0 { self.include(k, a, b); }
+    }
+
+    fn mask(slots: &[usize]) -> u64 {
+        slots.iter().fold(0, |mask, &i| mask | 1u64.checked_shl(i as u32).unwrap_or(u64::MAX))
+    }
+}
+
 struct BlockSum {
     /// The store's array.
     arr: syn::Ident,
@@ -3703,33 +3724,24 @@ struct BlockSum {
 }
 
 impl BlockSums {
-    const PREFIX: &'static str = "__sum";
-
     fn local(k: usize) -> syn::Ident {
-        syn::Ident::new(&format!("{}{k}", Self::PREFIX), proc_macro2::Span::call_site())
+        syn::Ident::new(&format!("__sum{k}"), proc_macro2::Span::call_site())
     }
 
     /// The local summing the block `target` of the store array `arr`.
-    fn of(&mut self, arr: &syn::Ident, target: &TokenStream2, wide: bool) -> syn::Ident {
+    fn of(&mut self, arr: &syn::Ident, target: &TokenStream2, wide: bool) -> usize {
         let place = target.to_string();
-        let k = self.0.iter().position(|s| s.arr == *arr && s.place == place && s.wide == wide).unwrap_or_else(|| {
+        self.0.iter().position(|s| s.arr == *arr && s.place == place && s.wide == wide).unwrap_or_else(|| {
             self.0.push(BlockSum { arr: arr.clone(), place, wide });
             self.0.len() - 1
-        });
-        Self::local(k)
+        })
     }
 
     /// The declarations of the sums a sweep's writes name and the flushes
     /// that end it, for a root of `precision` and its `wide` scalar.
-    fn around(&self, sweep: &TokenStream2, precision: &str, wide: &syn::Type) -> (TokenStream2, TokenStream2) {
-        let mut named = std::collections::BTreeSet::new();
-        each_ident(sweep, &mut |id| {
-            if let Some(k) = id.to_string().strip_prefix(Self::PREFIX).and_then(|k| k.parse::<usize>().ok()) {
-                named.insert(k);
-            }
-        });
+    fn around(&self, writes: &SumWrites, precision: &str, wide: &syn::Type) -> (TokenStream2, TokenStream2) {
         let (mut open, mut close) = (quote! {}, quote! {});
-        for k in named {
+        for (&k, &(a, b)) in &writes.0 {
             let (sum, arr) = (Self::local(k), &self.0[k].arr);
             let (scalar, rows) = if self.0[k].wide {
                 (quote! { #wide }, 0)
@@ -3738,6 +3750,11 @@ impl BlockSums {
                 (quote! { #scalar }, if precision == "f32" { F32_SUM_ROWS } else { 0 })
             };
             open.extend(quote! { let mut #sum = __store.#arr.sum::<#scalar, #rows>(); });
+            if let Some(b) = b {
+                open.extend(quote! { #sum.positions(#a, #b); });
+            } else {
+                open.extend(quote! { #sum.positions(#a); });
+            }
             close.extend(quote! { #sum.flush(&mut __store.#arr, __split); });
         }
         (open, close)
@@ -5331,7 +5348,7 @@ pub fn generate_root_methods(
     // calc_cost_table twins: the same traversals with each constraint's
     // cost shadowed into a per-label table entry (jacobian roots only).
     let mut ct_loops: Vec<TokenStream2> = Vec::new();
-    let mut grad_hessian_loops: Vec<TokenStream2> = Vec::new();
+    let mut grad_hessian_loops: Vec<(TokenStream2, SumWrites)> = Vec::new();
     let block_sums = std::cell::RefCell::new(BlockSums::default());
     let mut jacobian_loops: Vec<TokenStream2> = Vec::new();
     let mut set_block_indices_loops: Vec<TokenStream2> = Vec::new();
@@ -5370,6 +5387,7 @@ pub fn generate_root_methods(
         // Per-attribute entries (with guards baked in, matching SelfBlock pattern)
         cost_entries: Vec<TokenStream2>,
         ct_entries: Vec<TokenStream2>,
+        sum_writes: SumWrites,
         gh_entries: Vec<TokenStream2>,
         jac_entries: Vec<TokenStream2>,
     }
@@ -5399,6 +5417,7 @@ pub fn generate_root_methods(
         root_var_ident: syn::Ident,
         cost_entries: Vec<TokenStream2>,
         ct_entries: Vec<TokenStream2>,
+        sum_writes: SumWrites,
         gh_entries: Vec<TokenStream2>,
         jac_entries: Vec<TokenStream2>,
         /// What a split store has to claim before it sweeps: the self
@@ -5429,6 +5448,7 @@ pub fn generate_root_methods(
         // Cost/GH/Jacobian entries that go directly in the outer loop (SelfBlock constraints)
         cost_entries: Vec<TokenStream2>,
         ct_entries: Vec<TokenStream2>,
+        sum_writes: SumWrites,
         gh_entries: Vec<TokenStream2>,
         jac_entries: Vec<TokenStream2>,
         // Nested CrossBlock: inner loops over frines
@@ -5478,6 +5498,7 @@ pub fn generate_root_methods(
         constraint_index_field: Option<syn::Ident>,
         cost_entries: Vec<TokenStream2>,
         ct_entries: Vec<TokenStream2>,
+        sum_writes: SumWrites,
         gh_entries: Vec<TokenStream2>,
         jac_entries: Vec<TokenStream2>,
     }
@@ -7718,11 +7739,14 @@ pub fn generate_root_methods(
         // the rows are computed in, or wide under `wide_sums`.
         let sums_wide = wide_sums || (precision == "f32" && rows_are_wide(&residual_exprs, &all_subs, drop_wide));
         let innermost = if is_self_block { "__item" } else { "__frine" };
-        let summed = |arr: &syn::Ident, target: &TokenStream2, entries: usize| -> Option<TokenStream2> {
+        let sum_writes = std::cell::RefCell::new(SumWrites::default());
+        let summed = |arr: &syn::Ident, target: &TokenStream2, entries: usize, a: &[usize], b: &[usize]| -> Option<TokenStream2> {
             let mut inner = false;
             each_ident(target, &mut |id| inner |= id == innermost || inner_index_copies.contains(&id.to_string()));
             (!inner && entries <= MAX_SUM_ENTRIES).then(|| {
-                let sum = block_sums.borrow_mut().of(arr, target, sums_wide);
+                let k = block_sums.borrow_mut().of(arr, target, sums_wide);
+                sum_writes.borrow_mut().include(k, SumWrites::mask(a), (!b.is_empty()).then(|| SumWrites::mask(b)));
+                let sum = BlockSums::local(k);
                 quote! { #sum.at(&mut __store.#arr, __split, #target.slot() as usize) }
             })
         };
@@ -7838,7 +7862,7 @@ pub fn generate_root_methods(
                 let self_write = |arr: &syn::Ident, slot: TokenStream2, start: usize, count: usize| -> TokenStream2 {
                     if span_zero(start, count) { return quote! {}; }
                     let live: Vec<usize> = (0..count).filter(|&i| !dr_zero[start + i]).collect();
-                    let sum = summed(arr, &slot, count * count);
+                    let sum = summed(arr, &slot, count * count, &live, &[]);
                     if !masked || live.len() == count {
                         let entity_dr = &dr_f64[start..start + count];
                         match sum {
@@ -7865,7 +7889,7 @@ pub fn generate_root_methods(
                     if span_zero(a_start, a_count) || span_zero(b_start, b_count) { return quote! {}; }
                     let live_a: Vec<usize> = (0..a_count).filter(|&i| !dr_zero[a_start + i]).collect();
                     let live_b: Vec<usize> = (0..b_count).filter(|&i| !dr_zero[b_start + i]).collect();
-                    let tile = summed(arr, &target, a_count * b_count).unwrap_or_else(||
+                    let tile = summed(arr, &target, a_count * b_count, &live_a, &live_b).unwrap_or_else(||
                         quote! { __store.#arr.block_mut(__split,#target.slot() as usize) });
                     if !masked || (live_a.len() == a_count && live_b.len() == b_count) {
                         let dr_a = &dr_f64[a_start..a_start + a_count];
@@ -8645,7 +8669,7 @@ pub fn generate_root_methods(
             };
             let gh_loop = rename_ident(
                 rename_ident(gh_loop, &parent_name, parent_rename_to), &root_var_name, "self");
-            grad_hessian_loops.push(gh_loop);
+            grad_hessian_loops.push((gh_loop, sum_writes.into_inner()));
 
 
 
@@ -8736,6 +8760,7 @@ pub fn generate_root_methods(
                             self_block: None,
                             resolve_stmts: Vec::new(),
                             cost_entries: Vec::new(), ct_entries: Vec::new(),
+                            sum_writes: SumWrites::default(),
                             gh_entries: Vec::new(),
                             jac_entries: Vec::new(),
                             nested_cost_loops: Vec::new(), nested_ct_loops: Vec::new(),
@@ -8778,6 +8803,7 @@ pub fn generate_root_methods(
                         }
                         if jacobian { group.ct_entries.push(ct_wrap(&cost_entry)); }
                         group.cost_entries.push(cost_entry.clone());
+                        group.sum_writes.merge(&sum_writes.borrow());
                         group.gh_entries.push(gh_entry.clone());
                         if let Some(ref je) = jac_entry { group.jac_entries.push(je.clone()); }
                     }
@@ -8855,11 +8881,13 @@ pub fn generate_root_methods(
                         type_name: a_type.clone(),
                         constraint_index_field: ci_field,
                         cost_entries: Vec::new(), ct_entries: Vec::new(),
+                        sum_writes: SumWrites::default(),
                         gh_entries: Vec::new(),
                         jac_entries: Vec::new(),
                     });
                     if jacobian { group.ct_entries.push(ct_wrap(&cost_entry)); }
-            group.cost_entries.push(cost_entry);
+                    group.cost_entries.push(cost_entry);
+                    group.sum_writes.merge(&sum_writes.borrow());
                     group.gh_entries.push(gh_entry);
                     if let Some(je) = jac_entry { group.jac_entries.push(je); }
                 }
@@ -8966,6 +8994,7 @@ pub fn generate_root_methods(
                     resolve_stmts: resolve_stmts.clone(),
                     root_var_ident: root_var_ident.clone(),
                     cost_entries: Vec::new(), ct_entries: Vec::new(),
+                    sum_writes: SumWrites::default(),
                     gh_entries: Vec::new(),
                     jac_entries: Vec::new(),
                     claim_entries: Vec::new(),
@@ -8980,6 +9009,7 @@ pub fn generate_root_methods(
             }
             if jacobian { group.ct_entries.push(ct_wrap(&cost_entry)); }
             group.cost_entries.push(cost_entry);
+            group.sum_writes.merge(&sum_writes.borrow());
             group.gh_entries.push(gh_entry);
             if let Some(ce) = claim_entry { group.claim_entries.push(ce); }
             if let Some(je) = jac_entry { group.jac_entries.push(je); }
@@ -9040,6 +9070,7 @@ pub fn generate_root_methods(
                     wiring_resolve_stmts: wiring_resolve_stmts.clone(),
                     root_var_ident: root_var_ident.clone(),
                     cost_entries: Vec::new(), ct_entries: Vec::new(),
+                    sum_writes: SumWrites::default(),
                     gh_entries: Vec::new(),
                     jac_entries: Vec::new(),
                 }
@@ -9058,6 +9089,7 @@ pub fn generate_root_methods(
             }
             if jacobian { group.ct_entries.push(ct_wrap(&cost_entry)); }
             group.cost_entries.push(cost_entry);
+            group.sum_writes.merge(&sum_writes.borrow());
             group.gh_entries.push(gh_entry);
             if let Some(je) = jac_entry { group.jac_entries.push(je); }
         } else {
@@ -9162,6 +9194,7 @@ pub fn generate_root_methods(
                 self_block: None,
                 resolve_stmts: Vec::new(),
                 cost_entries: Vec::new(), ct_entries: Vec::new(),
+                sum_writes: SumWrites::default(),
                 gh_entries: Vec::new(),
                 jac_entries: Vec::new(),
                 nested_cost_loops: Vec::new(), nested_ct_loops: Vec::new(),
@@ -9172,6 +9205,7 @@ pub fn generate_root_methods(
             });
             if jacobian { group.nested_ct_loops.push(ct_wrap(&nested_cost)); }
             group.nested_cost_loops.push(nested_cost);
+            group.sum_writes.merge(&sum_writes.borrow());
             group.nested_gh_loops.push(nested_gh);
             group.nested_colls.push(frines_ident.clone());
             if let Some(nj) = nested_jac { group.nested_jac_loops.push(nj); }
@@ -9254,7 +9288,7 @@ pub fn generate_root_methods(
     // could sweep an entity it was never given a place for.
     let mut merged_cost: Vec<TokenStream2> = Vec::new();
     let mut merged_ct: Vec<TokenStream2> = Vec::new();
-    let mut merged_gh: Vec<TokenStream2> = Vec::new();
+    let mut merged_gh: Vec<(TokenStream2, SumWrites)> = Vec::new();
     let mut merged_jac: Vec<TokenStream2> = Vec::new();
     let mut merged_sbi: Vec<TokenStream2> = Vec::new();
     for group in collection_groups.values() {
@@ -9366,13 +9400,14 @@ pub fn generate_root_methods(
         // and the root as `self` directly (renamed at entry creation) --
         // no alias bindings.
         let __it = sweep_iter_for(prefix, false);
-        merged_gh.push(wrap_in_prefix_sweep(prefix, false, quote! {
+        let sweep = wrap_in_prefix_sweep(prefix, false, quote! {
             for __item in #ctn.#coll.#__it {
                 #(#resolve_stmts)*
                 #(#gh_entries)*
                 #(#nested_gh)*
             }
-        }));
+        });
+        merged_gh.push((sweep, group.sum_writes.clone()));
 
         // Merged Jacobian loop (only if Jacobian entries/nested exist)
         if !jac_entries.is_empty() || !nested_jac.is_empty() {
@@ -9499,9 +9534,8 @@ pub fn generate_root_methods(
             });
         }
         let gh_accessor = accessor_read;
-        merged_gh.push(wrap_ranged(gh_accessor, quote! {
-            #(#gh_entries)*
-        }));
+        let sweep = wrap_ranged(gh_accessor, quote! { #(#gh_entries)* });
+        merged_gh.push((sweep, group.sum_writes.clone()));
 
         if !jac_entries.is_empty() {
             merged_jac.push(wrap(accessor_read, quote! {
@@ -9570,11 +9604,12 @@ pub fn generate_root_methods(
         // Entries carry their own ref rereads at the top; root reads go
         // through `self` (renamed at entry creation).
         let __it = sweep_iter_for(prefix, false);
-        grad_hessian_loops.push(wrap_in_prefix_sweep(prefix, false, quote! {
+        let sweep = wrap_in_prefix_sweep(prefix, false, quote! {
             for __frine in #ctn.#rc_ident.#__it {
                 #(#gh_entries)*
             }
-        }));
+        });
+        grad_hessian_loops.push((sweep, group.sum_writes.clone()));
 
         if !jac_entries.is_empty() {
             jacobian_loops.push(wrap_in_prefix(prefix, false, quote! {
@@ -9729,12 +9764,13 @@ pub fn generate_root_methods(
             quote! {}
         };
         let __it = sweep_iter_for(prefix, false);
-        grad_hessian_loops.push(wrap_in_prefix_sweep(prefix, false, quote! {
+        let sweep = wrap_in_prefix_sweep(prefix, false, quote! {
             for __frine in #ctn.#rc_ident.#__it {
                 #idx_prelude
                 #(#gh_entries)*
             }
-        }));
+        });
+        grad_hessian_loops.push((sweep, group.sum_writes.clone()));
 
         if !jac_entries.is_empty() {
             jacobian_loops.push(wrap_in_prefix(prefix, false, quote! {
@@ -9770,8 +9806,8 @@ pub fn generate_root_methods(
     let mut ordered_ct = merged_ct; ordered_ct.append(&mut ct_loops);
     let ct_loops = ordered_ct;
     let cost_loops = ordered_cost;
-    let mut ordered_gh = merged_gh; ordered_gh.append(&mut grad_hessian_loops);
-    let grad_hessian_loops = ordered_gh;
+    merged_gh.append(&mut grad_hessian_loops);
+    let grad_hessian_loops = merged_gh;
     let walk_containers = {
         let mut v = merged_containers; v.append(&mut loop_containers); v
     };
@@ -9783,19 +9819,16 @@ pub fn generate_root_methods(
     // below), so one cut means the same thing to the cost sweep and the
     // assembly sweep. An empty table is the whole model, which is what
     // every caller passes until a cut exists to fill it.
-    let with_range = |loops: Vec<TokenStream2>| -> Vec<TokenStream2> {
-        loops.into_iter().enumerate().map(|(k, w)| {
-            let c = walk_containers.get(k).copied().unwrap_or(0);
-            quote! {
+    let with_range = |k: usize, w: &TokenStream2| {
+        let c = walk_containers.get(k).copied().unwrap_or(0);
+        quote! {
             {
                 let __r = arael::store::walk_range(__ranges, #c);
                 let _ = &__r;
                 #w
             }
-        }}).collect()
+        }
     };
-    let cost_loops = with_range(cost_loops);
-    let grad_hessian_loops = with_range(grad_hessian_loops);
     let mut ordered_jac = merged_jac; ordered_jac.append(&mut jacobian_loops);
     let jacobian_loops = ordered_jac;
     let mut ordered_sbi = merged_sbi; ordered_sbi.append(&mut set_block_indices_loops);
@@ -9875,7 +9908,8 @@ pub fn generate_root_methods(
     // way: one list per instantiation.
     let mut gh_calls_m: Vec<TokenStream2> = Vec::new();
     let mut gh_calls_split_m: Vec<TokenStream2> = Vec::new();
-    for (i, sweep) in grad_hessian_loops.iter().enumerate() {
+    for (i, (body, writes)) in grad_hessian_loops.iter().enumerate() {
+        let sweep = with_range(i, body);
         let name = syn::Ident::new(
             &format!("__compute_sweep{i}"), proc_macro2::Span::call_site());
         // `SPLIT` says whether the store holds part of its container (a
@@ -9884,7 +9918,7 @@ pub fn generate_root_methods(
         // a single body with both paths in it costs the short residuals a
         // few percent of the sweep however the flag reaches the write,
         // and the whole-store copy must not pay for the map at all.
-        let (open_sums, close_sums) = block_sums.borrow().around(sweep, precision, &wide_type);
+        let (open_sums, close_sums) = block_sums.borrow().around(writes, precision, &wide_type);
         gh_sweep_methods.push(quote! {
             #[inline(never)]
             #[allow(unused_variables)]
@@ -9929,7 +9963,8 @@ pub fn generate_root_methods(
     // they take a shared borrow and rebind the reborrow the bodies use.
     let mut cost_sweep_methods: Vec<TokenStream2> = Vec::new();
     let mut cost_sweep_calls_m: Vec<TokenStream2> = Vec::new();
-    for (i, sweep) in cost_loops.iter().enumerate() {
+    for (i, body) in cost_loops.iter().enumerate() {
+        let sweep = with_range(i, body);
         let name = syn::Ident::new(
             &format!("__cost_sweep{i}"), proc_macro2::Span::call_site());
         cost_sweep_methods.push(quote! {
@@ -12865,10 +12900,27 @@ mod wide_scope_tests {
         let (narrow, wide) = (sums.of(&arr, &place, false), sums.of(&arr, &place, true));
         assert_ne!(narrow, wide);
         assert_eq!(narrow, sums.of(&arr, &place, false));
-        let open = |sum: &syn::Ident, precision| sums.around(&quote! { { #sum.at(); } }, precision, &syn::parse_quote!(arael::df32)).0.to_string();
-        assert_eq!(open(&narrow, "f32"), quote! { let mut __sum0 = __store.cams.sum::<f32, 64usize>(); }.to_string());
-        assert_eq!(open(&narrow, "f64"), quote! { let mut __sum0 = __store.cams.sum::<f64, 0usize>(); }.to_string());
-        assert_eq!(open(&wide, "f32"), quote! { let mut __sum1 = __store.cams.sum::<arael::df32, 0usize>(); }.to_string());
+        let open = |sum, precision| {
+            let mut writes = SumWrites::default();
+            writes.include(sum, 1, None);
+            sums.around(&writes, precision, &syn::parse_quote!(arael::df32)).0.to_string()
+        };
+        assert_eq!(open(narrow, "f32"), quote! { let mut __sum0 = __store.cams.sum::<f32, 64usize>(); __sum0.positions(1u64); }.to_string());
+        assert_eq!(open(narrow, "f64"), quote! { let mut __sum0 = __store.cams.sum::<f64, 0usize>(); __sum0.positions(1u64); }.to_string());
+        assert_eq!(open(wide, "f32"), quote! { let mut __sum1 = __store.cams.sum::<arael::df32, 0usize>(); __sum1.positions(1u64); }.to_string());
+    }
+
+    #[test]
+    fn a_sweep_covers_both_sides_of_every_write() {
+        let mut a = SumWrites::default();
+        a.include(3, SumWrites::mask(&[0, 3]), Some(SumWrites::mask(&[2])));
+        a.include(1, SumWrites::mask(&[1, 63]), None);
+        let mut b = SumWrites::default();
+        b.include(3, SumWrites::mask(&[1]), Some(SumWrites::mask(&[0, 2])));
+        a.merge(&b);
+        assert_eq!(a.0[&3], (0b1011, Some(0b101)));
+        assert_eq!(a.0[&1], (2 | (1 << 63), None));
+        assert_eq!(SumWrites::mask(&[0, 64]), u64::MAX);
     }
 
     #[test]

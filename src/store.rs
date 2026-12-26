@@ -3693,6 +3693,7 @@ pub struct SelfSum<const N: usize, T: crate::utils::Float, S, P: GradPolicy<T>, 
     slot: usize,
     /// The rows summed, counted where `ROWS` limits them.
     rows: usize,
+    side: SumSide,
     /// Entry `(i, j)` of the triangle, `i <= j`.
     hessian: [[S; N]; N],
     /// The gradient, under a policy that keeps it in the root's scalar.
@@ -3707,7 +3708,66 @@ pub struct SelfSum<const N: usize, T: crate::utils::Float, S, P: GradPolicy<T>, 
 pub struct CrossSum<const NA: usize, const NB: usize, S, const ROWS: usize> {
     slot: usize,
     rows: usize,
+    a: SumSide,
+    b: SumSide,
     hessian: [[S; NB]; NA],
+}
+
+// Below an 8 by 8 tile the straight-line writes and bulk clear cost
+// less than walking position masks. A full row needs no index remap.
+const SMALL_SUM: usize = 8 * 8;
+
+// For a masked row each selected position also needs a rank in the
+// partial list. Only pay for that when very few products survive.
+const MASKED_SAVING: usize = 32;
+
+/// One bit per parameter position. An axis wider than a word keeps the
+/// dense kernel. All self sums admitted by the macro fit in one word.
+struct SumSide {
+    /// Positions worth filtering to, or all ones for the dense kernel.
+    live: u64,
+    /// Union of the positions written by any row in this sweep.
+    used: u64,
+}
+
+impl SumSide {
+    fn full<const N: usize>() -> u64 {
+        if N >= 64 { u64::MAX } else { (1u64 << N) - 1 }
+    }
+
+    fn new<const N: usize>() -> Self { Self { live: u64::MAX, used: Self::full::<N>() } }
+
+    #[inline]
+    fn set<const N: usize>(&mut self, live: &[u8]) {
+        // Keep the vectorizable loop when most positions are live.
+        self.live = if live.len() * 2 > N {
+            u64::MAX
+        } else {
+            live.iter().fold(0, |m, &i| m | (1 << i))
+        };
+    }
+
+    #[inline(always)]
+    fn mask<const N: usize, const K: usize>(at: &[usize; K]) -> u64 {
+        if K == 0 { return 0; }
+        if N > 64 || K == N { return Self::full::<N>(); }
+        at.iter().fold(0, |m, &i| m | (1 << i))
+    }
+
+    /// Index in a row's sorted partials, given the original position.
+    #[inline(always)]
+    fn partial<const N: usize, const K: usize>(mask: u64, i: usize) -> usize {
+        if K == N { i } else { (mask & ((1u64 << i) - 1)).count_ones() as usize }
+    }
+}
+
+#[inline(always)]
+fn positions(mut mask: u64, mut visit: impl FnMut(usize)) {
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        visit(i);
+    }
 }
 
 /// No slot.
@@ -3715,12 +3775,18 @@ const NO_BLOCK: usize = usize::MAX;
 
 /// An array of self blocks a [`SelfSum`] is added to.
 pub trait SelfBlocks<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> {
+    /// Live positions for a variable block.
+    fn sum_live(&self, _split: bool, _slot: usize) -> Option<&[u8]> { None }
+
     /// Add `sum` into its block.
     fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &SelfSum<N, T, S, P, ROWS>);
 }
 
 /// An array of cross blocks a [`CrossSum`] is added to.
 pub trait CrossBlocks<const NA: usize, const NB: usize, T: crate::utils::Float> {
+    /// Live positions on each side of a variable block.
+    fn sum_live(&self, _split: bool, _slot: usize) -> Option<(&[u8], &[u8])> { None }
+
     /// Add `sum` into its block.
     fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &CrossSum<NA, NB, S, ROWS>);
 }
@@ -3737,6 +3803,7 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
         SelfSum {
             slot: NO_BLOCK,
             rows: 0,
+            side: SumSide::new::<N>(),
             hessian: [[S::zero(); N]; N],
             grad: [S::zero(); N],
             apart: [<P::Acc as num::Zero>::zero(); N],
@@ -3749,8 +3816,7 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
     #[inline(always)]
     pub fn at(&mut self, blocks: &mut impl SelfBlocks<N, T, P>, split: bool, slot: usize) -> &mut Self {
         if slot != self.slot || (ROWS != 0 && self.rows == ROWS) {
-            self.flush(blocks, split);
-            self.slot = slot;
+            self.switch(blocks, split, slot);
         }
         if ROWS != 0 {
             self.rows += 1;
@@ -3758,13 +3824,51 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
         self
     }
 
-    /// Add the sums into their block and start again from zero.
-    #[inline(never)]
+    /// The positions any row of the sweep can touch, set before the first write.
+    pub fn positions(&mut self, mask: u64) {
+        debug_assert_eq!(mask & !SumSide::full::<N>(), 0);
+        self.side.used = mask;
+    }
+
+    /// Add the sums into their block and end the run.
+    #[inline]
     pub fn flush(&mut self, blocks: &mut impl SelfBlocks<N, T, P>, split: bool) {
+        self.switch(blocks, split, NO_BLOCK);
+    }
+
+    #[inline(never)]
+    fn switch(&mut self, blocks: &mut impl SelfBlocks<N, T, P>, split: bool, slot: usize) {
         if self.slot != NO_BLOCK {
             blocks.add_sum(split, self);
-            *self = Self::new();
         }
+        if slot != NO_BLOCK {
+            // A single possible entry cannot shrink further. The store
+            // already discards it if that parameter is fixed.
+            let single = self.side.used.is_power_of_two();
+            if slot != self.slot && N <= 64 && N * N >= SMALL_SUM && !single
+                && let Some(live) = blocks.sum_live(split, slot)
+            {
+                self.side.set::<N>(live);
+            }
+            // Clear for the incoming slot, including positions that were
+            // fixed in the previous one. There is no final reset.
+            let used = self.side.used & self.side.live;
+            if N <= 64 && N * N > SMALL_SUM && (single || used.count_ones() as usize <= N / 2) {
+                positions(used, |i| {
+                    self.grad[i] = S::zero();
+                    if P::APART { self.apart[i] = <P::Acc as num::Zero>::zero(); }
+                    if P::KAHAN { self.carry[i] = <P::Acc as num::Zero>::zero(); }
+                    positions(used & (u64::MAX << i), |j| self.hessian[i][j] = S::zero());
+                });
+            } else {
+                self.hessian.fill([S::zero(); N]);
+                self.grad.fill(S::zero());
+                if P::APART { self.apart.fill(<P::Acc as num::Zero>::zero()); }
+                if P::KAHAN { self.carry.fill(<P::Acc as num::Zero>::zero()); }
+            }
+        }
+        self.slot = slot;
+        self.rows = 0;
     }
 
     /// Add one residual: `2 r dr` to the gradient, `2 dr dr^T` to the
@@ -3798,6 +3902,15 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
     fn add<const K: usize>(&mut self, scale: T, r: T, dr: &[T; K], at: &[usize; K]) {
         debug_assert!(at.windows(2).all(|w| w[0] < w[1]) && at.last().is_none_or(|&l| l < N),
             "positions must ascend and lie below the entity's parameter count");
+        if N <= 64 && K * K >= SMALL_SUM && self.side.live != u64::MAX {
+            let mask = SumSide::mask::<N, K>(at);
+            let live = self.side.live & mask;
+            if live == 0 { return; }
+            if live != mask && (K == N || (live.count_ones() as usize).pow(2) * MASKED_SAVING <= K * K) {
+                self.filtered(scale, r, dr, mask, live);
+                return;
+            }
+        }
         if P::APART {
             for i in 0..K {
                 let x = gradient_term::<T, P>(scale, r, dr[i]);
@@ -3816,11 +3929,38 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
                 self.grad[at[i]] += sr * d[i];
             }
             let sd = scale * d[i];
-            let row = &mut self.hessian[at[i]];
-            for j in i..K {
-                row[at[j]] += sd * d[j];
+            if K == N {
+                for (cell, &dj) in self.hessian[i][i..].iter_mut().zip(&d[i..]) {
+                    *cell += sd * dj;
+                }
+            } else {
+                let row = &mut self.hessian[at[i]];
+                for j in i..K {
+                    row[at[j]] += sd * d[j];
+                }
             }
         }
+    }
+
+    #[inline(never)]
+    fn filtered<const K: usize>(&mut self, scale: T, r: T, dr: &[T; K], mask: u64, live: u64) {
+        let get = |i| dr[SumSide::partial::<N, K>(mask, i)];
+        let sr = S::widen(scale) * S::widen(r);
+        positions(live, |i| {
+            let d = get(i);
+            if P::APART {
+                let x = gradient_term::<T, P>(scale, r, d);
+                if P::KAHAN {
+                    crate::utils::kahan_add(&mut self.apart[i], &mut self.carry[i], x);
+                } else {
+                    self.apart[i] += x;
+                }
+            } else {
+                self.grad[i] += sr * S::widen(d);
+            }
+            let sd = S::widen(scale) * S::widen(d);
+            positions(live & (u64::MAX << i), |j| self.hessian[i][j] += sd * S::widen(get(j)));
+        });
     }
 
     /// Add entry `i` of the gradient into entry `ci` of a block's stash:
@@ -3842,7 +3982,11 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
 
 impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> CrossSum<NA, NB, S, ROWS> {
     fn new() -> Self {
-        CrossSum { slot: NO_BLOCK, rows: 0, hessian: [[S::zero(); NB]; NA] }
+        CrossSum {
+            slot: NO_BLOCK, rows: 0,
+            a: SumSide::new::<NA>(), b: SumSide::new::<NB>(),
+            hessian: [[S::zero(); NB]; NA],
+        }
     }
 
     /// The sums of the block at the marker's global `slot`, for one more
@@ -3851,8 +3995,7 @@ impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> C
     pub fn at<T: crate::utils::Float>(&mut self, blocks: &mut impl CrossBlocks<NA, NB, T>, split: bool, slot: usize) -> &mut Self
     where S: crate::utils::Wide<T> {
         if slot != self.slot || (ROWS != 0 && self.rows == ROWS) {
-            self.flush(blocks, split);
-            self.slot = slot;
+            self.switch(blocks, split, slot);
         }
         if ROWS != 0 {
             self.rows += 1;
@@ -3860,14 +4003,47 @@ impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> C
         self
     }
 
-    /// Add the sums into their block and start again from zero.
-    #[inline(never)]
+    /// Per-side positions any row of the sweep can touch.
+    pub fn positions(&mut self, a: u64, b: u64) {
+        debug_assert_eq!(a & !SumSide::full::<NA>(), 0);
+        debug_assert_eq!(b & !SumSide::full::<NB>(), 0);
+        self.a.used = a;
+        self.b.used = b;
+    }
+
+    /// Add the sums into their block and end the run.
+    #[inline]
     pub fn flush<T: crate::utils::Float>(&mut self, blocks: &mut impl CrossBlocks<NA, NB, T>, split: bool)
+    where S: crate::utils::Wide<T> {
+        self.switch(blocks, split, NO_BLOCK);
+    }
+
+    #[inline(never)]
+    fn switch<T: crate::utils::Float>(&mut self, blocks: &mut impl CrossBlocks<NA, NB, T>, split: bool, slot: usize)
     where S: crate::utils::Wide<T> {
         if self.slot != NO_BLOCK {
             blocks.add_sum(split, self);
-            *self = Self::new();
         }
+        if slot != NO_BLOCK {
+            let single = self.a.used.is_power_of_two() && self.b.used.is_power_of_two();
+            if slot != self.slot && NA <= 64 && NB <= 64 && NA * NB >= SMALL_SUM && !single
+                && let Some((a, b)) = blocks.sum_live(split, slot)
+            {
+                self.a.set::<NA>(a);
+                self.b.set::<NB>(b);
+            }
+            let a = self.a.used & self.a.live;
+            let b = self.b.used & self.b.live;
+            if NA <= 64 && NB <= 64 && NA * NB > SMALL_SUM
+                && (single || a.count_ones() as usize * b.count_ones() as usize <= NA * NB / 4)
+            {
+                positions(a, |i| positions(b, |j| self.hessian[i][j] = S::zero()));
+            } else {
+                self.hessian.fill([S::zero(); NB]);
+            }
+        }
+        self.slot = slot;
+        self.rows = 0;
     }
 
     /// Add one residual's cross pairs `2 dr_a dr_b^T`.
@@ -3908,15 +4084,45 @@ impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> C
     fn add<T: crate::utils::Float, const KA: usize, const KB: usize>(
         &mut self, scale: T, dr_a: &[T; KA], at_a: &[usize; KA], dr_b: &[T; KB], at_b: &[usize; KB],
     ) where S: crate::utils::Wide<T> {
+        debug_assert!(at_a.windows(2).all(|w| w[0] < w[1]) && at_a.last().is_none_or(|&l| l < NA));
+        debug_assert!(at_b.windows(2).all(|w| w[0] < w[1]) && at_b.last().is_none_or(|&l| l < NB));
         let scale = S::widen(scale);
+        if NA <= 64 && NB <= 64 && KA * KB >= SMALL_SUM && (self.a.live & self.b.live) != u64::MAX {
+            let ma = SumSide::mask::<NA, KA>(at_a);
+            let mb = SumSide::mask::<NB, KB>(at_b);
+            let (a, b) = (self.a.live & ma, self.b.live & mb);
+            if a == 0 || b == 0 { return; }
+            if (a != ma || b != mb) && ((KA == NA && KB == NB)
+                || a.count_ones() as usize * b.count_ones() as usize * MASKED_SAVING <= KA * KB)
+            {
+                self.filtered(scale, dr_a, dr_b, ma, mb, a, b);
+                return;
+            }
+        }
         let b: [S; KB] = std::array::from_fn(|j| S::widen(dr_b[j]));
         for i in 0..KA {
             let sa = scale * S::widen(dr_a[i]);
-            let row = &mut self.hessian[at_a[i]];
-            for j in 0..KB {
-                row[at_b[j]] += sa * b[j];
+            let row = &mut self.hessian[if KA == NA { i } else { at_a[i] }];
+            if KB == NB {
+                for (cell, &bj) in row.iter_mut().zip(&b) { *cell += sa * bj; }
+            } else {
+                for j in 0..KB { row[at_b[j]] += sa * b[j]; }
             }
         }
+    }
+
+    #[inline(never)]
+    fn filtered<T: crate::utils::Float, const KA: usize, const KB: usize>(
+        &mut self, scale: S, da: &[T; KA], db: &[T; KB], ma: u64, mb: u64, a: u64, b: u64,
+    ) where S: crate::utils::Wide<T> {
+        positions(a, |i| {
+            let p = SumSide::partial::<NA, KA>(ma, i);
+            let sd = scale * S::widen(da[p]);
+            positions(b, |j| {
+                let q = SumSide::partial::<NB, KB>(mb, j);
+                self.hessian[i][j] += sd * S::widen(db[q]);
+            });
+        });
     }
 }
 
@@ -3947,11 +4153,32 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
 }
 
 impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> SelfBlocks<N, T, P> for VarSelfBlockArray<N, T, P> {
+    fn sum_live(&self, split: bool, slot: usize) -> Option<&[u8]> {
+        let m = &self.meta[self.slab_of(split, slot)];
+        Some(&m.live[..m.w as usize])
+    }
+
     fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &SelfSum<N, T, S, P, ROWS>) {
         let m = self.meta[self.slab_of(split, sum.slot)];
         let (w, off, goff) = (m.w as usize, m.off as usize, m.goff as usize);
         let (h, g) = self.data[off..off + m.len()].split_at_mut(m.tri());
         let stash = if P::APART { &mut self.grad[goff..goff + if P::KAHAN { 2 * w } else { w }] } else { &mut [][..] };
+        // A sparse row may touch only a few of the live positions.
+        // Use the store's map when walking that subset is cheaper.
+        if N <= 64 && N * N > SMALL_SUM && w > 2 && (sum.side.used.count_ones() as usize) * 2 < w {
+            positions(sum.side.used, |i| {
+                let ci = m.pos[i];
+                if ci == VAR_NO_POS { return; }
+                sum.add_grad(i, g, stash, w, ci as usize);
+                positions(sum.side.used & (u64::MAX << i), |j| {
+                    let cj = m.pos[j];
+                    if cj != VAR_NO_POS {
+                        h[tri_idx(w, ci as usize, cj as usize)] += sum.hessian[i][j].narrow();
+                    }
+                });
+            });
+            return;
+        }
         let live = &m.live[..w];
         for (ci, &i) in live.iter().enumerate() {
             sum.add_grad(i as usize, g, stash, w, ci);
@@ -3986,9 +4213,29 @@ impl<const NA: usize, const NB: usize, T: crate::utils::Float> VarCrossBlockArra
 }
 
 impl<const NA: usize, const NB: usize, T: crate::utils::Float> CrossBlocks<NA, NB, T> for VarCrossBlockArray<NA, NB, T> {
+    fn sum_live(&self, split: bool, slot: usize) -> Option<(&[u8], &[u8])> {
+        let m = &self.meta[if split { slot - self.base as usize } else { slot }];
+        Some((&m.live_a[..m.wa as usize], &m.live_b[..m.wb as usize]))
+    }
+
     fn add_sum<S: crate::utils::Wide<T>, const ROWS: usize>(&mut self, split: bool, sum: &CrossSum<NA, NB, S, ROWS>) {
         let block = self.block_mut(split, sum.slot);
         let wb = block.live_b.len();
+        if NA <= 64 && NB <= 64 && NA * NB > SMALL_SUM && block.values.len() > 4
+            && (sum.a.used.count_ones() * sum.b.used.count_ones()) as usize * 4 < block.values.len()
+        {
+            positions(sum.a.used, |i| {
+                let row = block.rows[i];
+                if row == VAR_NO_ROW { return; }
+                positions(sum.b.used, |j| {
+                    let col = block.cols[j];
+                    if col != VAR_NO_COL {
+                        block.values[row as usize + col as usize] += sum.hessian[i][j].narrow();
+                    }
+                });
+            });
+            return;
+        }
         for (ca, &i) in block.live_a.iter().enumerate() {
             for (cb, &j) in block.live_b.iter().enumerate() {
                 block.values[ca * wb + cb] += sum.hessian[i as usize][j as usize].narrow();
@@ -5326,6 +5573,137 @@ mod tests {
         // The whole-model bytes count an entity once over several slabs.
         let twice = VarSelfBlockArray::<5, f64>::whole_value_bytes([&var, &var].into_iter());
         assert_eq!(twice, var.value_bytes());
+    }
+
+    // Inspect the local sum for a full row, before flush drops the fixed
+    // positions. Small masked writes use the straight-line kernel.
+    #[test]
+    fn variable_self_sum_only_updates_live_entries() {
+        const X: u32 = u32::MAX;
+        let mut blocks = VarSelfBlockArray::<8, f32>::new();
+        blocks.push(0, &[X, 0, X, 1, X, X, X, X]);
+        blocks.push(1, &[X; 8]);
+        blocks.push(2, &[X, X, 2, X, X, X, X, X]);
+        blocks.finish();
+        let mut sum = blocks.sum::<f64, 0>();
+        sum.at(&mut blocks, false, 0).add_residual(1., &[9., 2., 9., 3., 9., 9., 9., 9.]);
+        assert_eq!(sum.grad.iter().sum::<f64>(), 10.);
+        assert_eq!(sum.hessian.iter().flatten().sum::<f64>(), 38.);
+        // Position 2 is fixed here, but becomes live at slot 2.
+        sum.at(&mut blocks, false, 0).add_residual_at(2., &[f32::NAN, 4.], &[2, 3]);
+        assert_eq!(sum.grad[3], 22.);
+        assert_eq!(sum.hessian[3][3], 50.);
+        sum.at(&mut blocks, false, 1).add_residual(1., &[9.; 8]);
+        assert_eq!(sum.hessian.iter().flatten().sum::<f64>(), 0.);
+        sum.at(&mut blocks, false, 2).add_residual(2., &[1.; 8]);
+        sum.flush(&mut blocks, false);
+        assert_eq!(blocks.values(0), &[8., 12., 50., 4., 22.]);
+        assert_eq!(blocks.values(2), &[2., 4.]);
+    }
+
+    #[test]
+    fn variable_cross_sum_only_updates_live_entries() {
+        const X: u32 = u32::MAX;
+        let mut blocks = VarCrossBlockArray::<4, 16, f32>::new();
+        blocks.set_base(7);
+        let mut b = [X; 16];
+        (b[2], b[4]) = (1, 2);
+        blocks.push(&[X, 0, X, X], &b);
+        blocks.push(&[0, 1, 2, 3], &[X; 16]);
+        blocks.push(&[0, 1, 2, 3], &std::array::from_fn(|i| i as u32 + 4));
+        blocks.finish();
+        let mut sum = blocks.sum::<f64, 0>();
+        let mut d = [9.; 16];
+        (d[2], d[4]) = (3., 4.);
+        sum.at(&mut blocks, true, 7).add_residual_cross(&[9., 2., 9., 9.], &d);
+        assert_eq!(sum.hessian.iter().flatten().sum::<f64>(), 28.);
+        sum.at(&mut blocks, true, 7).add_residual_cross_with_loss_at(
+            0.5, &[2., f32::NAN], &[1, 2], &[f32::NAN, 1.], &[0, 4]);
+        assert_eq!(sum.hessian[1][4], 18.);
+        sum.at(&mut blocks, true, 8).add_residual_cross(&[9.; 4], &[9.; 16]);
+        assert_eq!(sum.hessian.iter().flatten().sum::<f64>(), 0.);
+        sum.at(&mut blocks, true, 9).add_residual_cross(&[1.; 4], &[2.; 16]);
+        sum.flush(&mut blocks, true);
+        assert_eq!(blocks.values(0), &[12., 18.]);
+        assert_eq!(blocks.values(2), &[4.; 64]);
+    }
+
+    #[test]
+    fn cross_sum_with_one_dense_axis_clears_only_declared_positions() {
+        let mut blocks = VarCrossBlockArray::<16, 16, f32>::new();
+        let mut a = [u32::MAX; 16];
+        a[15] = 0;
+        blocks.push(&a, &std::array::from_fn(|i| i as u32 + 1));
+        blocks.finish();
+        // A sum with no explicit masks defaults to the full declared rectangle.
+        let mut sum = blocks.sum::<f32, 64>();
+        for _ in 0..65 {
+            sum.at(&mut blocks, false, 0).add_residual_cross(&[1.; 16], &[3.; 16]);
+        }
+        sum.flush(&mut blocks, false);
+        assert_eq!(blocks.values(0), &[390.; 16]);
+    }
+
+    #[test]
+    fn cross_sums_keep_the_last_position_at_and_beyond_the_mask_width() {
+        fn check<const N: usize>() {
+            let mut blocks = VarCrossBlockArray::<N, 2, f32>::new();
+            let mut a = [u32::MAX; N];
+            a[N - 1] = 0;
+            blocks.push(&a, &[u32::MAX, 1]);
+            blocks.finish();
+            let mut sum = blocks.sum::<f32, 64>();
+            sum.positions(SumSide::full::<N>(), 3);
+            for _ in 0..65 {
+                sum.at(&mut blocks, false, 0).add_residual_cross(&[2.; N], &[3., 4.]);
+            }
+            sum.flush(&mut blocks, false);
+            assert_eq!(blocks.values(0), &[1040.]);
+        }
+        check::<64>();
+        check::<65>();
+    }
+
+    #[test]
+    fn masked_sums_use_the_intersection_and_reset_for_each_slot() {
+        const X: u32 = u32::MAX;
+        let mut a = [X; 16];
+        let mut b = [X; 16];
+        (a[1], a[14]) = (0, 1);
+        (b[3], b[13]) = (2, 3);
+        let mut own = VarSelfBlockArray::<16, f32, GradWideKahan>::new();
+        own.map_resize(5);
+        own.push_at(4, 4, &a);
+        own.push_at(2, 2, &b);
+        own.finish();
+        let mut cross = VarCrossBlockArray::<16, 16, f32>::new();
+        cross.push(&a, &b);
+        cross.push(&b, &a);
+        cross.finish();
+        let mut s = own.sum::<f32, 64>();
+        let mut c = cross.sum::<f32, 64>();
+        let at = [0, 1, 3, 4, 5, 6, 7, 9, 10, 11, 13, 14];
+        let d = [99., 1., 3., 99., 99., 99., 99., 99., 99., 99., 4., 2.];
+        for _ in 0..65 {
+            s.at(&mut own, true, 4).add_residual_with_loss_at(0.5, 1., &d, &at);
+            c.at(&mut cross, false, 0).add_residual_cross_with_loss_at(0.5, &d, &at, &d, &at);
+        }
+        // Only the 65th contribution is still in the local sums.
+        assert_eq!(s.hessian.iter().flatten().sum::<f32>(), 7.);
+        assert_eq!(c.hessian.iter().flatten().sum::<f32>(), 21.);
+        s.at(&mut own, true, 2).add_residual_at(1., &[2., 1.], &[3, 13]);
+        c.at(&mut cross, false, 1).add_residual_cross_at(&[2.], &[3], &[3.], &[14]);
+        s.at(&mut own, true, 4).add_residual_at(1., &[1.], &[14]);
+        c.at(&mut cross, false, 0).add_residual_cross_at(&[1.], &[1], &[1.], &[13]);
+        s.flush(&mut own, true);
+        c.flush(&mut cross, false);
+        assert_eq!(&own.values(0)[..3], &[65., 130., 262.]);
+        assert_eq!(&own.values(1)[..3], &[8., 4., 2.]);
+        let mut grad = [0.0f32; 4];
+        own.scatter_grad(&mut grad);
+        assert_eq!(grad, [65., 132., 4., 2.]);
+        assert_eq!(cross.values(0), &[195., 262., 390., 520.]);
+        assert_eq!(cross.values(1), &[0., 12., 0., 0.]);
     }
 
     /// Two products that differ by one round to the same f32. The first

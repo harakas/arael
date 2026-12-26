@@ -326,27 +326,18 @@ struct PosePair {
 
 ### Blocks stored at their live size
 
-A `CrossBlock<A, B>` stores the full `NA x NB` tile of its two
-entities whatever parameters are held, and the assembly zeroes,
-writes and scatters all of it. `VarCrossBlock<A, B>` stores the
-rectangle of the two entities' live parameters instead, so a held
-parameter costs the assembly nothing: a write over every parameter
-walks the block's live ones, and a write over a subset maps each to
-its place. A `CrossBlock` write is at constant offsets instead, so
-pick the variable-width block where parameters are commonly held and
-keep `CrossBlock` where every parameter is usually live. The
-declaration is otherwise
-the same: on the constraint struct or on a containing parent
-(`parent.<field>`, below), with `#[arael(cross = (a, b))]`, aliased,
-at either precision.
+`VarCrossBlock<A, B>` stores only the rectangle of parameters free to
+change in this solve. For example, if two entities have 16 parameters
+each and only one is free on each side, the stored rectangle has one
+entry. `CrossBlock<A, B>` stores all 256 entries at fixed offsets.
+Use the variable block where parameters are commonly held and keep
+`CrossBlock` where most parameters are usually free. Both support the
+same declarations on a constraint or its parent (`parent.<field>`,
+below), including `#[arael(cross = (a, b))]`, aliases and either precision.
 
-`VarSelfBlock<T>` is the same for an entity's own block: the
-triangle and the gradient stash over its live parameters, the plain
-write walking them, the subset write mapping. It pays where the
-entity's parameters are commonly held and many residuals write the
-block, a camera seen from thousands of observations with its
-principal point held; an entity whose parameters are usually all
-live keeps `SelfBlock`.
+`VarSelfBlock<T>` stores an entity's own Hessian triangle and gradient
+over its free parameters. It suits a camera with fixed intrinsics seen
+in many observations. Use `SelfBlock` where most parameters are free.
 
 ```rust,ignore
 // The camera's intrinsics are mostly held: store the live ones.
@@ -885,6 +876,11 @@ no such block: each residual is added to the stored blocks. In an f32
 model hold the observations in the image, or in whatever collects the
 most of them. A block of more than 4096 entries (64 by 64) is summed in
 the store too.
+
+For [variable blocks](#blocks-stored-at-their-live-size), host assembly
+can skip products involving held parameters. Small rows may still
+compute those products and discard them when writing the sum. The
+temporary arrays on the stack use the declared block dimensions.
 
 The gradient of such a block is summed with it under `grad_plain`.
 `grad_kahan` and `grad_f64` keep their meaning.
