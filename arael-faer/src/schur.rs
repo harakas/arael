@@ -2667,36 +2667,23 @@ struct Columns<'a, I: Index, T> {
 }
 
 impl<I: Index, T: SchurReal> Columns<'_, I, T> {
-    /// Forms the range of `task`: its columns of S and its slice of the
-    /// reduced rhs. `SHORT` sums each tile in runs of
-    /// [`SchurReal::SUM_RUN`] products; without it no product is counted.
-    fn form<const SHORT: bool>(&self, task: &mut ColumnTask<'_, T>) {
-        let &Columns { sym, h_vals, hs, rhs, table, efactors, efactor_at, z, z_at, chunk, timed } = self;
+    /// Accumulates the coupling terms of one chunk. Only the short-sum
+    /// version counts products and keeps subtotals for the chunk's tiles.
+    fn form_chunk<const SHORT: bool>(
+        &self, task: &mut ColumnTask<'_, T>, k0: usize, k1: usize, list_index: Option<usize>,
+    ) {
+        let &Columns { sym, h_vals, table, efactors, efactor_at, z, z_at, .. } = self;
         let (vbase, rbase) = (task.vbase, task.rbase);
-        let (c0, c1) = (task.cols.start, task.cols.end);
         let s_vals: &mut [T] = &mut *task.s_vals;
         let rhs_out: &mut [T] = &mut *task.rhs_out;
         let ColumnScratch { panel, chunks, sums } = &mut *task.scratch;
         let panel: &mut [T] = panel;
-        s_vals.fill(T::ZERO);
-        rhs_out.fill(T::ZERO);
-        let width = if chunk == 0 { c1 - c0 } else { chunk }.max(1);
-        // With several chunks each visits the eliminated blocks that
-        // have an observer in it, by its list, where the lists are
-        // short enough to pay; else a chunk walks them all.
-        let listed = c1 - c0 > width && chunks.prepare(sym, c0..c1, width);
-        // the range's time, without its lists' building
-        let started = timed.then(std::time::Instant::now);
-
-        let mut k0 = c0;
-        while k0 < c1 {
-        let k1 = (k0 + width).min(c1);
         let whole = k0 == 0 && k1 == sym.kept.len();
         // the chunk's list, or every eliminated block, in one loop: a
         // chained iterator over both was about 1% slower on one thread
-        let list: &[u32] = if listed { chunks.of((k0 - c0) / width) } else { &[] };
-        let visits = if listed { list.len() } else { sym.elim_diag.len() };
-        let slot_of = |visit: usize| if listed { list[visit] as usize } else { visit };
+        let list = list_index.map(|i| chunks.of(i));
+        let visits = list.map_or(sym.elim_diag.len(), |slots| slots.len());
+        let slot_of = |visit: usize| list.map_or(visit, |slots| slots[visit] as usize);
         let entries = table.ptr[k0];
         if SHORT {
             sums.start(table.ptr[k1] - entries);
@@ -2812,9 +2799,39 @@ impl<I: Index, T: SchurReal> Columns<'_, I, T> {
         if SHORT {
             sums.finish(s_vals);
         }
-        k0 = k1;
+    }
+
+    /// Forms the range of `task`: its columns of S and its slice of the
+    /// reduced rhs.
+    fn form(&self, task: &mut ColumnTask<'_, T>, short_sums: bool) {
+        let &Columns { sym, h_vals, hs, rhs, chunk, timed, .. } = self;
+        let (c0, c1) = (task.cols.start, task.cols.end);
+        task.s_vals.fill(T::ZERO);
+        task.rhs_out.fill(T::ZERO);
+        let width = if chunk == 0 { c1 - c0 } else { chunk }.max(1);
+        // With several chunks each visits the eliminated blocks that
+        // have an observer in it, by its list, where the lists are
+        // short enough to pay; else a chunk walks them all.
+        let listed = c1 - c0 > width && task.scratch.chunks.prepare(sym, c0..c1, width);
+        // the range's time, without its lists' building
+        let started = timed.then(std::time::Instant::now);
+
+        for (i, k0) in (c0..c1).step_by(width).enumerate() {
+            let k1 = k0 + width.min(c1 - k0);
+            // A tile takes at most one product per observer of its column.
+            // Skip the counters and their clear if no column in this
+            // chunk can fill a run, even if another chunk can.
+            let run_fits = |c: usize| sym.col_obs[c + 1] - sym.col_obs[c] >= T::SUM_RUN as usize;
+            if T::SUM_RUN != 0 && short_sums && (k0..k1).any(run_fits) {
+                self.form_chunk::<true>(task, k0, k1, listed.then_some(i));
+            } else {
+                self.form_chunk::<false>(task, k0, k1, listed.then_some(i));
+            }
         }
 
+        let (vbase, rbase) = (task.vbase, task.rbase);
+        let s_vals = &mut *task.s_vals;
+        let rhs_out = &mut *task.rhs_out;
         // Hkk's tiles and the kept rhs of the range's columns, on top of
         // the accumulated coupling terms. Diagonal tiles are upper-only
         // in H, so only S's upper triangle is touched.
@@ -2993,17 +3010,7 @@ pub fn schur_reduce<I: Index, T: SchurReal>(
         // range reads no clock.
         let timed = tasks.len() > 1;
         let columns = Columns { sym, h_vals, hs, rhs, table, efactors, efactor_at, z, z_at, chunk, timed };
-        let run = |task: &mut ColumnTask<'_, T>| {
-            // A tile takes at most one product for each observer in its
-            // column: without a column of a whole run's there is nothing
-            // to count.
-            let run_fits = |c: usize| sym.col_obs[c + 1] - sym.col_obs[c] >= T::SUM_RUN as usize;
-            if T::SUM_RUN != 0 && short_sums && task.cols.clone().any(run_fits) {
-                columns.form::<true>(task);
-            } else {
-                columns.form::<false>(task);
-            }
-        };
+        let run = |task: &mut ColumnTask<'_, T>| columns.form(task, short_sums);
         if tasks.len() == 1 {
             run(&mut tasks[0]);
         } else {
@@ -4080,6 +4087,44 @@ mod tests {
             schur_reduce(&sym, &h, &rhs, &mut ctx, &mut sym.alloc_s(), &mut [0.0; 12]).unwrap();
             assert!(ctx.workers[0].sums.products.is_empty());
         }
+    }
+
+    /// Only chunks containing a long column need product counters. A
+    /// sparse column can have a long tile table even with few products.
+    #[test]
+    fn short_sums_skip_chunks_where_no_column_can_fill_a_run() {
+        let run = <f32 as SchurReal>::SUM_RUN as usize;
+        let kept = 9;
+        let end = kept + 2 * run + 1;
+        let part: Vec<usize> = (0..=end).collect();
+        let mut cells: Vec<_> = (0..end).map(|k| (k, k)).collect();
+        // Every kept column's table spans row zero through its diagonal.
+        cells.extend((1..kept).map(|k| (0, k)));
+        for e in kept..end {
+            cells.push((0, e));
+            cells.push((4, e));
+            if e - kept < run - 1 {
+                cells.push((8, e));
+            }
+        }
+        let (h, rhs) = build_upper(&part, &cells, 5);
+        let ((h, rhs), _) = rounded(&h, &rhs);
+        let sym = schur_symbolic(h.symbolic(), &(kept..end).collect::<Vec<_>>()).unwrap();
+        let reduce = |chunk| {
+            let mut ctx = SchurContext::new();
+            ctx.set_chunk_columns(chunk);
+            let mut s = sym.alloc_s::<f32>();
+            let mut b = vec![0.0; kept];
+            schur_reduce(&sym, &h, &rhs, &mut ctx, &mut s, &mut b).unwrap();
+            (s.vals().to_vec(), b, ctx.workers[0].sums.tile_of.len())
+        };
+        let (reference, rhs, _) = reduce(0);
+        let (s, b, entries) = reduce(2);
+        assert_eq!(s, reference);
+        assert_eq!(b, rhs);
+        // The largest counted chunk is columns 4 and 5. Columns 6 and
+        // 7 need no counters, nor does the last column with 127 products.
+        assert_eq!(entries, 5 + 6);
     }
 
     /// Every product counted into a tile is in the tile after `finish`,
