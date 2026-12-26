@@ -10628,6 +10628,40 @@ pub fn generate_root_methods(
 
     let ref_issue_walker = generate_ref_issue_walker(&root_name.to_string());
 
+    // The first store owns the one reusable gradient buffer for this
+    // context. Only an f32 root with wide gradients and several stores
+    // needs it. A single store can narrow straight into the output.
+    let clear_grad = quote! { grad.iter_mut().for_each(|g| *g = 0.0); };
+    let gather_grad = quote! { for __store in __stores.iter() { __store.scatter_grad(grad); } };
+    let mut grad_buffer = quote! {};
+    let mut grad_bytes = quote! {};
+    let mut reset_grad = quote! {};
+    let (clear_grad, gather_grad) = if par && precision == "f32" && (grad_f64 || wide_sums) && !store_self_names.is_empty() {
+        let acc = quote! { <#grad_policy as arael::store::GradPolicy<f32>>::Acc };
+        grad_buffer = quote! { __wide_grad: std::vec::Vec<#acc>, };
+        grad_bytes = quote! { __f.bytes += self.__wide_grad.len() * std::mem::size_of::<#acc>(); };
+        reset_grad = quote! { self.__wide_grad.clear(); };
+        let gather = quote! {
+            if __par {
+                let mut __wide = std::mem::take(&mut __stores[0].__wide_grad);
+                __wide.resize(grad.len(), <#acc as arael::utils::Wide<f32>>::widen(0.0));
+                for __store in __stores.iter() {
+                    #(__store.#store_self_names.for_each_grad(|i, v| __wide[i] += v);)*
+                }
+                for (g, &v) in grad.iter_mut().zip(&__wide) {
+                    *g = <#acc as arael::utils::Wide<f32>>::narrow(v);
+                }
+                __stores[0].__wide_grad = __wide;
+            } else {
+                #clear_grad
+                #gather_grad
+            }
+        };
+        (quote! {}, gather)
+    } else {
+        (clear_grad, gather_grad)
+    };
+
     // The entry points own the root post-passes: Model::serialize_params /
     // deserialize_params stay pure tree walks, and the RootProblem impl
     // appends the block wiring / the extended-deserialize hook (the latter
@@ -10640,6 +10674,7 @@ pub fn generate_root_methods(
         #[derive(Clone, Default)]
         pub struct #store_ty {
             #(#store_names: #store_tys,)*
+            #grad_buffer
             /// The Hessian pairs this store's sweeps could not put in a
             /// tile: the COO entries of the constraints that declare one.
             /// Pushed in sweep order and read back in it, so the position
@@ -10665,6 +10700,7 @@ pub fn generate_root_methods(
             fn footprint(&self) -> arael::store::StoreFootprint {
                 let mut __f = arael::store::StoreFootprint::default();
                 #(__f.add(self.#store_names.footprint());)*
+                #grad_bytes
                 __f.coo_entries = self.__coo.len();
                 __f.bytes += self.__coo.len() * std::mem::size_of::<(u32, u32, #cast_type)>();
                 __f
@@ -10697,6 +10733,7 @@ pub fn generate_root_methods(
             /// Clear every tile, every gradient stash and the COO list.
             fn zero(&mut self) {
                 #(self.#store_names.zero();)*
+                #reset_grad
                 self.__coo.zero();
             }
             /// Add the entities' stashes into the global gradient.
@@ -10948,7 +10985,7 @@ pub fn generate_root_methods(
                 // The sweeps stash each entity's gradient beside its
                 // triangle; this is where it reaches the caller's vector.
                 let __t = __clock.start();
-                for __store in __stores.iter() { __store.scatter_grad(grad); }
+                #gather_grad
                 __tm.gather_grad += __clock.stop(__t);
                 #extended_compute_call
                 #cost_ret
@@ -10981,7 +11018,7 @@ pub fn generate_root_methods(
             // The store's arrays come first in every walk that shares the
             // position stream, then its COO list.
             fn __gh_dense_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], hessian: &mut [#prec_type], __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
-                grad.iter_mut().for_each(|g| *g = 0.0);
+                #clear_grad
                 let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
                 #extended_cost_call
                 hessian.iter_mut().for_each(|h| *h = 0.0);
@@ -10992,7 +11029,7 @@ pub fn generate_root_methods(
             }
 
             fn __gh_band_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], band: &mut [#prec_type], kd: usize, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> Result<#prec_type, arael::simple_lm::SetupError> {
-                grad.iter_mut().for_each(|g| *g = 0.0);
+                #clear_grad
                 let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
                 #extended_cost_call
                 band.iter_mut().for_each(|b| *b = 0.0);
@@ -11003,7 +11040,7 @@ pub fn generate_root_methods(
             }
 
             fn __gh_sparse_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], coo: &mut arael::simple_lm::CooMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
-                grad.iter_mut().for_each(|g| *g = 0.0);
+                #clear_grad
                 let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
                 #extended_cost_call
                 coo.clear();
@@ -11014,7 +11051,7 @@ pub fn generate_root_methods(
             }
 
             fn __gh_direct_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], csc: &mut arael::simple_lm::CscMatrix<#prec_type>, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
-                grad.iter_mut().for_each(|g| *g = 0.0);
+                #clear_grad
                 let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
                 #extended_cost_call
                 csc.vals.iter_mut().for_each(|v| *v = 0.0 as #prec_type);
@@ -11025,7 +11062,7 @@ pub fn generate_root_methods(
             }
 
             fn __gh_indexed_in(&mut self, params: &[#prec_type], grad: &mut [#prec_type], vals: &mut [#prec_type], positions: &arael::store::PositionStream, __stores: &mut [#store_ty], __cut: &arael::store::Cut, __tm: &mut arael::threads::ParTiming) -> #prec_type {
-                grad.iter_mut().for_each(|g| *g = 0.0);
+                #clear_grad
                 let mut __cost = self.__compute_blocks(params, grad, __stores, __cut, __tm);
                 #extended_cost_call
                 let __c = arael::store::Clock::new(__tm.on);

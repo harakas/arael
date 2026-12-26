@@ -174,7 +174,7 @@ pub struct StoreFootprint {
     pub cross_blocks: usize,
     /// COO entries held after the last sweep.
     pub coo_entries: usize,
-    /// Bytes of the arrays: tiles, stashes, indices, maps and the COO list.
+    /// Bytes of the arrays, including any scratch for the gradient merge.
     pub bytes: usize,
 }
 
@@ -1710,12 +1710,18 @@ impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> S
     /// Add every entity's stash into the global gradient at its live
     /// indices; a fixed slot has none and is dropped here.
     pub fn scatter_grad<F: crate::utils::Float>(&self, grad: &mut [F]) {
+        self.for_each_grad(|i, v| grad[i] += F::from(v).unwrap());
+    }
+
+    /// Visit each live gradient entry in the stash's own precision.
+    #[inline]
+    pub fn for_each_grad(&self, mut add: impl FnMut(usize, P::Acc)) {
         for k in 0..self.entity.len() {
             let idx = &self.indices[k];
             for i in 0..N {
                 let gi = idx[i];
                 if gi == u32::MAX { continue; }
-                grad[gi as usize] += F::from(self.stash(k, i)).unwrap();
+                add(gi as usize, self.stash(k, i));
             }
         }
     }
@@ -3259,6 +3265,12 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
     /// Add every entity's stash into the global gradient at its live
     /// indices.
     pub fn scatter_grad<F: crate::utils::Float>(&self, grad: &mut [F]) {
+        self.for_each_grad(|i, v| grad[i] += F::from(v).unwrap());
+    }
+
+    /// Visit each live gradient entry in the stash's own precision.
+    #[inline]
+    pub fn for_each_grad(&self, mut add: impl FnMut(usize, P::Acc)) {
         for m in &self.meta {
             let w = m.w as usize;
             for ci in 0..w {
@@ -3267,7 +3279,7 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
                 } else {
                     P::widen(self.data[m.off as usize + m.tri() + ci])
                 };
-                grad[m.s as usize + ci] += F::from(v).unwrap();
+                add(m.s as usize + ci, v);
             }
         }
     }

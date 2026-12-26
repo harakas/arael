@@ -193,3 +193,107 @@ fn grad_f64_on_an_f64_root_is_the_plain_sum() {
     let mut wide = build!(WideF64, Shared, Row, f64, SelfBlock::new());
     assert_eq!(gradient(&mut plain), gradient(&mut wide));
 }
+
+#[cfg(feature = "threads")]
+mod join {
+    use super::*;
+    use arael::simple_lm::LmProblemInternals;
+    use arael::threads::Context;
+
+    #[arael::model]
+    #[arael(constraint(root.hb, { [root.x + self.b] }))]
+    struct Term { b: f32 }
+
+    #[arael::model]
+    #[arael(root, f32, grad_f64)]
+    struct WideGrad { x: Param<f32>, hb: SelfBlock<WideGrad, f32>, terms: Vec<Term> }
+
+    #[arael::model]
+    #[arael(root, f32, wide_sums)]
+    struct WideSums { x: Param<f32>, hb: VarSelfBlock<WideSums, f32>, terms: Vec<Term> }
+
+    #[arael::model]
+    #[arael(root, f32, wide_sums, wide = arael::df32, grad_kahan)]
+    struct TwoFloat { x: Param<f32>, hb: VarSelfBlock<TwoFloat, f32>, terms: Vec<Term> }
+
+    // With two stores the first partial must keep the small term. With
+    // four stores each partial is exact and the join must keep it.
+    fn terms(big: f32, small: f32) -> Vec<Term> {
+        [big, small, 0.0, -big].map(|b| Term { b }).into()
+    }
+
+    fn check(mut m: impl RootProblem<f32> + LmProblemInternals<f32>, expected: f32) {
+        let mut x = Vec::new();
+        m.serialize(&mut x);
+        let mut ctx = Context::new();
+        for threads in [1, 2, 4, 1] {
+            ctx.set_threads(threads);
+            m.begin_with_context(&mut ctx);
+            let (mut g, mut h) = ([0.0], [0.0]);
+            m.calc_grad_hessian_dense_with_context(&x, &mut g, &mut h, &mut ctx);
+            assert_eq!(ctx.sweeps().unwrap().threads, threads);
+            assert_eq!(g, [expected], "{threads} stores");
+            assert_eq!(h, [8.0]);
+
+            // Reuse the same context and output for another assembly.
+            let mut coo = CooMatrix::new(1);
+            m.calc_grad_hessian_sparse_with_context(&x, &mut g, &mut coo, &mut ctx);
+            assert_eq!(g, [expected], "{threads} stores, second assembly");
+        }
+    }
+
+    #[test]
+    fn wide_gradients_round_once_after_the_join() {
+        let rows = || terms(16_777_216.0, 1.0);
+        check(WideGrad { x: Param::new(0.0), hb: SelfBlock::new(), terms: rows() }, 2.0);
+        check(WideSums { x: Param::new(0.0), hb: VarSelfBlock::new(), terms: rows() }, 2.0);
+        check(TwoFloat { x: Param::new(0.0), hb: VarSelfBlock::new(), terms: rows() }, 2.0);
+    }
+
+    #[test]
+    fn the_join_preserves_the_low_part_of_df32() {
+        // Even a conversion through f64 would round 1 + 1e-20 to 1.
+        check(TwoFloat {
+            x: Param::new(0.0), hb: VarSelfBlock::new(), terms: terms(1.0, 1e-20),
+        }, 2e-20);
+    }
+
+    #[test]
+    fn one_buffer_tracks_the_active_parameters_and_is_reused() {
+        let mut shared = refs::Vec::new();
+        for _ in 0..8 {
+            shared.push(SharedVar { v: Param::new(1.0), hb: VarSelfBlock::new() });
+        }
+        let rows = (0..24).map(|i| RowVar { s: shared.ref_at(i % 8), d: 1.0 }).collect();
+        let mut m = WideVarF32 { shared, rows };
+        let mut ctx = Context::new();
+        let mut buffer = None;
+        for (threads, n) in [(1, 8), (3, 8), (3, 4), (3, 0), (2, 8), (1, 8)] {
+            for i in 0..8 { m.shared[i].v.optimize = i < n; }
+            let mut x = Vec::new();
+            m.serialize(&mut x);
+            assert_eq!(x.len(), n);
+            ctx.set_threads(threads);
+            m.begin_with_context(&mut ctx);
+            let before = ctx.footprints();
+            let (mut g, mut h) = (vec![f32::NAN; n], vec![0.0; n * n]);
+            m.calc_grad_hessian_dense_with_context(&x, &mut g, &mut h, &mut ctx);
+            assert_eq!(g, vec![6.0; n]);
+            let stores = ctx.blocks_list::<WideVarF32Blocks>().unwrap();
+            assert!(stores[1..].iter().all(|s| s.__wide_grad.capacity() == 0));
+            let scratch = &stores[0].__wide_grad;
+            if threads == 1 {
+                assert!(scratch.is_empty());
+                if buffer.is_none() { assert_eq!(scratch.capacity(), 0); }
+                continue;
+            }
+            assert_eq!(scratch.len(), n);
+            if let Some(ptr) = buffer {
+                assert_eq!(scratch.as_ptr(), ptr);
+            } else {
+                assert_eq!(ctx.footprints()[0].bytes, before[0].bytes + n * size_of::<f64>());
+                buffer = Some(scratch.as_ptr());
+            }
+        }
+    }
+}
