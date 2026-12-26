@@ -3853,7 +3853,8 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
             // Clear for the incoming slot, including positions that were
             // fixed in the previous one. There is no final reset.
             let used = self.side.used & self.side.live;
-            if N <= 64 && N * N > SMALL_SUM && (single || used.count_ones() as usize <= N / 2) {
+            // From half the positions on, clearing it all at once is faster.
+            if N <= 64 && N * N > SMALL_SUM && (single || (used.count_ones() as usize) < N / 2) {
                 positions(used, |i| {
                     self.grad[i] = S::zero();
                     if P::APART { self.apart[i] = <P::Acc as num::Zero>::zero(); }
@@ -4035,7 +4036,7 @@ impl<const NA: usize, const NB: usize, S: num::Zero + Copy, const ROWS: usize> C
             let a = self.a.used & self.a.live;
             let b = self.b.used & self.b.live;
             if NA <= 64 && NB <= 64 && NA * NB > SMALL_SUM
-                && (single || a.count_ones() as usize * b.count_ones() as usize <= NA * NB / 4)
+                && (single || a.count_ones() as usize * (b.count_ones() as usize) < NA * NB / 4)
             {
                 positions(a, |i| positions(b, |j| self.hessian[i][j] = S::zero()));
             } else {
