@@ -831,8 +831,9 @@ scalar parameter (8 bytes for f64 or df32). The solve context reuses
 the allocation. A single worker writes directly to the gradient.
 
 The keywords cover the block stores (`SelfBlock` and `VarSelfBlock`
-entities). A residual whose gradient goes straight into the gradient
-vector, as the `coo` storage's does, sums in the root's precision.
+entities), which hold the gradient of every constraint, `coo` ones
+included. What an extended model adds in `extended_compute` goes into
+the gradient vector in the root's precision.
 
 On the GPU's device assembly the gradient and the Hessian sum in the
 root's scalar, in trees; `grad_kahan` and `grad_f64` apply to the CPU's
