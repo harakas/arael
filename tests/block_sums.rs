@@ -22,7 +22,7 @@ fn spread(i: usize, k: u64) -> f64 {
 }
 
 struct Assembled {
-    cost: [f64; 2],
+    cost: [f64; 3],
     grad: Vec<f64>,
     hessian: Vec<f64>,
 }
@@ -92,8 +92,7 @@ macro_rules! scene {
                 $World { poses, cams, views, ticks, shift: Param::new(0.125), hb: SelfBlock::new() }
             }
 
-            /// The cost, by itself and from the assembly, the gradient and
-            /// the Hessian, on `threads`.
+            /// The standalone cost and both sweeps under the solve context.
             pub fn assembled(fixed: bool, threads: usize) -> Assembled {
                 let mut w = make(fixed);
                 let mut x = Vec::new();
@@ -102,9 +101,15 @@ macro_rules! scene {
                 let (mut g, mut h) = (vec![0.0 as $t; n], vec![0.0 as $t; n * n]);
                 let mut ctx = Context::new();
                 ctx.set_threads(threads);
+                w.begin_with_context(&mut ctx);
                 let cost = w.calc_grad_hessian_dense_with_context(&x, &mut g, &mut h, &mut ctx);
+                let cost_only = w.calc_cost_with_context(&x, &mut ctx);
+                let sweeps = ctx.sweeps().unwrap();
+                assert_eq!(sweeps.threads, threads);
+                assert_eq!(sweeps.assembly.threaded, threads > 1);
+                assert_eq!(sweeps.cost.threaded, threads > 1);
                 Assembled {
-                    cost: [w.calc_cost(&x) as f64, cost as f64],
+                    cost: [w.calc_cost(&x) as f64, cost_only as f64, cost as f64],
                     grad: g.iter().map(|&v| v as f64).collect(),
                     hessian: h.iter().map(|&v| v as f64).collect(),
                 }
@@ -155,12 +160,16 @@ fn errors(got: &Assembled, exact: &Assembled) -> Errors {
     Errors { cost: cost / eps, grad: grad / eps, hessian: hessian / eps }
 }
 
-/// Everything free on one thread and on three, and with fixed parameters.
-const RUNS: [(bool, usize); 3] = [(false, 1), (false, 3), (true, 1)];
+/// (Fixed parameters, threads) for each build.
+const RUNS: &[(bool, usize)] = if cfg!(feature = "threads") {
+    &[(false, 1), (true, 1), (false, 3), (true, 3)]
+} else {
+    &[(false, 1), (true, 1)]
+};
 
 #[test]
 fn rows_computed_wide_are_summed_wide() {
-    for (fixed, threads) in RUNS {
+    for &(fixed, threads) in RUNS {
         let exact = in_f64::assembled(fixed, 1);
         assert_eq!(exact.grad.len(), if fixed { 6 } else { 9 });
         for (name, got) in [
@@ -181,7 +190,7 @@ fn rows_computed_wide_are_summed_wide() {
 /// `wide_sums` with rows in f32: the cost is as good as the rest.
 #[test]
 fn wide_sums_widens_every_sum() {
-    for (fixed, threads) in RUNS {
+    for &(fixed, threads) in RUNS {
         let exact = in_f64::assembled(fixed, 1);
         for (name, got) in [
             ("f64", sums_f64::assembled(fixed, threads)),
@@ -199,7 +208,7 @@ fn wide_sums_widens_every_sum() {
 /// the 100 to 240 epsilons of one sum over all rows.
 #[test]
 fn f32_rows_are_summed_in_short_sums() {
-    for (fixed, threads) in RUNS {
+    for &(fixed, threads) in RUNS {
         let exact = in_f64::assembled(fixed, 1);
         for (name, got) in [("f32", in_f32::assembled(fixed, threads)), ("a VarSelfBlock", var_f32::assembled(fixed, threads))] {
             let e = errors(&got, &exact);
@@ -214,10 +223,12 @@ fn f32_rows_are_summed_in_short_sums() {
 /// neither, agree to f64 rounding.
 #[test]
 fn an_f64_root_sums_in_f64() {
-    for fixed in [false, true] {
-        for got in [f64_grad_kahan::assembled(fixed, 1), f64_sums::assembled(fixed, 1)] {
-            let e = errors(&got, &in_f64::assembled(fixed, 1));
-            assert!(e.grad < 1e-5 && e.hessian < 1e-5 && e.cost < 1e-5, "fixed {fixed}: {:e} {:e} {:e} f32 epsilons", e.grad, e.hessian, e.cost);
+    for &(fixed, threads) in RUNS {
+        let exact = in_f64::assembled(fixed, 1);
+        for got in [f64_grad_kahan::assembled(fixed, threads), f64_sums::assembled(fixed, threads)] {
+            let e = errors(&got, &exact);
+            assert!(e.grad < 1e-5 && e.hessian < 1e-5 && e.cost < 1e-5,
+                "fixed {fixed}, {threads} threads: {:e} {:e} {:e} f32 epsilons", e.grad, e.hessian, e.cost);
         }
     }
 }
