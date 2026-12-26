@@ -114,6 +114,22 @@ macro_rules! scene {
                     hessian: h.iter().map(|&v| v as f64).collect(),
                 }
             }
+
+            pub fn cancelling_gradient() -> $t {
+                let mut w = $World {
+                    poses: refs::Vec::new(), cams: refs::Vec::new(), views: Vec::new(),
+                    shift: Param::new(0.0), hb: SelfBlock::new(),
+                    ticks: vec![
+                        $Tick { u: <$d>::from(-1.0f32), v: <$d>::from(4097.0f32) },
+                        $Tick { u: <$d>::from(4098.0f32 / 4096.0), v: <$d>::from(4096.0f32) },
+                    ],
+                };
+                let mut x = Vec::new();
+                w.serialize(&mut x);
+                let mut g = [0.0];
+                w.calc_grad_hessian_dense(&x, &mut g, &mut [0.0]);
+                g[0]
+            }
         }
     };
 }
@@ -132,6 +148,31 @@ scene!(sums_f64 [WorldA PoseA CamA ViewA RowA TickA], (root, f32, wide_sums), f3
 scene!(sums_df32 [WorldB PoseB CamB ViewB RowB TickB], (root, f32, wide_sums, wide = df32), f32, f32, SelfBlock);
 scene!(sums_kahan [WorldC PoseC CamC ViewC RowC TickC], (root, f32, wide_sums, cost_kahan, grad_kahan, wide = df32), f32, f32, VarSelfBlock);
 scene!(f64_sums [WorldD PoseD CamD ViewD RowD TickD], (root, wide_sums), f64, f64, SelfBlock);
+
+/// At shift = 0 the gradient is 2 * (4097 * 4097 - 4098 * 4096).
+/// Forming the products in f32 loses the difference before summation.
+#[test]
+fn wide_gradient_products_survive_cancellation() {
+    let exact = in_f64::cancelling_gradient();
+    assert_eq!(exact, 2.0);
+    assert_eq!(f64_grad_kahan::cancelling_gradient(), exact);
+    assert_eq!(f64_sums::cancelling_gradient(), exact);
+
+    // Compensation alone cannot recover a rounded product.
+    assert_eq!(in_f32::cancelling_gradient(), 0.0);
+    assert_eq!(var_f32::cancelling_gradient(), 0.0);
+    assert_eq!(wide_grad_kahan::cancelling_gradient(), 0.0);
+
+    let expected = exact as f32;
+    assert_eq!(wide_f64::cancelling_gradient(), expected);
+    assert_eq!(wide_df32::cancelling_gradient(), expected);
+    assert_eq!(wide_var::cancelling_gradient(), expected);
+    assert_eq!(wide_grad_f64::cancelling_gradient(), expected);
+    assert_eq!(wide_var_grad_f64::cancelling_gradient(), expected);
+    assert_eq!(sums_f64::cancelling_gradient(), expected);
+    assert_eq!(sums_df32::cancelling_gradient(), expected);
+    assert_eq!(sums_kahan::cancelling_gradient(), expected);
+}
 
 /// The largest error of the costs, of a gradient entry relative to the
 /// largest, and of a Hessian entry relative to the two diagonal entries it

@@ -828,13 +828,11 @@ a stash that sits next to the entity's Hessian triangle.
 **`grad_kahan`.** Every add is compensated; the stash carries a
 remainder per entry, in its own array.
 
-**`grad_f64`.** On an f32 root the stash is f64 and each term is formed
-in f64 from the f32 residual and partial; the sum is rounded to f32
-once, into the gradient. On an f64 root the keyword does nothing. It
-combines with `grad_kahan`. The terms and the adds are f64 arithmetic:
-free where f64 runs at f32's speed, not on hardware where it does not,
-which is where an f32 model usually runs. Measure before turning it on
-there.
+**`grad_f64`.** On an f32 root each block store forms and sums gradient
+terms in f64. The loss scale, residual and partial are converted before
+multiplication. Each store's sum is rounded to f32 when added to the
+gradient. The keyword combines with `grad_kahan` and has no effect on
+an f64 root.
 
 The keywords cover the block stores (`SelfBlock` and `VarSelfBlock`
 entities). A residual whose gradient goes straight into the gradient
@@ -898,8 +896,10 @@ f64, or the type `wide` names:
 #[arael(root, f32, wide_sums, wide = arael::df32)]   // two f32, for a target without f64
 ```
 
-The residuals and the stored blocks stay f32. On an f64 root the keyword
-does nothing. It combines with `cost_kahan` and `grad_kahan`. It takes
+Each block store forms the gradient products in the wide scalar, as
+with [`grad_f64`](#the-gradient-sum). The residuals and stored Hessian
+blocks stay f32. On an f64 root the keyword does nothing.
+It combines with `cost_kahan` and `grad_kahan`. It takes
 the place of `cost_f64` and `grad_f64`, which widen one sum each to f64,
 and cannot be combined with them.
 

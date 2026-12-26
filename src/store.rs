@@ -1308,7 +1308,7 @@ pub trait GradPolicy<T: crate::utils::Float>: Clone + Default + 'static {
     const KAHAN: bool;
     /// The stash lives apart from the triangle, in the policy's scalar.
     const APART: bool;
-    /// A term of the root's scalar as the stash accumulates it.
+    /// Convert a gradient operand to the stash's scalar.
     fn widen(x: T) -> Self::Acc;
 }
 
@@ -1367,6 +1367,30 @@ impl<W: Clone + Default + 'static> GradPolicy<f64> for GradWideKahan<W> {
     const APART: bool = true;
     #[inline(always)]
     fn widen(x: f64) -> f64 { x }
+}
+
+/// Form both products in the accumulator's precision.
+#[inline(always)]
+fn gradient_term<T: crate::utils::Float, P: GradPolicy<T>>(scale: T, r: T, dr: T) -> P::Acc {
+    P::widen(scale) * P::widen(r) * P::widen(dr)
+}
+
+/// Add one partial to the block's inline gradient or its separate stash.
+#[inline(always)]
+fn stash_add<T: crate::utils::Float, P: GradPolicy<T>>(
+    g: &mut [T], grad: &mut [P::Acc], base: usize, i: usize, scale: T, r: T, dr: T,
+) {
+    if P::APART {
+        let x = gradient_term::<T, P>(scale, r, dr);
+        if P::KAHAN {
+            let (sum, comp) = grad[base..base + 2 * g.len()].split_at_mut(g.len());
+            crate::utils::kahan_add(&mut sum[i], &mut comp[i], x);
+        } else {
+            grad[base + i] += x;
+        }
+    } else {
+        g[i] += scale * r * dr;
+    }
 }
 
 /// A slab of self blocks with the indices apart from the values: per
@@ -1599,24 +1623,6 @@ impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> S
         (&self.data[base..base + M]).try_into().unwrap()
     }
 
-    /// Add `x` (a term in the root's scalar) to entry `i` of entity `k`'s
-    /// stash the way the policy says: into `data` under the plain one,
-    /// else into `grad`, compensated when it says so.
-    #[inline(always)]
-    fn stash_add(data_g: &mut [T; N], grad: &mut [P::Acc], k: usize, i: usize, x: T) {
-        if P::APART {
-            let base = k * Self::GSTRIDE;
-            if P::KAHAN {
-                let (sum, comp) = grad[base..base + Self::GSTRIDE].split_at_mut(N);
-                crate::utils::kahan_add(&mut sum[i], &mut comp[i], P::widen(x));
-            } else {
-                grad[base + i] += P::widen(x);
-            }
-        } else {
-            data_g[i] += x;
-        }
-    }
-
     /// Entry `i` of entity `k`'s stash.
     #[inline]
     fn stash(&self, k: usize, i: usize) -> P::Acc {
@@ -1675,9 +1681,8 @@ impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> S
         let (h, g) = self.data[base..base + Self::STRIDE].split_at_mut(M);
         let h: &mut [T; M] = h.try_into().unwrap();
         let g: &mut [T; N] = g.try_into().unwrap();
-        let sr = scale * r;
         for i in 0..N {
-            Self::stash_add(g, &mut self.grad, k, i, sr * dr[i]);
+            stash_add::<T, P>(g, &mut self.grad, k * Self::GSTRIDE, i, scale, r, dr[i]);
             let tdi = scale * dr[i];
             for j in i..N {
                 h[tri_idx(N, i, j)] += tdi * dr[j];
@@ -1693,9 +1698,8 @@ impl<const N: usize, const M: usize, T: crate::utils::Float, P: GradPolicy<T>> S
         let (h, g) = self.data[base..base + Self::STRIDE].split_at_mut(M);
         let h: &mut [T; M] = h.try_into().unwrap();
         let g: &mut [T; N] = g.try_into().unwrap();
-        let sr = scale * r;
         for i in 0..K {
-            Self::stash_add(g, &mut self.grad, k, at[i], sr * dr[i]);
+            stash_add::<T, P>(g, &mut self.grad, k * Self::GSTRIDE, at[i], scale, r, dr[i]);
             let tdi = scale * dr[i];
             for j in i..K {
                 h[tri_idx(N, at[i], at[j])] += tdi * dr[j];
@@ -3141,24 +3145,6 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
         self.grad.fill(<P::Acc as num::Zero>::zero());
     }
 
-    /// Add `x` (a term in the root's scalar) to compact entry `ci` of a
-    /// block's stash the way the policy says: into the block's run in
-    /// `data` (`g`) under the plain one, else into `grad` from `goff`,
-    /// compensated when it says so.
-    #[inline(always)]
-    fn stash_add(g: &mut [T], grad: &mut [P::Acc], goff: usize, w: usize, ci: usize, x: T) {
-        if P::APART {
-            if P::KAHAN {
-                let (sum, comp) = grad[goff..goff + 2 * w].split_at_mut(w);
-                crate::utils::kahan_add(&mut sum[ci], &mut comp[ci], P::widen(x));
-            } else {
-                grad[goff + ci] += P::widen(x);
-            }
-        } else {
-            g[ci] += x;
-        }
-    }
-
     /// The container slot of entity `k`.
     pub fn entity(&self, k: usize) -> u32 { self.entity[k] }
 
@@ -3222,10 +3208,9 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
         let off = m.off as usize;
         let (h, g) = self.data[off..off + tri + w].split_at_mut(tri);
         let live = &m.live[..w];
-        let sr = scale * r;
         for (ia, &i) in live.iter().enumerate() {
             let di = dr[i as usize];
-            Self::stash_add(g, &mut self.grad, m.goff as usize, w, ia, sr * di);
+            stash_add::<T, P>(g, &mut self.grad, m.goff as usize, ia, scale, r, di);
             let tdi = scale * di;
             // The row's entries `(ia, ia..w)` of the triangle are one run.
             let start = tri_idx(w, ia, ia);
@@ -3245,12 +3230,11 @@ impl<const N: usize, T: crate::utils::Float, P: GradPolicy<T>> VarSelfBlockArray
         let tri = m.tri();
         let off = m.off as usize;
         let (h, g) = self.data[off..off + tri + w].split_at_mut(tri);
-        let sr = scale * r;
         for i in 0..K {
             let ci = m.pos[at[i]];
             if ci == VAR_NO_POS { continue; }
             let ci = ci as usize;
-            Self::stash_add(g, &mut self.grad, m.goff as usize, w, ci, sr * dr[i]);
+            stash_add::<T, P>(g, &mut self.grad, m.goff as usize, ci, scale, r, dr[i]);
             let tdi = scale * dr[i];
             for j in i..K {
                 let cj = m.pos[at[j]];
@@ -3803,9 +3787,8 @@ where T: crate::utils::Float, S: crate::utils::Wide<T>, P: GradPolicy<T> {
         debug_assert!(at.windows(2).all(|w| w[0] < w[1]) && at.last().is_none_or(|&l| l < N),
             "positions must ascend and lie below the entity's parameter count");
         if P::APART {
-            let sr = scale * r;
             for i in 0..K {
-                let x = P::widen(sr * dr[i]);
+                let x = gradient_term::<T, P>(scale, r, dr[i]);
                 if P::KAHAN {
                     crate::utils::kahan_add(&mut self.apart[at[i]], &mut self.carry[at[i]], x);
                 } else {
@@ -5331,6 +5314,37 @@ mod tests {
         // The whole-model bytes count an entity once over several slabs.
         let twice = VarSelfBlockArray::<5, f64>::whole_value_bytes([&var, &var].into_iter());
         assert_eq!(twice, var.value_bytes());
+    }
+
+    /// Two products that differ by one round to the same f32. The first
+    /// entry tests r * dr, the second tests the loss weight times r.
+    #[test]
+    fn wide_gradient_products_in_full_and_masked_writes() {
+        fn check<P: GradPolicy<f32>>() {
+            let mut full = SelfBlockArray::<3, 6, f32, P>::new();
+            let mut var = VarSelfBlockArray::<3, f32, P>::new();
+            let indices = [0, u32::MAX, 1];
+            full.push(0, &indices);
+            var.push(0, &indices);
+            full.finish();
+            var.finish();
+            for (r, d) in [(4097.0, 4097.0), (-4098.0, 4096.0)] {
+                let w = d / 8192.0;
+                full.add_residual(false, 0, r, &[d, 0.0, 0.0]);
+                var.add_residual(false, 0, r, &[d, 0.0, 0.0]);
+                full.add_residual_with_loss_at(false, 0, w, r, &[4096.0], &[2]);
+                var.add_residual_with_loss_at(false, 0, w, r, &[4096.0], &[2]);
+            }
+            let (mut g, mut gv) = ([0.0f32; 2], [0.0f32; 2]);
+            full.scatter_grad(&mut g);
+            var.scatter_grad(&mut gv);
+            // 4097 * 4097 - 4098 * 4096 = 1. The loss halves the gradient.
+            assert_eq!(g, [2.0, 1.0]);
+            assert_eq!(gv, g);
+        }
+        check::<GradWide>();
+        check::<GradWideKahan>();
+        check::<GradWide<crate::df32>>();
     }
 
     fn var_self_matches_the_full_slab<T: crate::utils::Float>() {
