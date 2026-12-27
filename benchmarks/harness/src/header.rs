@@ -57,13 +57,14 @@ impl Header {
         self.line("memory pass", format!("{} [BENCH_NO_MEM]", if crate::env::memory_pass() { "on" } else { "off" }))
     }
 
-    /// The `pinned to core` line ([`core_value`]) and the `idle threads`
-    /// line ([`idle_value`]).
+    /// The `pinned to core` line ([`core_value`]), the `idle threads` line
+    /// ([`idle_value`]) and the `malloc` line ([`malloc_value`]).
     pub fn core(self) -> Self {
         let core = std::env::var("BENCH_CORE").unwrap_or_else(|_| "?".to_string());
         let idle = idle_value(|var| std::env::var(var).ok());
         self.line("pinned to core", core_value(&core, crate::pin::threads(), crate::pin::pinned()))
             .line("idle threads", idle)
+            .line("malloc", malloc_value(std::env::var("GLIBC_TUNABLES").ok().as_deref()))
     }
 
     pub fn print(&self) {
@@ -98,6 +99,18 @@ fn idle_value(get: impl Fn(&str) -> Option<String>) -> String {
         })
         .collect();
     format!("{} [{}]", settings.join(", "), crate::pin::NO_SPIN.map(|(var, _)| var).join(", "))
+}
+
+/// The malloc line's value: the settings of glibc's malloc in
+/// `GLIBC_TUNABLES`, which the C++ runners inherit, or that it has none.
+fn malloc_value(tunables: Option<&str>) -> String {
+    let settings: Vec<&str> = tunables
+        .unwrap_or("")
+        .split(':')
+        .filter_map(|setting| setting.strip_prefix("glibc.malloc."))
+        .collect();
+    let settings = if settings.is_empty() { "the system's defaults".to_string() } else { settings.join(", ") };
+    format!("{settings} [GLIBC_TUNABLES]")
 }
 
 /// The rounds line's value: how many interleaved rounds, how many
@@ -137,7 +150,19 @@ pub fn on_off(skipped: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{core_value, idle_value, span_value};
+    use super::{core_value, idle_value, malloc_value, span_value};
+
+    /// The malloc line names malloc's settings alone, and says when there
+    /// are none.
+    #[test]
+    fn the_malloc_line_names_the_settings() {
+        assert_eq!(malloc_value(None), "the system's defaults [GLIBC_TUNABLES]");
+        assert_eq!(malloc_value(Some("glibc.pthread.rseq=0")), "the system's defaults [GLIBC_TUNABLES]");
+        assert_eq!(
+            malloc_value(Some("glibc.malloc.arena_max=1:glibc.pthread.rseq=0:glibc.malloc.top_pad=8")),
+            "arena_max=1, top_pad=8 [GLIBC_TUNABLES]"
+        );
+    }
 
     /// The idle threads line names each variable's value, and marks one
     /// given in the environment that is not the no-spin setting.

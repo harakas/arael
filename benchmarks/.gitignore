@@ -1,2 +1,4 @@
 output.*
 run*.sh
+!run_here.sh
+!run_env.sh

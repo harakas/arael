@@ -35,6 +35,20 @@ RUSTFLAGS="-C target-cpu=native -C llvm-args=-slp-inst-count-check=false" cargo 
 rows both ways, and leaves the C++ runners as they were built: compare
 systems built for one target.
 
+## Running the tables
+
+`run_here.sh` in a benchmark's directory runs the cases of its Apple M4 Pro
+solver tables (not the covariance ones), one after another on one core. It
+rebuilds the C++ runners and the benchmark first, and writes
+`output.<date>.txt`. Run nothing else meanwhile.
+
+```sh
+slam/run_here.sh
+```
+
+[run_env.sh](run_env.sh) holds what the scripts share: the thread caps, the
+[malloc setting](#malloc) and the build.
+
 ## Environment variables
 
 These mean the same in every benchmark. On/off variables take `0` or `1`.
@@ -102,6 +116,15 @@ Unpinned, the scheduler places threads freely, and two of them can share one
 core's hyperthreads: eight-thread times then vary by 6 to 9% between runs.
 On a 16-core CPU with hyperthreads, eight threads are pinned to the last
 eight logical CPUs, one on each of eight cores.
+
+### Malloc
+
+Every system of a benchmark runs under the same malloc setting, and the
+`malloc` line of the header prints it. `run_here.sh` uses glibc's defaults,
+except in loc and plane. There `GLIBC_TUNABLES` (`keep_freed_memory` in
+[run_env.sh](run_env.sh)) asks for one arena and keeps up to 64 MB of freed
+memory in the process instead of returning it to the kernel. Blocks of 8 MB
+and more are still returned as soon as they are freed.
 
 ### Ceres with CUDA
 
