@@ -97,9 +97,9 @@ explains it and the other columns.
 Inexact rows have no full-iter, and show "-". Conjugate gradients
 does a variable amount of work per outer step: the inner solve gets
 harder as the outer one converges, so no single iteration stands for the
-rest. On the 900-pose scene the five steps of `arael CG f32` cost 103,
-93, 453, 453 and 306 ms -- its second step alone would report 93 ms
-for a solve that takes 1400. Those rows are read on total time and
+rest. On the 900-pose scene the five steps of `arael CG f32` cost 81,
+97, 455, 454 and 72 ms -- its second step alone would report 97 ms
+for a solve that takes 1150. Those rows are read on total time and
 ms/iter instead. It applies to `arael CG f64` / `f32` and to Ceres's
 `iterative_schur`.
 
@@ -221,9 +221,12 @@ validation gate here. With a Ceres built with CUDA, a fourth row,
 permissive pure-Rust faer stack (CHOLMOD backends remain selectable via
 `SLAM_ARAEL_SOLVER` for the sparse-backend comparison below).
 
-## Results (2026-12-23, Apple M4 Pro, single core enforced by the harness, 32 interleaved rounds -- 8 at 900 poses)
+## Results (2026-12-27, Apple M4 Pro, single core enforced by the harness, 16 interleaved rounds -- 8 at 300 poses, 4 at 900)
 
 full-norm is relative to `arael LM f64` (the columns: [benchmarks/README.md](../README.md#reading-a-table)).
+
+`run_here.sh` runs these tables and the loop-closure ones. It starts arael
+at `ARAEL_LAMBDA0=3e-7` on the S-curve and `2e-7` on the loops.
 
 tiny-solver is off by default (`RUN_TINY=1` brings it back): it is an
 order of magnitude slower than the field and only compresses the scale
@@ -234,18 +237,18 @@ as it does the others.
 
 | system                  | total ms | iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64            |     5.35 |  3(3) |    1.78 |      1.80 | 0.2 |     1.000 |        2.09 |    10.5 |  3062.0483 |
-| arael LM f32            |     4.21 |  3(3) |    1.40 |      1.41 | 0.2 |     0.781 |        1.69 |     8.8 |  3062.0483 |
-| arael CG f64\*          |    10.79 |  5(5) |    2.16 |         - |   - |         - |        1.80 |     9.2 |  3062.0484 |
-| arael CG f32\*          |    11.00 |  5(5) |    2.20 |         - |   - |         - |        1.52 |     7.9 |  3062.0486 |
-| factrs LM               |    31.30 |  3(3) |   10.43 |      9.01 | 0.5 |     5.003 |       15.08 |    25.7 |  3062.0482 |
-| ceres sparse_cholesky   |    18.95 |  3(3) |    6.32 |      5.64 | 0.2 |     3.132 |       10.50 |    16.9 |  3062.0482 |
-| ceres sparse_schur      |    19.77 |  3(3) |    6.59 |      5.49 | 0.4 |     3.051 |       11.39 |    16.4 |  3062.0482 |
-| ceres iterative_schur\* |    27.03 |  6(6) |    4.50 |         - |   - |         - |        6.97 |    12.8 |  3067.3849 |
-| symforce LM f64         |    26.58 |  3(3) |    8.86 |      5.91 | 0.3 |     3.281 |       15.42 |    29.1 |  3062.0482 |
-| symforce LM f32         |    31.36 |  4(4) |    7.84 |      5.69 | 0.2 |     3.162 |       14.89 |    24.8 |  3062.0500 |
-| g2o LM                  |    14.36 |  3(3) |    4.79 |      3.66 | 0.1 |     2.031 |        7.30 |    16.5 |  3062.0482 |
-| gtsam LM                |    30.28 |  3(3) |   10.09 |      9.72 | 0.2 |     5.399 |       11.50 |    47.5 |  3062.0482 |
+| arael LM f64            |     5.78 |  3(3) |    1.93 |      1.81 | 0.2 |     1.000 |        2.20 |    10.6 |  3062.0483 |
+| arael LM f32            |     4.51 |  3(3) |    1.50 |      1.43 | 0.3 |     0.787 |        1.71 |     9.2 |  3062.0482 |
+| arael CG f64\*          |    11.27 |  5(5) |    2.25 |         - |   - |         - |        1.92 |     9.3 |  3062.0484 |
+| arael CG f32\*          |    11.68 |  5(5) |    2.34 |         - |   - |         - |        1.55 |     8.1 |  3062.0486 |
+| factrs LM               |    34.07 |  3(3) |   11.36 |      9.23 | 0.6 |     5.087 |       15.45 |    25.6 |  3062.0482 |
+| ceres sparse_cholesky   |    19.42 |  3(3) |    6.47 |      5.72 | 0.5 |     3.156 |       10.62 |    17.0 |  3062.0482 |
+| ceres sparse_schur      |    19.86 |  3(3) |    6.62 |      5.56 | 0.4 |     3.065 |       11.54 |    16.4 |  3062.0482 |
+| ceres iterative_schur\* |    27.43 |  6(6) |    4.57 |         - |   - |         - |        7.05 |    12.8 |  3067.3849 |
+| symforce LM f64         |    27.44 |  3(3) |    9.15 |      5.94 | 0.3 |     3.274 |       15.67 |    29.1 |  3062.0482 |
+| symforce LM f32         |    32.18 |  4(4) |    8.05 |      5.75 | 0.2 |     3.169 |       15.23 |    24.9 |  3062.0500 |
+| g2o LM                  |    14.62 |  3(3) |    4.87 |      3.68 | 0.3 |     2.029 |        7.42 |    16.5 |  3062.0482 |
+| gtsam LM                |    31.26 |  3(3) |   10.42 |      9.94 | 0.7 |     5.481 |       11.85 |    47.6 |  3062.0482 |
 
 11/12 at the common optimum.
 
@@ -253,18 +256,18 @@ as it does the others.
 
 | system                  | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64            |    15.73 |   3(3) |    5.24 |      5.18 | 0.2 |     1.000 |        5.91 |    17.4 |  7065.8807 |
-| arael LM f32            |    12.13 |   3(3) |    4.04 |      3.90 | 0.2 |     0.752 |        4.61 |    13.2 |  7065.8846 |
-| arael CG f64\*          |    26.34 |   4(4) |    6.58 |         - |   - |         - |        4.46 |    14.6 |  7065.8849 |
-| arael CG f32\*          |    43.24 |   4(5) |    8.65 |         - |   - |         - |        3.77 |    11.4 |  7065.8921 |
-| factrs LM               |    76.72 |   3(3) |   25.57 |     22.45 | 1.3 |     4.332 |       36.20 |    51.4 |  7065.8806 |
-| ceres sparse_cholesky   |    49.00 |   3(3) |   16.33 |     14.64 | 0.4 |     2.825 |       26.08 |    28.4 |  7065.8809 |
-| ceres sparse_schur      |    54.45 |   3(3) |   18.15 |     15.43 | 0.2 |     2.977 |       30.64 |    27.9 |  7065.8809 |
-| ceres iterative_schur\* |   245.69 | 15(15) |   16.38 |         - |   - |         - |       16.16 |    18.4 |  7066.3200 |
-| symforce LM f64         |    82.00 |   3(3) |   27.33 |     19.88 | 0.1 |     3.835 |       43.34 |    61.2 |  7065.8806 |
-| symforce LM f32         |   116.78 |   5(5) |   23.36 |     19.14 | 0.2 |     3.694 |       42.02 |    53.5 |  7065.8881 |
-| g2o LM                  |    37.97 |   3(3) |   12.66 |      9.79 | 0.3 |     1.888 |       19.27 |    30.2 |  7065.8806 |
-| gtsam LM                |    83.80 |   3(3) |   27.93 |     27.93 | 0.4 |     5.389 |       31.05 |   107.3 |  7065.8806 |
+| arael LM f64            |    16.03 |   3(3) |    5.34 |      5.20 | 0.4 |     1.000 |        5.91 |    17.6 |  7065.8807 |
+| arael LM f32            |    12.39 |   3(3) |    4.13 |      3.96 | 0.3 |     0.763 |        4.64 |    13.5 |  7065.8842 |
+| arael CG f64\*          |    27.11 |   4(4) |    6.78 |         - |   - |         - |        4.49 |    14.6 |  7065.8849 |
+| arael CG f32\*          |    47.30 |   5(5) |    9.46 |         - |   - |         - |        3.81 |    11.6 |  7065.8828 |
+| factrs LM               |    77.15 |   3(3) |   25.72 |     21.38 | 0.3 |     4.114 |       34.17 |    51.2 |  7065.8806 |
+| ceres sparse_cholesky   |    48.76 |   3(3) |   16.25 |     14.67 | 0.4 |     2.823 |       26.03 |    28.5 |  7065.8809 |
+| ceres sparse_schur      |    55.44 |   3(3) |   18.48 |     15.47 | 0.1 |     2.977 |       30.62 |    27.9 |  7065.8809 |
+| ceres iterative_schur\* |   245.61 | 15(15) |   16.37 |         - |   - |         - |       16.26 |    18.5 |  7066.3200 |
+| symforce LM f64         |    82.97 |   3(3) |   27.66 |     19.88 | 0.2 |     3.827 |       43.46 |    61.3 |  7065.8806 |
+| symforce LM f32         |   117.19 |   5(5) |   23.44 |     19.07 | 0.5 |     3.670 |       42.05 |    53.6 |  7065.8881 |
+| g2o LM                  |    38.21 |   3(3) |   12.74 |      9.73 | 0.3 |     1.872 |       19.42 |    30.3 |  7065.8806 |
+| gtsam LM                |    85.45 |   3(3) |   28.48 |     27.99 | 0.3 |     5.388 |       31.27 |   107.3 |  7065.8806 |
 
 11/12 at the common optimum.
 
@@ -272,18 +275,18 @@ as it does the others.
 
 | system                  | total ms | iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64            |   119.44 |  3(3) |   39.81 |     39.16 | 0.1 |     1.000 |       42.57 |    58.6 | 24243.9095 |
-| arael LM f32            |    78.92 |  3(3) |   26.31 |     25.98 | 0.1 |     0.663 |       29.14 |    37.2 | 24243.9136 |
-| arael CG f64\*          |   155.24 |  4(4) |   38.81 |         - |   - |         - |       21.79 |    41.1 | 24243.9094 |
-| arael CG f32\*          |   159.34 |  4(4) |   39.83 |         - |   - |         - |       17.78 |    28.0 | 24243.9117 |
-| factrs LM               |   426.35 |  3(3) |  142.12 |    130.59 | 0.2 |     3.335 |      184.64 |   186.8 | 24243.9094 |
-| ceres sparse_cholesky   |   315.05 |  3(3) |  105.02 |     99.12 | 0.2 |     2.531 |      143.09 |   101.8 | 24243.9095 |
-| ceres sparse_schur      |   314.26 |  3(3) |  104.75 |     86.87 | 0.2 |     2.218 |      167.52 |    87.1 | 24243.9095 |
-| ceres iterative_schur\* |   530.81 |  9(9) |   58.98 |         - |   - |         - |       61.48 |    41.1 | 24244.9863 |
-| symforce LM f64         |   489.84 |  3(3) |  163.28 |    131.51 | 0.1 |     3.359 |      234.45 |   177.1 | 24243.9094 |
-| symforce LM f32         |   828.00 |  6(6) |  138.00 |    126.44 | 0.1 |     3.229 |      215.99 |   139.4 | 24244.0803 |
-| g2o LM                  |   234.11 |  3(3) |   78.04 |     63.28 | 0.1 |     1.616 |      114.66 |   114.3 | 24243.9094 |
-| gtsam LM                |   471.32 |  3(3) |  157.11 |    159.91 | 0.1 |     4.084 |      168.84 |   607.9 | 24243.9094 |
+| arael LM f64            |   120.46 |  3(3) |   40.15 |     39.36 | 0.5 |     1.000 |       42.69 |    58.8 | 24243.9095 |
+| arael LM f32            |    81.64 |  3(3) |   27.21 |     26.50 | 0.3 |     0.673 |       29.71 |    37.4 | 24243.9145 |
+| arael CG f64\*          |   155.16 |  4(4) |   38.79 |         - |   - |         - |       21.94 |    41.2 | 24243.9094 |
+| arael CG f32\*          |   175.40 |  4(4) |   43.85 |         - |   - |         - |       18.27 |    28.2 | 24243.9113 |
+| factrs LM               |   417.83 |  3(3) |  139.28 |    124.09 | 0.3 |     3.152 |      172.24 |   186.7 | 24243.9094 |
+| ceres sparse_cholesky   |   319.20 |  3(3) |  106.40 |     98.47 | 0.3 |     2.502 |      140.87 |   101.9 | 24243.9095 |
+| ceres sparse_schur      |   315.07 |  3(3) |  105.02 |     86.66 | 0.8 |     2.202 |      166.95 |    87.2 | 24243.9095 |
+| ceres iterative_schur\* |   541.91 |  9(9) |   60.21 |         - |   - |         - |       60.21 |    41.1 | 24244.9863 |
+| symforce LM f64         |   493.05 |  3(3) |  164.35 |    130.42 | 0.5 |     3.313 |      233.26 |   177.1 | 24243.9094 |
+| symforce LM f32         |   840.17 |  6(6) |  140.03 |    125.45 | 0.2 |     3.187 |      213.78 |   139.4 | 24244.0803 |
+| g2o LM                  |   239.15 |  3(3) |   79.72 |     63.56 | 0.4 |     1.615 |      114.15 |   114.3 | 24243.9094 |
+| gtsam LM                |   476.28 |  3(3) |  158.76 |    159.78 | 0.1 |     4.059 |      168.62 |   607.8 | 24243.9094 |
 
 11/12 at the common optimum.
 
@@ -291,18 +294,18 @@ as it does the others.
 
 | system                  | total ms | iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64            |   544.23 |  3(3) |  181.41 |    177.71 | 0.1 |     1.000 |      190.30 |   178.2 | 88696.1900 |
-| arael LM f32            |   362.23 |  3(3) |  120.74 |    116.73 | 0.1 |     0.657 |      129.57 |   108.7 | 88696.2081 |
-| arael CG f64\*          |   883.25 |  4(4) |  220.81 |         - |   - |         - |       96.45 |   132.6 | 88696.1898 |
-| arael CG f32\*          |  1394.20 |  4(5) |  278.84 |         - |   - |         - |       76.96 |    85.6 | 88696.2747 |
-| factrs LM               |  1065.85 |  3(3) |  355.28 |    298.08 | 1.2 |     1.677 |      492.34 |   473.5 | 88696.1896 |
-| ceres sparse_cholesky   |  1077.95 |  3(3) |  359.32 |    332.64 | 0.3 |     1.872 |      489.90 |   235.9 | 88696.1899 |
-| ceres sparse_schur      |  1473.83 |  3(3) |  491.28 |    386.21 | 0.2 |     2.173 |      791.47 |   284.3 | 88696.1899 |
-| ceres iterative_schur\* |  2548.40 |  8(8) |  318.55 |         - |   - |         - |      304.44 |   120.9 | 88699.3700 |
-| symforce LM f64         |  2581.61 |  3(3) |  860.54 |    712.80 | 0.1 |     4.011 |     1160.35 |   560.2 | 88696.1896 |
-| symforce LM f32         |  5804.43 |  8(8) |  725.55 |    677.68 | 0.1 |     3.813 |     1080.07 |   466.6 | 88697.5453 |
-| g2o LM                  |  1199.23 |  3(3) |  399.74 |    323.19 | 0.7 |     1.819 |      558.07 |   376.5 | 88696.1896 |
-| gtsam LM                |  1743.53 |  3(3) |  581.18 |    562.09 | 0.2 |     3.163 |      631.03 |  2570.8 | 88696.1896 |
+| arael LM f64            |   549.54 |  3(3) |  183.18 |    178.52 | 0.0 |     1.000 |      194.27 |   178.3 | 88696.1900 |
+| arael LM f32            |   373.83 |  3(3) |  124.61 |    120.59 | 0.5 |     0.676 |      133.62 |   109.2 | 88696.2067 |
+| arael CG f64\*          |   896.12 |  4(4) |  224.03 |         - |   - |         - |       97.45 |   132.8 | 88696.1898 |
+| arael CG f32\*          |  1149.91 |  5(5) |  229.98 |         - |   - |         - |       80.35 |    85.7 | 88696.2742 |
+| factrs LM               |  1122.78 |  3(3) |  374.26 |    312.12 | 0.4 |     1.748 |      511.35 |   473.4 | 88696.1896 |
+| ceres sparse_cholesky   |  1100.17 |  3(3) |  366.72 |    336.97 | 1.1 |     1.888 |      496.45 |   236.0 | 88696.1899 |
+| ceres sparse_schur      |  1496.25 |  3(3) |  498.75 |    394.00 | 0.4 |     2.207 |      807.45 |   284.4 | 88696.1899 |
+| ceres iterative_schur\* |  2568.41 |  8(8) |  321.05 |         - |   - |         - |      310.10 |   120.9 | 88699.3700 |
+| symforce LM f64         |  2625.33 |  3(3) |  875.11 |    716.55 | 0.1 |     4.014 |     1175.64 |   560.2 | 88696.1896 |
+| symforce LM f32         |  5864.96 |  8(8) |  733.12 |    680.75 | 0.1 |     3.813 |     1092.86 |   466.6 | 88697.5453 |
+| g2o LM                  |  1224.35 |  3(3) |  408.12 |    326.92 | 0.5 |     1.831 |      565.23 |   376.6 | 88696.1896 |
+| gtsam LM                |  1760.62 |  3(3) |  586.87 |    565.55 | 0.3 |     3.168 |      636.42 |  2570.8 | 88696.1896 |
 
 11/12 at the common optimum.
 
@@ -323,7 +326,7 @@ symforce f32 at 300 and 900 poses sits at the single-precision floor:
 0.06 m and 0.10 m from the f64 optimum (cost 24244.08 vs 24243.91 at 300),
 inside the relaxed f32 gate. Its f64 build is exact.
 
-### Loop closure (2026-12-23, 8 rounds)
+### Loop closure (2026-12-27, 4 rounds)
 
 The other two trajectories, where poses far apart in the ordering are tied
 together: a closed loop whose landmark visibility wraps across the seam
@@ -340,18 +343,18 @@ its whole-system `sparse_cholesky` beats its `sparse_schur` on both scenes.
 
 | system                  | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB | final cost |
 |-------------------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|-----------:|
-| arael LM f64            |   543.19 |   3(3) |  181.06 |    152.68 | 0.1 |     1.000 |      245.50 |   138.7 | 57925.6474 |
-| arael LM f32            |   367.51 |   3(3) |  122.50 |     96.76 | 0.5 |     0.634 |      182.58 |    87.3 | 57925.6637 |
-| arael CG f64\*          |   644.59 |   5(5) |  128.92 |         - |   - |         - |       65.58 |    93.8 | 57925.6474 |
-| arael CG f32\*          |   608.29 |   5(5) |  121.66 |         - |   - |         - |       51.86 |    60.9 | 57925.6549 |
-| factrs LM               |  1368.40 |   3(3) |  456.13 |    419.61 | 0.3 |     2.748 |      553.04 |   389.5 | 57925.6474 |
-| ceres sparse_cholesky   |  1037.72 |   3(3) |  345.91 |    335.20 | 0.3 |     2.195 |      444.49 |   216.4 | 57925.6501 |
-| ceres sparse_schur      |  1316.68 |   3(3) |  438.89 |    375.09 | 0.8 |     2.457 |      639.90 |   250.9 | 57925.6501 |
-| ceres iterative_schur\* |  1110.47 |   8(8) |  138.81 |         - |   - |         - |      191.59 |    83.6 | 57927.0403 |
-| symforce LM f64         |  1992.44 |   3(3) |  664.15 |    581.77 | 0.2 |     3.810 |      853.15 |   375.2 | 57925.6474 |
-| symforce LM f32         |  5604.58 | 10(10) |  560.46 |    545.21 | 0.3 |     3.571 |      780.11 |   376.8 | 57926.6285 |
-| g2o LM                  |  1109.64 |   3(3) |  369.88 |    322.37 | 0.3 |     2.111 |      482.73 |   317.4 | 57925.6474 |
-| gtsam LM                |  1782.72 |   3(3) |  594.24 |    598.70 | 0.2 |     3.921 |      628.53 |  1801.7 | 57925.6474 |
+| arael LM f64            |   547.38 |   3(3) |  182.46 |    153.11 | 0.1 |     1.000 |      247.28 |   138.8 | 57925.6474 |
+| arael LM f32            |   378.86 |   3(3) |  126.29 |     98.02 | 0.2 |     0.640 |      184.52 |    87.3 | 57925.6740 |
+| arael CG f64\*          |   650.50 |   5(5) |  130.10 |         - |   - |         - |       65.98 |    93.9 | 57925.6474 |
+| arael CG f32\*          |   630.82 |   5(5) |  126.16 |         - |   - |         - |       54.32 |    61.2 | 57925.6546 |
+| factrs LM               |  1424.62 |   3(3) |  474.87 |    428.48 | 0.3 |     2.799 |      567.09 |   389.4 | 57925.6474 |
+| ceres sparse_cholesky   |  1086.27 |   3(3) |  362.09 |    338.60 | 0.1 |     2.211 |      450.13 |   216.5 | 57925.6501 |
+| ceres sparse_schur      |  1344.46 |   3(3) |  448.15 |    378.02 | 0.1 |     2.469 |      650.19 |   251.0 | 57925.6501 |
+| ceres iterative_schur\* |  1125.45 |   8(8) |  140.68 |         - |   - |         - |      181.56 |    83.6 | 57927.0403 |
+| symforce LM f64         |  2053.89 |   3(3) |  684.63 |    588.61 | 0.1 |     3.844 |      864.36 |   375.1 | 57925.6474 |
+| symforce LM f32         |  5747.28 | 10(10) |  574.73 |    550.71 | 0.2 |     3.597 |      789.31 |   376.8 | 57926.6285 |
+| g2o LM                  |  1133.43 |   3(3) |  377.81 |    323.06 | 0.1 |     2.110 |      489.48 |   317.5 | 57925.6474 |
+| gtsam LM                |  1812.55 |   3(3) |  604.18 |    603.44 | 0.2 |     3.941 |      632.25 |  1801.7 | 57925.6474 |
 
 11/12 at the common optimum.
 
@@ -359,18 +362,18 @@ its whole-system `sparse_cholesky` beats its `sparse_schur` on both scenes.
 
 | system                  | total ms |  iters | ms/iter | full-iter | +-% | full-norm | 1st-iter ms | peak MB |  final cost |
 |-------------------------|---------:|-------:|--------:|----------:|----:|----------:|------------:|--------:|------------:|
-| arael LM f64            |  1192.80 |   3(3) |  397.60 |    321.71 | 0.1 |     1.000 |      569.23 |   291.0 | 129821.8662 |
-| arael LM f32            |   826.62 |   3(3) |  275.54 |    201.66 | 0.2 |     0.627 |      434.82 |   179.5 | 129821.9127 |
-| arael CG f64\*          |  2210.77 |   5(5) |  442.15 |         - |   - |         - |      190.48 |   213.9 | 129821.8658 |
-| arael CG f32\*          |  2033.04 |   5(5) |  406.61 |         - |   - |         - |      144.92 |   135.3 | 129821.8723 |
-| factrs LM               |  4544.44 |   3(3) | 1514.81 |   1424.10 | 0.2 |     4.427 |     1775.86 |   866.6 | 129821.8658 |
-| ceres sparse_cholesky   |  3729.20 |   3(3) | 1243.07 |   1202.32 | 0.1 |     3.737 |     1467.80 |   472.7 | 129821.8714 |
-| ceres sparse_schur      |  5529.44 |   3(3) | 1843.15 |   1650.71 | 0.1 |     5.131 |     2440.60 |   603.0 | 129821.8714 |
-| ceres iterative_schur\* |  2600.25 |   7(7) |  371.46 |         - |   - |         - |      461.67 |   174.3 | 129825.0723 |
-| symforce LM f64         |  5814.22 |   3(3) | 1938.07 |   1698.11 | 0.1 |     5.278 |     2422.69 |   831.9 | 129821.8658 |
-| symforce LM f32         | 21409.45 | 13(13) | 1646.88 |   1612.95 | 0.2 |     5.014 |     2185.21 |   802.7 | 129826.1223 |
-| g2o LM                  |  3778.70 |   3(3) | 1259.57 |   1101.79 | 0.4 |     3.425 |     1584.56 |   729.9 | 129821.8658 |
-| gtsam LM                |  5978.90 |   3(3) | 1992.97 |   1933.00 | 0.1 |     6.009 |     2133.60 |  4727.7 | 129821.8658 |
+| arael LM f64            |  1209.87 |   3(3) |  403.29 |    320.54 | 0.3 |     1.000 |      568.72 |   291.2 | 129821.8662 |
+| arael LM f32            |   846.66 |   3(3) |  282.22 |    201.89 | 0.1 |     0.630 |      442.67 |   179.6 | 129821.9207 |
+| arael CG f64\*          |  2229.88 |   5(5) |  445.98 |         - |   - |         - |      191.82 |   214.0 | 129821.8658 |
+| arael CG f32\*          |  2230.32 |   5(5) |  446.06 |         - |   - |         - |      152.32 |   135.4 | 129821.8734 |
+| factrs LM               |  4639.57 |   3(3) | 1546.52 |   1423.42 | 0.1 |     4.441 |     1809.26 |   866.5 | 129821.8658 |
+| ceres sparse_cholesky   |  3783.07 |   3(3) | 1261.02 |   1202.57 | 0.1 |     3.752 |     1473.11 |   472.6 | 129821.8714 |
+| ceres sparse_schur      |  5611.95 |   3(3) | 1870.65 |   1655.54 | 0.2 |     5.165 |     2451.22 |   603.0 | 129821.8714 |
+| ceres iterative_schur\* |  2613.93 |   7(7) |  373.42 |         - |   - |         - |      468.67 |   174.3 | 129825.0723 |
+| symforce LM f64         |  5855.07 |   3(3) | 1951.69 |   1698.58 | 0.1 |     5.299 |     2426.42 |   832.0 | 129821.8658 |
+| symforce LM f32         | 21556.26 | 13(13) | 1658.17 |   1613.86 | 0.1 |     5.035 |     2184.33 |   802.7 | 129826.1223 |
+| g2o LM                  |  3776.42 |   3(3) | 1258.81 |   1103.06 | 0.5 |     3.441 |     1586.35 |   729.9 | 129821.8658 |
+| gtsam LM                |  6009.39 |   3(3) | 2003.13 |   1936.72 | 0.4 |     6.042 |     2152.44 |  4727.7 | 129821.8658 |
 
 11/12 at the common optimum.
 
@@ -560,7 +563,7 @@ takes its SLAM panel from the 1200-pose figure-8 `full-iter` column at
 1, 2, 4 and 8 threads the same way, and its GPU bars from the arael rows
 of a run with `ARAEL_GPU` at 8 threads; the script lists the commands.
 
-## Covariance recovery (2026-08-05, Apple M4 Pro, single core)
+## Covariance recovery (2026-12-25, Apple M4 Pro, single core)
 
 Parameter covariance at the solution, `Sigma = 2 H^-1`, for poses (6-DOF) and
 landmarks (3-DOF):
@@ -581,27 +584,27 @@ Pose (6-DOF):
 
 | method | 1 | 2 | 8 | 32 | all (300) |
 |--------|--:|--:|--:|--:|--:|
-| arael PerQuery | 77.3 (65) | 80.4 (63) | 96.8 (52) | 161.4 (31) | 877.0 (6) |
-| arael AllMarginals | - | - | - | - | 215.8 (23) |
-| Ceres SPARSE_QR | 4013.2 (2) | 4018.9 (2) | 4086.5 (2) | 4311.8 (2) | 6967.7 (1) |
-| GTSAM Marginals | 191.7 (26) | 1286.4 (4) | 1976.9 (3) | 4767.9 (2) | 36438.6 (1) |
-| g2o computeMarginals | 2639.6 (2) | 2606.6 (2) | 3303.9 (2) | 4194.5 (2) | 4073.9 (2) |
+| arael PerQuery | 51.1 (97) | 53.8 (93) | 69.8 (72) | 133.8 (37) | 853.9 (6) |
+| arael AllMarginals | - | - | - | - | 199.4 (25) |
+| Ceres SPARSE_QR | 4286.0 (2) | 4178.4 (2) | 4404.0 (2) | 4543.5 (2) | 7160.2 (1) |
+| GTSAM Marginals | 201.2 (25) | 1391.7 (4) | 2056.6 (3) | 4919.5 (2) | 37787.2 (1) |
+| g2o computeMarginals | 2850.1 (2) | 2778.6 (2) | 3599.2 (2) | 4401.0 (2) | 4682.7 (2) |
 
 Landmark (3-DOF). `AllMarginals` is the same bulk pass (poses and landmarks together):
 
 | method | 1 | 2 | 8 | 32 | all (1200) |
 |--------|--:|--:|--:|--:|--:|
-| arael PerQuery | 77.4 (65) | 79.2 (64) | 89.7 (56) | 130.5 (39) | 2104.0 (3) |
-| arael AllMarginals | - | - | - | - | 215.8 (23) |
-| Ceres SPARSE_QR | 4009.4 (2) | 4022.4 (2) | 4062.3 (2) | 4234.4 (2) | * |
-| GTSAM Marginals | 457.7 (11) | 641.3 (8) | 2032.6 (3) | 4849.1 (2) | * |
+| arael PerQuery | 50.6 (99) | 52.5 (96) | 63.3 (79) | 105.6 (48) | 2169.0 (3) |
+| arael AllMarginals | - | - | - | - | 199.4 (25) |
+| Ceres SPARSE_QR | 4122.5 (2) | 4115.9 (2) | 4251.3 (2) | 4326.8 (2) | * |
+| GTSAM Marginals | 486.3 (11) | 676.4 (8) | 2129.0 (3) | 5012.3 (1) | * |
 
 A single marginal and the whole set, poses and landmarks, one bar per
 system (each cell on its own axis):
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.8.2/cov-dark.svg">
-  <img alt="2x2 bar charts of covariance-recovery time: poses (top) and landmarks (bottom), a single marginal (left) and all of them (right), comparing arael against Ceres, GTSAM and g2o" src="../charts/v0.8.2/cov-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/harakas/arael/master/benchmarks/charts/v0.11.0/cov-dark.svg">
+  <img alt="2x2 bar charts of covariance-recovery time: poses (top) and landmarks (bottom), a single marginal (left) and all of them (right), comparing arael against Ceres, GTSAM and g2o" src="../charts/v0.11.0/cov-light.svg">
 </picture>
 
 `BENCH_COV=1 cargo run --release` reproduces this
@@ -620,6 +623,7 @@ cmake -B cpp/build cpp && cmake --build cpp/build   # Ceres, g2o, GTSAM
 #   with ../cpp/symforce_iteration_times.patch applied before the build
 # (regenerate its factor headers with:
 #  symforce-venv/bin/python3 symforce_gen.py cpp/symforce_gen)
+./run_here.sh                                       # rebuild, then the S-curve and loop-closure tables
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1     # before load; see ../README.md
 ROUNDS=32 cargo run --release                       # 60 poses (default)
 SLAM_POSES=300 ROUNDS=32 cargo run --release

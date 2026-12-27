@@ -21,19 +21,19 @@
 # over the rounds. Their difference is the setup, which the second chart draws.
 # kind: "arael" solid blue bar, "other" neutral bar.
 PANELS = [
-    # 2026-12-23, 8 rounds (benchmarks/slam README, 1200-pose figure-8
+    # 2026-12-27, 4 rounds (benchmarks/slam README, 1200-pose figure-8
     # table). Best validated configuration per system: Ceres is sparse_cholesky
     # (its sparse_schur is slower on this scene, and iterative_schur is inexact
     # and misses the gate), SymForce is f64. The arael CG rows are inexact too,
     # and have no full-iter to plot.
     ("Landmark SLAM -- 1200 poses, 21.6k params (Apple M4 Pro)", 1, [
-        ("arael (f32)", 201.66, 434.82, "arael"),
-        ("arael (f64)", 321.71, 569.23, "arael"),
-        ("g2o (LM)", 1101.79, 1584.56, "other"),
-        ("Ceres (LM)", 1202.32, 1467.80, "other"),
-        ("factrs (LM)", 1424.10, 1775.86, "other"),
-        ("SymForce (f64)", 1698.11, 2422.69, "other"),
-        ("GTSAM (LM)", 1933.00, 2133.60, "other"),
+        ("arael (f32)", 201.89, 442.67, "arael"),
+        ("arael (f64)", 320.54, 568.72, "arael"),
+        ("g2o (LM)", 1103.06, 1586.35, "other"),
+        ("Ceres (LM)", 1202.57, 1473.11, "other"),
+        ("factrs (LM)", 1423.42, 1809.26, "other"),
+        ("SymForce (f64)", 1698.58, 2426.42, "other"),
+        ("GTSAM (LM)", 1936.72, 2152.44, "other"),
     ]),
     # 2026-12-25, 32 rounds (benchmarks/loc README, Pi 5 table). Best
     # validated configuration per system: Ceres is sparse_cholesky (a fixed
@@ -55,12 +55,12 @@ PANELS = [
 # Per panel: (title, value decimals, [(label, peak_mb, kind)])
 MEM_PANELS = [
     ("Landmark SLAM -- peak process memory", 1, [
-        ("arael (f32)", 179.5, "arael"),
-        ("arael (f64)", 291.0, "arael"),
-        ("Ceres (LM)", 472.7, "other"),
+        ("arael (f32)", 179.6, "arael"),
+        ("arael (f64)", 291.2, "arael"),
+        ("Ceres (LM)", 472.6, "other"),
         ("g2o (LM)", 729.9, "other"),
-        ("SymForce (f64)", 831.9, "other"),
-        ("factrs (LM)", 866.6, "other"),
+        ("SymForce (f64)", 832.0, "other"),
+        ("factrs (LM)", 866.5, "other"),
         ("GTSAM (LM)", 4727.7, "other"),
     ]),
     ("Localization -- peak process memory", 1, [

@@ -18,29 +18,29 @@ DNF = None   # a cell a system does not finish within the 120 s cap
 # Per panel: (title, [(label, ms_or_DNF, kind)]). Rows sorted fastest
 # first; arael's two methods (per-query and the bulk AllMarginals pass)
 # are both highlighted. g2o marginalizes landmarks away, so it recovers
-# poses only -- absent from the landmark rows.
+# poses only -- absent from the landmark rows. 2026-12-25.
 PANELS = [
     ("Pose marginals -- single query", 5000.0, 1000.0, [
-        ("arael PerQuery", 77.3, "arael"),
-        ("GTSAM", 191.7, "other"),
-        ("g2o", 2639.6, "other"),
-        ("Ceres", 4013.2, "other"),
+        ("arael PerQuery", 51.1, "arael"),
+        ("GTSAM", 201.2, "other"),
+        ("g2o", 2850.1, "other"),
+        ("Ceres", 4286.0, "other"),
     ]),
     ("Pose marginals -- all 300 poses", 8000.0, 2000.0, [
-        ("arael AllMarg", 215.8, "arael"),
-        ("arael PerQuery", 877.0, "arael"),
-        ("g2o", 4073.9, "other"),
-        ("Ceres", 6967.7, "other"),
-        ("GTSAM", 36438.6, "other"),
+        ("arael AllMarg", 199.4, "arael"),
+        ("arael PerQuery", 853.9, "arael"),
+        ("g2o", 4682.7, "other"),
+        ("Ceres", 7160.2, "other"),
+        ("GTSAM", 37787.2, "other"),
     ]),
     ("Landmark marginals -- single query", 5000.0, 1000.0, [
-        ("arael PerQuery", 77.4, "arael"),
-        ("GTSAM", 457.7, "other"),
-        ("Ceres", 4009.4, "other"),
+        ("arael PerQuery", 50.6, "arael"),
+        ("GTSAM", 486.3, "other"),
+        ("Ceres", 4122.5, "other"),
     ]),
     ("Landmark marginals -- all 1200 landmarks", 3000.0, 1000.0, [
-        ("arael AllMarg", 215.8, "arael"),
-        ("arael PerQuery", 2104.0, "arael"),
+        ("arael AllMarg", 199.4, "arael"),
+        ("arael PerQuery", 2169.0, "arael"),
         ("Ceres", DNF, "other"),
         ("GTSAM", DNF, "other"),
     ]),

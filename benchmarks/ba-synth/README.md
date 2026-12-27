@@ -201,6 +201,76 @@ that ran.
 | arael LM f64 schur-cg (CUDA) | out of device memory (the device assembly's setup) | | | | | |
 | arael LM f32 schur-cg (CUDA) | 5236.70 | 5(5) | - | 4190.00 | 5717.0 | 7231095.8040 |
 
+## Results on one core (2026-12-27, Apple M4 Pro, single core enforced by the harness, 3 interleaved rounds)
+
+arael 0.11.0 (this tree), Ceres 2.2.0 (Ubuntu's), seed 1; `run_here.sh` runs
+these tables. Every preset validates every row.
+
+### dslr (one core)
+
+| system | total ms | iters | full-iter | 1st-iter ms | peak MB | final cost |
+|---|---:|---:|---:|---:|---:|---:|
+| arael LM f64 schur | 235.44 | 4(4) | 51.15 | 80.85 | 153.6 | 201443.1962 |
+| arael LM f32 schur | 198.36 | 4(4) | 43.51 | 68.42 | 111.1 | 201443.2793 |
+| arael LM f64 schur-cg | 283.38 | 5(5) | - | 79.91 | 153.4 | 201443.8652 |
+| arael LM f32 schur-cg | 244.02 | 5(5) | - | 67.77 | 110.9 | 201443.9516 |
+| arael LM f64 sparse | 361.63 | 4(4) | 80.10 | 120.26 | 194.0 | 201443.1962 |
+| ceres dense_schur | 777.40 | 4(4) | 177.57 | 317.95 | 233.5 | 201444.7986 |
+| ceres sparse_schur | 1058.86 | 4(4) | 213.45 | 504.80 | 235.4 | 201444.7986 |
+| ceres iterative_schur | 6265.30 | 8(8) | - | 268.12 | 222.2 | 201443.7600 |
+
+### rig4 (one core)
+
+| system | total ms | iters | full-iter | 1st-iter ms | peak MB | final cost |
+|---|---:|---:|---:|---:|---:|---:|
+| arael LM f64 schur | 1582.76 | 4(4) | 363.65 | 496.23 | 480.4 | 714477.2690 |
+| arael LM f32 schur | 1306.85 | 4(4) | 295.48 | 416.00 | 334.2 | 714477.2884 |
+| arael LM f64 schur-cg | 1938.18 | 5(5) | - | 488.82 | 479.2 | 714477.1590 |
+| arael LM f32 schur-cg | 1611.67 | 5(5) | - | 413.10 | 334.2 | 714477.1624 |
+| arael LM f64 sparse | 2881.31 | 4(4) | 678.36 | 835.20 | 640.0 | 714477.2690 |
+| ceres dense_schur | 5242.47 | 4(4) | 1231.98 | 1831.50 | 786.5 | 714479.9328 |
+| ceres sparse_schur | 8719.30 | 4(4) | 1482.23 | 4599.17 | 798.9 | 714479.9328 |
+| ceres iterative_schur | 15778.03 | 9(9) | - | 1088.59 | 719.1 | 714558.3154 |
+
+### stereo-pinhole (one core)
+
+| system | total ms | iters | full-iter | 1st-iter ms | peak MB | final cost |
+|---|---:|---:|---:|---:|---:|---:|
+| arael LM f64 schur | 1332.66 | 4(4) | 310.37 | 410.24 | 431.3 | 263867.9484 |
+| arael LM f32 schur | 1105.26 | 4(4) | 252.55 | 340.84 | 299.3 | 263867.9471 |
+| arael LM f64 schur-cg | 1599.53 | 5(5) | - | 379.84 | 413.6 | 263867.2301 |
+| arael LM f32 schur-cg | 1346.80 | 5(5) | - | 326.67 | 285.9 | 263867.2357 |
+| arael LM f64 sparse | 2234.53 | 4(4) | 526.32 | 647.08 | 507.9 | 263867.9484 |
+| ceres dense_schur | 5001.93 | 4(4) | 1203.97 | 1897.26 | 628.0 | 263870.3519 |
+| ceres sparse_schur | 7424.34 | 4(4) | 1353.89 | 3814.09 | 635.9 | 263870.3519 |
+| ceres iterative_schur | 13727.96 | 7(7) | - | 1233.55 | 547.3 | 263866.9989 |
+
+### stereo-fisheye (one core)
+
+| system | total ms | iters | full-iter | 1st-iter ms | peak MB | final cost |
+|---|---:|---:|---:|---:|---:|---:|
+| arael LM f64 schur | 2323.25 | 3(3) | 711.51 | 884.17 | 647.6 | 289890.3435 |
+| arael LM f32 schur | 1906.57 | 3(3) | 579.90 | 738.49 | 430.2 | 289890.3454 |
+| arael LM f64 schur-cg | 2890.56 | 4(4) | - | 835.82 | 622.6 | 289890.1538 |
+| arael LM f32 schur-cg | 2432.28 | 4(4) | - | 717.64 | 417.8 | 289890.1526 |
+| arael LM f64 sparse | 4516.60 | 3(3) | 1436.44 | 1626.33 | 773.1 | 289890.3435 |
+| ceres dense_schur | 8139.52 | 3(3) | 2583.66 | 3694.49 | 968.2 | 289891.5020 |
+| ceres sparse_schur | 13947.25 | 3(3) | 3008.36 | 8664.10 | 999.2 | 289891.5020 |
+| ceres iterative_schur | 12378.18 | 7(7) | - | 2023.63 | 863.1 | 289890.3250 |
+
+### dslr-fisheye (one core)
+
+| system | total ms | iters | full-iter | 1st-iter ms | peak MB | final cost |
+|---|---:|---:|---:|---:|---:|---:|
+| arael LM f64 schur | 429.33 | 6(6) | 66.78 | 93.47 | 145.1 | 71644.6637 |
+| arael LM f32 schur | 383.35 | 6(6) | 60.92 | 78.13 | 96.1 | 71644.7153 |
+| arael LM f64 schur-cg | 500.26 | 7(7) | - | 92.96 | 145.3 | 71644.6636 |
+| arael LM f32 schur-cg | 444.09 | 7(7) | - | 77.29 | 96.1 | 71644.7604 |
+| arael LM f64 sparse | 634.57 | 6(6) | 99.70 | 133.01 | 189.3 | 71644.6637 |
+| ceres dense_schur | 1419.18 | 6(6) | 228.34 | 416.06 | 177.2 | 71644.7320 |
+| ceres sparse_schur | 1641.54 | 6(6) | 252.36 | 527.49 | 177.7 | 71644.7320 |
+| ceres iterative_schur | 6374.19 | 8(8) | - | 360.90 | 170.0 | 71645.0422 |
+
 ## Running
 
 The Ceres runner needs Ceres:
@@ -210,6 +280,7 @@ cmake -B cpp/build cpp && cmake --build cpp/build
 # a vcpkg Ceres: -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 #                -DVCPKG_INSTALLED_DIR=<installed> -DVCPKG_TARGET_TRIPLET=<triplet>
 cargo run -r
+./run_here.sh     # rebuild, then the one-core tables above
 ```
 
 | variable | meaning | default |

@@ -26,39 +26,39 @@ This is the same maneuver as the `aerobatics_slam_barrel_roll_and_immelmann`
 test in `tests/euler_param.rs`, and the three-way convergence is pinned by
 `tests/rot_param_compare.rs`.
 
-## Results (Apple M4 Pro, median of 20 rounds)
+## Results (2026-12-27, Apple M4 Pro, median of 20 rounds)
 
 313 poses, 312 relative-rotation constraints.
 
 | parameterization        | iters | accepted | total ms | ms/iter | final cost |
 |-------------------------|------:|---------:|---------:|--------:|-----------:|
-| `SimpleEulerAngleParam` |   285 |      171 |     23.8 |   0.083 |    2.2e-26 |
-| `EulerAngleParam`       |    81 |       51 |      9.4 |   0.116 |    6.4e-26 |
-| `QuaternionParam`       |    52 |       32 |      6.1 |   0.117 |    1.5e-26 |
+| `SimpleEulerAngleParam` |   285 |      171 |     20.3 |   0.071 |    2.2e-26 |
+| `EulerAngleParam`       |    81 |       51 |      6.2 |   0.076 |    1.5e-27 |
+| `QuaternionParam`       |    33 |       33 |      2.7 |   0.083 |    1.7e-26 |
 
 All three reach the same trajectory (final cost at the f64 floor, per-pose
 orientation recovered to better than 1e-4). What differs is the iteration
 count, and with it the total time:
 
-- **`QuaternionParam` wins on both** -- 52 iterations, 6.1 ms. Its
-  rotation-vector (exp-map) delta is isotropic (equal conditioning in every
-  direction) and the exponential map is exact, so LM's quadratic model stays
-  accurate step to step.
-- **`EulerAngleParam`** takes 81 iterations / 9.4 ms. Re-centering keeps its
+- **`QuaternionParam` wins on both** -- 33 iterations, 2.7 ms, and no step
+  rejected. Its rotation-vector (exp-map) delta is isotropic (equal
+  conditioning in every direction) and the exponential map is exact, so LM's
+  quadratic model stays accurate step to step.
+- **`EulerAngleParam`** takes 81 iterations / 6.2 ms. Re-centering keeps its
   delta near zero, dodging the gimbal, but the euler-angle delta is still
   anisotropic, so the model is a little worse and it needs more steps.
-- **`SimpleEulerAngleParam`** takes 285 iterations / 23.8 ms -- 3.9x slower than
-  quaternion despite being the **cheapest per iteration** (0.083 ms/iter, no
+- **`SimpleEulerAngleParam`** takes 285 iterations / 20.3 ms -- 7.4x slower than
+  quaternion despite being the **cheapest per iteration** (0.071 ms/iter, no
   re-centering, division-free rotation). It optimizes the angles directly, so
   near every pitch = 90 passage the Jacobian degenerates (gimbal lock); 114 of
   its 285 steps are rejected as LM inflates lambda to fight the ill-conditioning.
 
 So the per-iteration ranking (simple cheapest) inverts on total time (simple
-slowest): cheap steps are false economy when you need 5.5x as many of them.
+slowest): cheap steps are false economy when you need 8.6x as many of them.
 
 ## When this matters (and when it does not)
 
-**This 5.5x gap is a worst case, not a typical solve.** It is manufactured by
+**This 8.6x gap is a worst case, not a typical solve.** It is manufactured by
 an adversarial setup: every pose initialized at identity, maximally far from a
 trajectory that accumulates thousands of degrees, solved as one batch, with the
 path deliberately crossing the gimbal over and over. A properly engineered
@@ -99,6 +99,7 @@ total time.
 ## Running
 
 ```sh
+./run_here.sh                  # rebuild, then the table above
 cargo run --release            # median of 20 rounds
 ROUNDS=50 cargo run --release
 ```
