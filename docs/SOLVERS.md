@@ -862,7 +862,7 @@ sweeps on arael's own worker threads.
 
 ```toml
 [dependencies]
-arael = { version = "0.10", features = ["threads"] }
+arael = { version = "0.11", features = ["threads"] }
 ```
 
 ```rust,ignore
@@ -1032,7 +1032,7 @@ without that GPU. Several features can be on at once.
 
 ```toml
 [dependencies]
-arael = { version = "0.10", features = ["gpu-cuda", "gpu-hip"] }
+arael = { version = "0.11", features = ["gpu-cuda", "gpu-hip"] }
 ```
 
 A solve runs on a GPU when its backend is given one:

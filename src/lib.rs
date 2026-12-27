@@ -1337,7 +1337,7 @@
 //! factorization run on several threads:
 //!
 //! ```toml
-//! arael = { version = "0.10", features = ["threads"] }
+//! arael = { version = "0.11", features = ["threads"] }
 //! ```
 //!
 //! ```no_run
