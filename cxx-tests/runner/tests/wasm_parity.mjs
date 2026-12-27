@@ -65,6 +65,7 @@ p("schur_grouping_width", sparse.schurGroupingMaxWidth);
 p("schur_grouping_l2", sparse.schurGroupingL2Factor);
 p("schur_short_sums", sparse.schurShortSums ? 1 : 0);
 p("grouping_status_order", w.SchurGroupingStatus.ExplicitOrdering);
+p("grouping_status_other", w.SchurGroupingStatus.Other);
 sparse.schurGrouping = w.SchurGrouping.Auto;
 p("schur_grouping_auto", sparse.schurGrouping);
 sparse.free();
@@ -131,3 +132,10 @@ w.setLogLevel(w.LogLevel.Warn);
 p("log_sink_reset", log.second === replaced ? 1 : 0);
 p("log_console", lines.length > 0
   && lines.every((s) => typeof s === "string" && s.startsWith("[arael INFO] ")) ? 1 : 0);
+
+// The plan names why grouping was skipped.
+const grouped = new w.SparseOptions();
+grouped.schur = w.SchurPolicy.Force;
+grouped.ordering = w.SolveOrdering.Natural;
+grouped.schurGrouping = w.SchurGrouping.Auto;
+p("plan_grouping_status", fit.solveSparse(cfg, grouped).plan().groupingStatus);

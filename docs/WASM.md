@@ -193,7 +193,7 @@ first assembly, the model holds the parameters it stopped at ([Solve
 failures](SOLVERS.md#solve-failures)). `LmStatus.Other` is a status
 newer than this interface; `statusName` names it. The other enums the
 interface reports back (`ReducedOrdering`, `CovOrdering`, `CovMode`,
-`SolveOrdering`) have an `Other` value the same way. A Rust panic is fatal
+`SolveOrdering`, `SchurGroupingStatus`) have an `Other` value the same way. A Rust panic is fatal
 to the WebAssembly instance and is printed to the console first.
 
 `LmSession` keeps a backend and what it learns about the problem's

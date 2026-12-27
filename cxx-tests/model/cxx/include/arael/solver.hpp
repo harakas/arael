@@ -313,23 +313,22 @@ enum class SchurGroupingStatus : uint32_t {
     AutomaticPolicy = 3,
     Iterative = 4,
     ExplicitOrdering = 5,
-    MixedPrecision = 6,
-    TooFewKept = 7,
-    OddKeptCount = 8,
-    NoCandidates = 9,
-    Incomplete = 10,
-    SharedBlock = 11,
-    InvalidEndpoint = 12,
-    WidthLimit = 13,
-    Cache = 14,
-    DeviceLimit = 15,
-    ExtraEdge = 16,
-    MissingEdge = 17,
-    DifferentNeighbors = 18,
-    NoNeighbors = 19,
-    IndexOverflow = 20,
-    InvalidStructure = 21,
-    Declined = 22,
+    TooFewKept = 6,
+    NoCandidates = 7,
+    SharedBlock = 8,
+    InvalidEndpoint = 9,
+    WidthLimit = 10,
+    Cache = 11,
+    DeviceLimit = 12,
+    ExtraEdge = 13,
+    MissingEdge = 14,
+    DifferentNeighbors = 15,
+    NoNeighbors = 16,
+    IndexOverflow = 17,
+    InvalidStructure = 18,
+    Declined = 19,
+    /// A value newer than this interface.
+    Other = 20,
 };
 
 /// How the reduced Schur system is solved (mirrors arael's
@@ -931,4 +930,4 @@ struct CovError {
 
 } // namespace arael
 
-namespace arael { constexpr unsigned solver_abi_revision = 2; }
+namespace arael { constexpr unsigned solver_abi_revision = 3; }

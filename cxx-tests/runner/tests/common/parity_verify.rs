@@ -369,7 +369,8 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert!(p11.envelope, "Always with a natural order must take the envelope");
         assert_eq!(g("opt_reduced"), p11.reduced as u8 as f64);
         assert_eq!(g("opt_grouped_pairs"), p11.grouped_pairs as f64);
-        assert_eq!(g("opt_grouping_status"), p11.grouping.status as u32 as f64);
+        assert_eq!(p11.grouping.status, arael::simple_lm::SchurGroupingStatus::ExplicitOrdering);
+        assert_eq!(g("opt_grouping_status"), 5.0);
         assert_eq!(g("opt_grouping_candidates"), p11.grouping.candidates as f64);
         assert_eq!(g("opt_grouping_width"), p11.grouping.width as f64);
         assert_eq!(g("opt_envelope"), p11.envelope as u8 as f64);

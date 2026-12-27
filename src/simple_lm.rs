@@ -6995,8 +6995,9 @@ impl SchurPlan {
         use SchurGroupingStatus::*;
         match status {
             Off => "off".into(),
-            NoReduction | AutomaticPolicy | Iterative | ExplicitOrdering | MixedPrecision
-                | TooFewKept => format!("auto skipped ({status})"),
+            NoReduction | AutomaticPolicy | Iterative | ExplicitOrdering | TooFewKept => {
+                format!("auto skipped ({status})")
+            }
             Grouped => format!("auto grouped {} of {candidates} candidate pairs, max live width {width}", self.grouped_pairs),
             _ => {
                 let width = if width == 0 { String::new() } else { format!(", max live width {width}") };

@@ -405,8 +405,8 @@ step, including on the final cost check. `e.failure.lowest` and
 names its source and value. Invalid `initial_lambda` or `lambda_floor`
 settings leave the model unchanged. `OTHER` describes a kind newer than
 this interface. Every enum
-the interface reports back (`LmStatus`, the orderings, the GPU
-report's) has an `OTHER` value the same way.
+the interface reports back (`LmStatus`, `SchurGroupingStatus`, the
+orderings, the GPU report's) has an `OTHER` value the same way.
 
 ```python
 try:

@@ -21,6 +21,10 @@
 use crate::ir::{Field, Model, Type, snake};
 use crate::leaves::{Leaf, LeafTy, leaves, mask_words, record_slots};
 
+/// The function that gives a SchurGroupingStatus its tag, pasted into the C
+/// and the WebAssembly shim. tests/grouping_status.rs compiles the same file.
+pub(crate) const GROUPING_STATUS_TAG: &str = include_str!("grouping_status_tag.rs");
+
 fn scalar_c(of: &str) -> Option<&'static str> {
     Some(match of {
         "f64" => "f64",
@@ -2034,6 +2038,7 @@ pub struct CSchurPlan {{
     /// mixed_precision.
     pub refinement_shortfalls: COptU32,
     pub grouped_pairs: u32,
+    /// SchurGroupingStatus; 20 Other, a value newer than this interface.
     pub grouping_status: u32,
     pub grouping_candidates: u32,
     pub grouping_width: u32,
@@ -2109,6 +2114,7 @@ fn c_gpu_info(g: &arael::simple_lm::GpuInfo) -> CGpuInfo {{
     }}
 }}
 
+{GROUPING_STATUS_TAG}
 unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {{
     use arael::simple_lm::ReducedOrdering;
     let od = |o: Option<f64>| match o {{
@@ -2121,7 +2127,7 @@ unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {{
         eliminated_params: p.eliminated_params as u32,
         kept_params: p.kept_params as u32,
         grouped_pairs: p.grouped_pairs as u32,
-        grouping_status: p.grouping.status as u32,
+        grouping_status: grouping_status_tag(p.grouping.status),
         grouping_candidates: p.grouping.candidates as u32,
         grouping_width: p.grouping.width as u32,
         fill_ratio: od(p.fill_ratio),

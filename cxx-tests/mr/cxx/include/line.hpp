@@ -20,7 +20,7 @@
 
 namespace cxx_mr::line {
 
-static_assert(arael::solver_abi_revision == 2,
+static_assert(arael::solver_abi_revision == 3,
               "Line and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
@@ -195,8 +195,8 @@ int32_t line_session_assemble_covariance_with(LineSession*, Line*, uint32_t, uin
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = line_arael_abi();
-        if (!actual || std::strcmp(actual, "2:0491ab4cbb4dff31a9482cfcb2e20872") != 0)
-            throw std::runtime_error(std::string("Line ABI mismatch, expected 2:0491ab4cbb4dff31a9482cfcb2e20872, got ") +
+        if (!actual || std::strcmp(actual, "3:0491ab4cbb4dff31a9482cfcb2e20872") != 0)
+            throw std::runtime_error(std::string("Line ABI mismatch, expected 3:0491ab4cbb4dff31a9482cfcb2e20872, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;

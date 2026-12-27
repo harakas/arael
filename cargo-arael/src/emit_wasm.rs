@@ -6,6 +6,7 @@
 //! objects, bulk access as typed arrays, and the solver surface
 //! (config, options, session, result, covariance) as classes.
 
+use crate::emit_ffi::GROUPING_STATUS_TAG;
 use crate::ir::{snake, Field, Model, Type};
 use crate::leaves::{leaves, Leaf, LeafTy};
 
@@ -879,23 +880,22 @@ pub enum JsSchurGroupingStatus {{
     AutomaticPolicy = 3,
     Iterative = 4,
     ExplicitOrdering = 5,
-    MixedPrecision = 6,
-    TooFewKept = 7,
-    OddKeptCount = 8,
-    NoCandidates = 9,
-    Incomplete = 10,
-    SharedBlock = 11,
-    InvalidEndpoint = 12,
-    WidthLimit = 13,
-    Cache = 14,
-    DeviceLimit = 15,
-    ExtraEdge = 16,
-    MissingEdge = 17,
-    DifferentNeighbors = 18,
-    NoNeighbors = 19,
-    IndexOverflow = 20,
-    InvalidStructure = 21,
-    Declined = 22,
+    TooFewKept = 6,
+    NoCandidates = 7,
+    SharedBlock = 8,
+    InvalidEndpoint = 9,
+    WidthLimit = 10,
+    Cache = 11,
+    DeviceLimit = 12,
+    ExtraEdge = 13,
+    MissingEdge = 14,
+    DifferentNeighbors = 15,
+    NoNeighbors = 16,
+    IndexOverflow = 17,
+    InvalidStructure = 18,
+    Declined = 19,
+    /// A value newer than this interface.
+    Other = 20,
 }}
 
 /// The block supernodal Cholesky (the `blockSupernodal` tag).
@@ -1297,7 +1297,7 @@ impl {res} {{
         js_set(&o, \"eliminatedParams\", &JsValue::from_f64(p.eliminated_params as f64));
         js_set(&o, \"keptParams\", &JsValue::from_f64(p.kept_params as f64));
         js_set(&o, \"groupedPairs\", &JsValue::from_f64(p.grouped_pairs as f64));
-        js_set(&o, \"groupingStatus\", &JsValue::from_f64(p.grouping.status as u32 as f64));
+        js_set(&o, \"groupingStatus\", &JsValue::from_f64(grouping_status_tag(p.grouping.status) as f64));
         js_set(&o, \"groupingCandidates\", &JsValue::from_f64(p.grouping.candidates as f64));
         js_set(&o, \"groupingWidth\", &JsValue::from_f64(p.grouping.width as f64));
         js_set(&o, \"fillRatio\", &js_opt(p.fill_ratio));
@@ -1975,6 +1975,8 @@ use arael::simple_lm::{{LmProblem, LmStatus, RootProblem, SparseFaer, SparseFaer
 use {model_crate} as m;
 ", roots.join(" / "), if multi { "s" } else { "" });
     out.push_str(PRELUDE);
+    out.push('\n');
+    out.push_str(GROUPING_STATUS_TAG);
     for model in models {
         let cx = Ctx {
             model,

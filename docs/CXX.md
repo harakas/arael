@@ -449,9 +449,9 @@ f.points().get_pos(0, pos.data(), pos.size());   // after the solve
   was NaN or infinite. The message names its source and value. Invalid
   `initial_lambda` or `lambda_floor` settings leave the model unchanged.
   `Other` describes a kind newer than this interface. Every enum the interface
-  reports back (`LmStatus`, the orderings, the GPU report's) has an
-  `Other` value the same way. A caught Rust panic (a stale ref, an unguarded
-  Option read, a bad options tag) throws `arael::PanicError` with the
+  reports back (`LmStatus`, `SchurGroupingStatus`, the orderings, the GPU
+  report's) has an `Other` value the same way. A caught Rust panic (a stale
+  ref, an unguarded Option read, a bad options tag) throws `arael::PanicError` with the
   panic text; the model's parameters are unchanged and a session in
   use was invalidated. `validate()` returns the diagnostic text (""
   when clean).

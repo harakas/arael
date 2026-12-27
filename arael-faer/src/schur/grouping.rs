@@ -15,61 +15,51 @@ pub enum SchurGrouping {
     Auto,
 }
 
-/// Outcome of pairing kept blocks. Values are also used by the exported interfaces.
+/// Outcome of pairing kept blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[repr(u32)]
 pub enum SchurGroupingStatus {
     /// Off.
     #[default]
-    Off = 0,
+    Off,
     /// Grouped.
-    Grouped = 1,
+    Grouped,
     /// No Schur reduction.
-    NoReduction = 2,
+    NoReduction,
     /// Schur policy is Auto, grouping requires Force.
-    AutomaticPolicy = 3,
+    AutomaticPolicy,
     /// Iterative Schur method.
-    Iterative = 4,
+    Iterative,
     /// Explicit ordering.
-    ExplicitOrdering = 5,
-    /// Not reported: grouping runs under mixed precision. The code stays
-    /// so that the C, C++, Python and WebAssembly values keep their numbers.
-    MixedPrecision = 6,
+    ExplicitOrdering,
     /// Fewer than two kept blocks.
-    TooFewKept = 7,
-    /// Not reported: a kept block without a partner is grouped alone. The
-    /// code stays so that the exported interfaces keep their numbers.
-    OddKeptCount = 8,
+    TooFewKept,
     /// Model supplied no candidate pairs.
-    NoCandidates = 9,
-    /// Not reported: kept blocks no pair covers are grouped alone. The
-    /// code stays so that the exported interfaces keep their numbers.
-    Incomplete = 10,
+    NoCandidates,
     /// A kept block has multiple partners.
-    SharedBlock = 11,
+    SharedBlock,
     /// Pair does not name two distinct kept blocks.
-    InvalidEndpoint = 12,
+    InvalidEndpoint,
     /// Combined width exceeds the configured limit.
-    WidthLimit = 13,
+    WidthLimit,
     /// Wide products with couplings that fit the L2 threshold.
-    Cache = 14,
+    Cache,
     /// Grouped tile exceeds device limits.
-    DeviceLimit = 15,
+    DeviceLimit,
     /// Edge between kept blocks of different groups.
-    ExtraEdge = 16,
+    ExtraEdge,
     /// Missing edge within a proposed pair.
-    MissingEdge = 17,
+    MissingEdge,
     /// Partners have different eliminated neighbors.
-    DifferentNeighbors = 18,
+    DifferentNeighbors,
     /// A group has no eliminated neighbors.
-    NoNeighbors = 19,
+    NoNeighbors,
     /// Grouped indices exceed storage limits.
-    IndexOverflow = 20,
+    IndexOverflow,
     /// Invalid partition, diagonal or elimination set.
-    InvalidStructure = 21,
+    InvalidStructure,
     /// Layout declined by cost policy.
-    Declined = 22,
+    Declined,
 }
 
 impl core::fmt::Display for SchurGroupingStatus {
@@ -81,11 +71,8 @@ impl core::fmt::Display for SchurGroupingStatus {
             Self::AutomaticPolicy => "Schur policy is Auto, grouping requires Force",
             Self::Iterative => "iterative Schur method",
             Self::ExplicitOrdering => "explicit ordering",
-            Self::MixedPrecision => "mixed precision requested",
             Self::TooFewKept => "fewer than two kept blocks",
-            Self::OddKeptCount => "odd number of kept blocks",
             Self::NoCandidates => "model supplied no candidate pairs",
-            Self::Incomplete => "candidate pairs leave kept blocks unmatched",
             Self::SharedBlock => "a kept block has multiple partners",
             Self::InvalidEndpoint => "pair does not name two distinct kept blocks",
             Self::WidthLimit => "combined width exceeds the configured limit",

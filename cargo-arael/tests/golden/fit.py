@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _fit_ffi as _f
-if getattr(_f, "_ABI", None) != b"2:e08587a79feaeb81eb83344493be1a0d":
+if getattr(_f, "_ABI", None) != b"3:e08587a79feaeb81eb83344493be1a0d":
     raise ImportError("Fit and _fit_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols

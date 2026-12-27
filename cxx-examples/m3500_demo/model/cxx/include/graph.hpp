@@ -20,7 +20,7 @@
 
 namespace m3500_demo {
 
-static_assert(arael::solver_abi_revision == 2,
+static_assert(arael::solver_abi_revision == 3,
               "Graph and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
@@ -309,8 +309,8 @@ int32_t graph_session_assemble_covariance_with(GraphSession*, Graph*, uint32_t, 
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = graph_arael_abi();
-        if (!actual || std::strcmp(actual, "2:717afd5064d245f6e67cb9dc9189ecd7") != 0)
-            throw std::runtime_error(std::string("Graph ABI mismatch, expected 2:717afd5064d245f6e67cb9dc9189ecd7, got ") +
+        if (!actual || std::strcmp(actual, "3:717afd5064d245f6e67cb9dc9189ecd7") != 0)
+            throw std::runtime_error(std::string("Graph ABI mismatch, expected 3:717afd5064d245f6e67cb9dc9189ecd7, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;

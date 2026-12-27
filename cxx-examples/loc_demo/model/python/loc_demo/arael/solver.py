@@ -262,23 +262,21 @@ class SchurGroupingStatus(enum.IntEnum):
     AUTOMATIC_POLICY = 3
     ITERATIVE = 4
     EXPLICIT_ORDERING = 5
-    MIXED_PRECISION = 6
-    TOO_FEW_KEPT = 7
-    ODD_KEPT_COUNT = 8
-    NO_CANDIDATES = 9
-    INCOMPLETE = 10
-    SHARED_BLOCK = 11
-    INVALID_ENDPOINT = 12
-    WIDTH_LIMIT = 13
-    CACHE = 14
-    DEVICE_LIMIT = 15
-    EXTRA_EDGE = 16
-    MISSING_EDGE = 17
-    DIFFERENT_NEIGHBORS = 18
-    NO_NEIGHBORS = 19
-    INDEX_OVERFLOW = 20
-    INVALID_STRUCTURE = 21
-    DECLINED = 22
+    TOO_FEW_KEPT = 6
+    NO_CANDIDATES = 7
+    SHARED_BLOCK = 8
+    INVALID_ENDPOINT = 9
+    WIDTH_LIMIT = 10
+    CACHE = 11
+    DEVICE_LIMIT = 12
+    EXTRA_EDGE = 13
+    MISSING_EDGE = 14
+    DIFFERENT_NEIGHBORS = 15
+    NO_NEIGHBORS = 16
+    INDEX_OVERFLOW = 17
+    INVALID_STRUCTURE = 18
+    DECLINED = 19
+    OTHER = 20  # a value newer than this interface
 
 
 class SchurMethod(enum.IntEnum):
@@ -1272,4 +1270,4 @@ def __getattr__(name):
     warnings.warn(f"{name} is renamed to {new}", DeprecationWarning, stacklevel=2)
     return globals()[new]
 
-_ABI_REVISION = 2
+_ABI_REVISION = 3

@@ -1096,6 +1096,7 @@ pub struct CSchurPlan {
     /// mixed_precision.
     pub refinement_shortfalls: COptU32,
     pub grouped_pairs: u32,
+    /// SchurGroupingStatus; 20 Other, a value newer than this interface.
     pub grouping_status: u32,
     pub grouping_candidates: u32,
     pub grouping_width: u32,
@@ -1171,6 +1172,35 @@ fn c_gpu_info(g: &arael::simple_lm::GpuInfo) -> CGpuInfo {
     }
 }
 
+/// The SchurGroupingStatus tag of a status; 20 is Other, a status newer
+/// than this interface.
+fn grouping_status_tag(s: arael::simple_lm::SchurGroupingStatus) -> u32 {
+    use arael::simple_lm::SchurGroupingStatus as S;
+    match s {
+        S::Off => 0,
+        S::Grouped => 1,
+        S::NoReduction => 2,
+        S::AutomaticPolicy => 3,
+        S::Iterative => 4,
+        S::ExplicitOrdering => 5,
+        S::TooFewKept => 6,
+        S::NoCandidates => 7,
+        S::SharedBlock => 8,
+        S::InvalidEndpoint => 9,
+        S::WidthLimit => 10,
+        S::Cache => 11,
+        S::DeviceLimit => 12,
+        S::ExtraEdge => 13,
+        S::MissingEdge => 14,
+        S::DifferentNeighbors => 15,
+        S::NoNeighbors => 16,
+        S::IndexOverflow => 17,
+        S::InvalidStructure => 18,
+        S::Declined => 19,
+        _ => 20,
+    }
+}
+
 unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {
     use arael::simple_lm::ReducedOrdering;
     let od = |o: Option<f64>| match o {
@@ -1183,7 +1213,7 @@ unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {
         eliminated_params: p.eliminated_params as u32,
         kept_params: p.kept_params as u32,
         grouped_pairs: p.grouped_pairs as u32,
-        grouping_status: p.grouping.status as u32,
+        grouping_status: grouping_status_tag(p.grouping.status),
         grouping_candidates: p.grouping.candidates as u32,
         grouping_width: p.grouping.width as u32,
         fill_ratio: od(p.fill_ratio),
@@ -1651,7 +1681,7 @@ pub extern "C" fn decay_gpu_flush() {
 /// The solver ABI revision and model ID. Returns a static C string.
 #[no_mangle]
 pub extern "C" fn decay_arael_abi() -> *const c_char {
-    c"2:f3689cff014856ea6b5454a22887c0f9".as_ptr()
+    c"3:f3689cff014856ea6b5454a22887c0f9".as_ptr()
 }
 
 /// The arael version the shim was built with; `pre` points at a static
@@ -6022,6 +6052,7 @@ pub struct CSchurPlan {
     /// mixed_precision.
     pub refinement_shortfalls: COptU32,
     pub grouped_pairs: u32,
+    /// SchurGroupingStatus; 20 Other, a value newer than this interface.
     pub grouping_status: u32,
     pub grouping_candidates: u32,
     pub grouping_width: u32,
@@ -6097,6 +6128,35 @@ fn c_gpu_info(g: &arael::simple_lm::GpuInfo) -> CGpuInfo {
     }
 }
 
+/// The SchurGroupingStatus tag of a status; 20 is Other, a status newer
+/// than this interface.
+fn grouping_status_tag(s: arael::simple_lm::SchurGroupingStatus) -> u32 {
+    use arael::simple_lm::SchurGroupingStatus as S;
+    match s {
+        S::Off => 0,
+        S::Grouped => 1,
+        S::NoReduction => 2,
+        S::AutomaticPolicy => 3,
+        S::Iterative => 4,
+        S::ExplicitOrdering => 5,
+        S::TooFewKept => 6,
+        S::NoCandidates => 7,
+        S::SharedBlock => 8,
+        S::InvalidEndpoint => 9,
+        S::WidthLimit => 10,
+        S::Cache => 11,
+        S::DeviceLimit => 12,
+        S::ExtraEdge => 13,
+        S::MissingEdge => 14,
+        S::DifferentNeighbors => 15,
+        S::NoNeighbors => 16,
+        S::IndexOverflow => 17,
+        S::InvalidStructure => 18,
+        S::Declined => 19,
+        _ => 20,
+    }
+}
+
 unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {
     use arael::simple_lm::ReducedOrdering;
     let od = |o: Option<f64>| match o {
@@ -6109,7 +6169,7 @@ unsafe fn fill_plan(out: *mut CSchurPlan, p: &arael::simple_lm::SchurPlan) {
         eliminated_params: p.eliminated_params as u32,
         kept_params: p.kept_params as u32,
         grouped_pairs: p.grouped_pairs as u32,
-        grouping_status: p.grouping.status as u32,
+        grouping_status: grouping_status_tag(p.grouping.status),
         grouping_candidates: p.grouping.candidates as u32,
         grouping_width: p.grouping.width as u32,
         fill_ratio: od(p.fill_ratio),
@@ -6577,7 +6637,7 @@ pub extern "C" fn line_gpu_flush() {
 /// The solver ABI revision and model ID. Returns a static C string.
 #[no_mangle]
 pub extern "C" fn line_arael_abi() -> *const c_char {
-    c"2:0491ab4cbb4dff31a9482cfcb2e20872".as_ptr()
+    c"3:0491ab4cbb4dff31a9482cfcb2e20872".as_ptr()
 }
 
 /// The arael version the shim was built with; `pre` points at a static
