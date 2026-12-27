@@ -17,6 +17,10 @@ core pin and the environment variables below. Run a benchmark from its
 directory with `cargo run -r`; its README says what else it needs (datasets,
 the C++ runners) and lists its own variables.
 
+[aerobatics](aerobatics/README.md) compares arael's rotation
+parameterizations with each other on a pose chain with large rotations. It
+runs no other solver and does not use the harness.
+
 ## Compiler flags
 
 The Rust systems build with the repository's flags, `.cargo/config.toml`
@@ -185,8 +189,8 @@ BAL_ONLY=138 BENCH_SYSTEMS='arael LM f64 schur$' TIMING=1 cargo run --release
 The standard BAL model already combines camera parameters in one
 block. Expect no candidates. Its usual explicit ordering skips
 discovery, hence the ordering override. Grouping also skips automatic
-Schur policy, iterative solves and mixed precision. The grouping
-settings never force elimination.
+Schur policy and iterative solves. The grouping settings never force
+elimination.
 
 ## On a GPU
 

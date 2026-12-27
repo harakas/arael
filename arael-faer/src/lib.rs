@@ -275,7 +275,7 @@ pub fn value_index(p: usize) -> ValueIndex {
 /// are equal in them: counting sort, lowest digit first. The digit is at
 /// most as wide as the key count asks for, 8 to 16 bits, so the histogram
 /// holds at most about one counter per key; the digits cover the bits some
-/// key sets ([`digits`]), and a digit every key shares costs its count and
+/// key sets (`digits`), and a digit every key shares costs its count and
 /// no placement. Inner API, shared with arael.
 ///
 /// # Panics

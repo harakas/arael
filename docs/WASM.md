@@ -172,6 +172,9 @@ and `schurGroupingL2Factor` to 1.0. Zero skips the GPU cache check.
 The plan reports `groupedPairs`, `groupingCandidates`, `groupingWidth`
 and `groupingStatus` (`SchurGroupingStatus`).
 
+`opts.schurShortSums`, on by default:
+[short sums in an f32 reduction](SOLVERS.md#short-sums-in-an-f32-reduction).
+
 ```js
 const r = g.solveSparse(LmConfig.wellConditioned());
 r.startCost; r.endCost; r.iterations; r.acceptedIterations;
