@@ -3,6 +3,105 @@
 Released versions only; entries are written from the commit log when a release
 is cut.
 
+## 0.11.0 - unreleased
+
+### Added
+
+- **f64 fields in an f32 model.** A parameter or data field of an f32
+  root can be f64, for coordinates far from the origin. Residuals that
+  read it are computed in f64; the solve stays f32. With
+  `wide = df32` on the root the field is `df32`. See docs/MODEL.md.
+- `RecenteredParam`, a `Param` that keeps its f64 digits when an f32
+  model optimizes it.
+- `wide_sums` on an f32 root adds up the cost, the gradient and the long
+  sums of the Hessian in f64, or in `df32` with `wide = df32`. On a GPU
+  it applies to the cost only.
+- `SolveFailureKind::NanCost`, `CostJump` and `NonFiniteLambda`: the
+  cost became NaN, the cost jumped after an accepted step, the damping
+  was not a finite number.
+- `SparseFaerOptions::with_schur_grouping` treats a camera's pose and
+  its own intrinsics as one block when the points are marginalized. Off
+  by default. See docs/SOLVERS.md.
+- `GpuReport::peak_bytes`, the most GPU memory a solve used.
+  `GpuBackend::compiled_in()` tells whether a build has a GPU runtime.
+  `GpuDevice::flush()` drops the compiled kernels kept in memory.
+- `cargo arael export` handles a root behind a cargo feature of its
+  model crate, so only the builds that need the root compile it.
+- `cargo arael` and the C++ interfaces it generates work on Windows.
+
+### Breaking
+
+- A failed solve writes the state it stopped at into the model. Before,
+  the model kept its starting values.
+- Enums and report structs that may grow are `#[non_exhaustive]`, among
+  them `SolveFailureKind`, `LmStatus`, `SetupError`, `SolveOrdering`,
+  `SchurMethod`, `CovMode` and `GpuBackend`. A `match` on one needs a
+  `_` arm.
+- `SolveFailureKind` is no longer `Eq`.
+- `SparseFaerOptions` has new fields. Build it with its `with_` methods
+  or `..Default::default()`.
+- For hand-written backends that keep the solver loop on a device:
+  `ResidentLoop` has a new required method, `accepted_cost`.
+- arael-faer: `SchurSymbolic::gemm_shapes` returns a `Vec`.
+
+### Changed
+
+- `LmResult::end_cost` is the cost of the parameters the solve returns.
+  In f32 it can differ slightly from the last step's cost.
+- Marginalizing in f32 on the CPU keeps more digits and is a little
+  slower. `SparseFaerOptions::with_schur_short_sums(false)` turns this
+  off, for small well-conditioned problems.
+
+### Fixed
+
+- An f32 solve could stop short of the optimum: accepting a step
+  slightly moved the rotations, transforms and unit vectors it had just
+  tested.
+- The factorization of an f32 model could fail until the damping was
+  raised, when thousands of residuals or marginalized points shared a
+  camera or a pose.
+- `grad_f64` lost digits: each term was multiplied in f32, and the
+  threads' sums were rounded to f32 before they were added.
+- Marginalizing gave wrong results for blocks of 16 or more parameters.
+- With landmarks marginalized, a session could panic or solve wrongly
+  after the model's structure changed.
+- Mixed precision could fail the factorization again and again when the
+  damping was small.
+- `update_self()` could undo a value set by hand on a transform or a
+  `UnitVecParam`, and left a transform's log-scale out of date.
+- A `compute` field that reads a rotation's angles saw those of the
+  evaluation before.
+- A cost evaluated on a new `Context` made the next assembly panic.
+- A `match` could panic on its index in a branch that was not taken.
+- Constraint bodies that did not compile: `with_wide` inside an arm of
+  a `match` or `branch`, two matches on one field where one uses the
+  other, and a `branch` in a `df32` scope.
+- `cargo arael export` wrote an interface that did not compile for a
+  `TransformParam<T>`, `UnitVecParam<T>` or `AngleParam<T>` in an f32
+  root. A field it cannot export is now an error that names it.
+- A GPU that failed to open could be reported with the wrong error.
+
+### Performance
+
+- Large bundle adjustments solve faster on a GPU and hold less of its
+  memory.
+- More of a large problem's setup runs on threads, for solves on the
+  CPU and on a GPU.
+- Models with many fixed parameters in their variable-width blocks
+  (`VarSelfBlock`, `VarCrossBlock`) assemble faster on the CPU.
+
+### C++, Python and JavaScript
+
+- The C++ and Python interfaces check on first use that the library
+  matches the generated files. After updating, run `cargo arael export`
+  and rebuild the library and the programs that use it.
+- In C++ and Python, a failure carries the lowest cost reached and the
+  cost it jumped to.
+- A status or failure newer than the interface is reported as `Other`.
+- `has_gpu_runtime` and `flush_gpu_kernels` in C++ and Python.
+- The options `schur_grouping` and `schur_short_sums`, in JavaScript
+  `schurGrouping` and `schurShortSums`.
+
 ## 0.10.1 - 2026-12-12
 
 ### Fixed
