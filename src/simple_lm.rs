@@ -122,6 +122,7 @@ pub struct LmConfig<T: Float> {
     /// does not wait.
     pub min_iters: usize,
     /// Iterations, damping retries included, after which the solve stops.
+    /// 0 evaluates the cost and changes nothing.
     pub max_iters: usize,
     /// Accepted steps after which the solve stops, with
     /// [`LmStatus::MaxIterations`]. `None` turns it off.
@@ -3211,10 +3212,20 @@ impl<T: Float> LambdaDriver<T> for NielsenLambdaDriver<T> {
     }
 }
 
-/// The result of a solve on zero parameters: nothing to do, Converged.
-fn lm_empty_result<T: Float>(x0: &[T], config: &LmConfig<T>) -> LmResult<T> {
-    LmResult {
-        x: x0.to_vec(), start_cost: T::zero(), end_cost: T::zero(),
+/// A solve on zero parameters: nothing to change, Converged at the cost the
+/// problem has. A cost that is not a number fails like any other solve's.
+fn lm_solve_empty<T: Float>(
+    x0: &[T],
+    problem: &mut impl LmProblemInternals<T>,
+    config: &LmConfig<T>,
+    ctx: &mut crate::threads::Context,
+) -> SolveResult<T> {
+    let cost = problem.calc_cost_with_context(x0, ctx);
+    if let Some(kind) = cost_failure(0, T::nan(), cost, config.abs_precision) {
+        return Err(SolveFailure { kind, partial: None });
+    }
+    Ok(LmResult {
+        x: x0.to_vec(), start_cost: cost, end_cost: cost,
         iterations: 0, accepted_iterations: 0,
         status: LmStatus::Converged, final_lambda: T::zero(),
         timing: config.gather_timing.then(LmTiming::default),
@@ -3222,7 +3233,7 @@ fn lm_empty_result<T: Float>(x0: &[T], config: &LmConfig<T>) -> LmResult<T> {
         gpu: None,
         threads: ThreadReport::default(),
         covariance: cov_placeholder(config),
-    }
+    })
 }
 
 /// What a raw solve carries in [`LmResult::covariance`]: it has no model to
@@ -3298,7 +3309,7 @@ pub fn lm_solve_with_context<T: Float, S: LmSolver<T>>(
     ctx: &mut crate::threads::Context,
 ) -> SolveResult<T> {
     if x0.is_empty() {
-        return Ok(lm_empty_result(x0, config));
+        return lm_solve_empty(x0, problem, config, ctx);
     }
     // Solver caches (sparsity pattern, symbolic factorization) are only
     // valid within a single solve; drop them so reused solver instances
@@ -3583,6 +3594,13 @@ fn lm_solve_on<T: Float, S: LmSolver<T>>(
             done = true;
         }
         if done || iter >= config.max_iters {
+            if first {
+                // max_iters is 0: no assembly evaluated the cost.
+                start_cost = problem.calc_cost_with_context(&cur_x, ctx);
+                end_cost = start_cost;
+                failure = cost_failure(iter, T::nan(), start_cost, config.abs_precision);
+                break;
+            }
             if unverified_accept && !matches!(failure, Some(SolveFailureKind::Device(_)))
                 && (problem.recentres_on_accept() || (!resident && cur_x != try_x))
             {
@@ -4535,7 +4553,7 @@ impl<T: Float, S: LmSolver<T>> LmSession<T, S> {
         }
         self.n = n;
         if n == 0 {
-            return Ok(lm_empty_result(x0, config));
+            return lm_solve_empty(x0, problem, config, &mut self.ctx);
         }
         let mut matrix = self.matrix.take().unwrap_or_else(|| self.solver.new_matrix(n));
         let result = lm_solve_on(x0, &mut self.solver, &mut matrix, problem, config,

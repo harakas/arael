@@ -147,6 +147,63 @@ fn status_reports_max_iterations() {
     assert_eq!(r.iterations, 2);
 }
 
+/// The cost of the chain as it is.
+fn cost_of(c: &mut Chain) -> f64 {
+    let mut x = Vec::new();
+    c.serialize(&mut x);
+    c.calc_cost(&x)
+}
+
+/// The solves of a chain that take no step, through every entry.
+fn check_no_step(build: impl Fn() -> Chain, config: &LmConfig<f64>, status: LmStatus) {
+    let cost = cost_of(&mut build());
+    assert!(cost > 0.0);
+    let positions = |c: &Chain| c.points.iter().map(|p| (p.pos.value.x, p.pos.value.y)).collect::<Vec<_>>();
+    let check = |name: &str, c: Chain, r: arael::simple_lm::SolveResult<f64>| {
+        let r = r.unwrap();
+        assert_eq!(r.start_cost, cost, "{name}");
+        assert_eq!(r.end_cost, cost, "{name}");
+        assert_eq!((r.iterations, r.accepted_iterations), (0, 0), "{name}");
+        assert_eq!(r.status, status, "{name}");
+        assert_eq!(positions(&c), positions(&build()), "{name}");
+    };
+    let mut c = build();
+    let r = c.solve_dense(config);
+    check("dense", c, r);
+    let mut c = build();
+    let r = c.solve_sparse(config);
+    check("sparse", c, r);
+    let mut c = build();
+    let r = arael::simple_lm::LmSession::new(arael::simple_lm::SparseFaer::new()).solve(&mut c, config);
+    check("session", c, r);
+
+    // a cost that is not a number is an error
+    let mut c = build();
+    c.links[0].rest = f64::NAN;
+    let failure = c.solve_sparse(config).unwrap_err();
+    assert!(matches!(failure.kind, SolveFailureKind::NanCost { .. }), "{:?}", failure.kind);
+    assert!(failure.partial.is_none());
+}
+
+#[test]
+fn no_iterations_evaluate_the_cost() {
+    check_no_step(build_chain, &LmConfig { max_iters: 0, ..Default::default() }, LmStatus::MaxIterations);
+}
+
+#[test]
+fn no_free_parameters_evaluate_the_cost() {
+    let fixed_chain = || {
+        let mut c = build_chain();
+        for p in c.points.iter_mut() {
+            p.pos.optimize = false;
+        }
+        c
+    };
+    for max_iters in [0, 100] {
+        check_no_step(fixed_chain, &LmConfig { max_iters, ..Default::default() }, LmStatus::Converged);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Driver-initiated termination. All three LambdaDriver hooks return Option<T>
 // now, and `None` means "stop". Which status you get says whether a step

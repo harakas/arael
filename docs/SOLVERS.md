@@ -340,7 +340,7 @@ their rustdoc for the exact settings.
 |---|---|---|
 | `abs_precision` | `1e-6` | a step is small when the cost drops by less than this, or by less than `rel_precision` of the cost |
 | `rel_precision` | `1e-4` | a relative cost drop `(lowest - new) / lowest` below this is small, `lowest` the lowest cost so far |
-| `max_iters` | `100` | the most iterations, damping retries included |
+| `max_iters` | `100` | the most iterations, damping retries included. 0 evaluates the cost and changes nothing |
 | `max_accepted_iters` | `None` | `Option<usize>`. Stop after this many accepted steps (`LmStatus::MaxIterations`) |
 | `min_iters` | `5` | the stopping rules do not apply before this many accepted steps |
 | `patience` | `3` | small steps in a row that stop the solve |
