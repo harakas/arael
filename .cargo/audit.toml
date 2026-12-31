@@ -5,12 +5,15 @@
 
 [advisories]
 ignore = [
-    # zbus < 6.9.0: a message with an unknown header field cuts a program
-    # off from D-Bus. Only arael-sketch on Linux has zbus, through accesskit
-    # (screen reader support): a program on the same machine could cut the
-    # app off from the accessibility bus.
-    # No released accesskit_unix or atspi accepts zbus 6 (checked
-    # 2026-12-27: accesskit_unix 0.24.2 and atspi 0.30.0 need zbus 5).
-    # REMOVE when zbus >= 6.9.0 resolves in Cargo.lock.
+    # zbus < 5.19.2 and zvariant < 5.15.2: a message can cut a program off
+    # from D-Bus, use up its memory or make it panic. Only arael-sketch on
+    # Linux has them, through accesskit (screen reader support): a program
+    # on the same machine could do this to the app over the accessibility
+    # bus.
+    # The fixed versions are from 2026-12-29, too new to take in yet.
+    # REMOVE all three with `cargo update -p zbus -p zvariant`, once zbus
+    # 5.19.2 and zvariant 5.15.2 have been out for a few weeks.
     "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
 ]
