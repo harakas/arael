@@ -3,6 +3,37 @@
 Released versions only; entries are written from the commit log when a release
 is cut.
 
+## 0.11.1 - 2026-12-31
+
+### Added
+
+- arael-faer: `amd_block_order_all` and `amd_control_all`, approximate
+  minimum degree (AMD) that orders every block, also those with many
+  neighbours. `nd::BlockOrder` holds an elimination order of a matrix's
+  blocks. `NestedDissection::of_blocks_while` can stop a dissection that
+  is getting too expensive.
+
+### Changed
+
+- With landmarks marginalized, `SolveOrdering::Auto` compares orderings
+  on the CPU too, and takes the one with the cheaper factorization: the
+  natural order or AMD for a large dense system, AMD or nested
+  dissection for a very large sparse one. `with_ordering` still names
+  one.
+
+### Fixed
+
+- A solve with `max_iters` 0 reported NaN as its cost, and a model
+  without free parameters reported 0. Both now report the model's cost,
+  and fail when it is NaN.
+
+### Performance
+
+- Large bundle adjustments solve faster on the CPU and on a GPU. The
+  largest need much less memory.
+- Setup is shorter for models where the solver weighs marginalizing the
+  landmarks against solving the whole system.
+
 ## 0.11.0 - 2026-12-27
 
 ### Added
