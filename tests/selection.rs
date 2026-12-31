@@ -351,6 +351,12 @@ fn decide_bal(cameras: usize, points: usize) -> SchurPlan {
 /// [`decide_bal`] with point `j` seen by the cameras `seen(j)`, under
 /// `options`.
 fn decide_bal_seen(cameras: usize, points: usize, seen: impl Fn(usize) -> std::vec::Vec<usize>, options: &arael::simple_lm::SparseFaerOptions) -> SchurPlan {
+    solve_bal_seen(cameras, points, seen, options, 1).0
+}
+
+/// [`decide_bal_seen`] on `threads` threads, with the parameters the one
+/// iteration ends at.
+fn solve_bal_seen(cameras: usize, points: usize, seen: impl Fn(usize) -> std::vec::Vec<usize>, options: &arael::simple_lm::SparseFaerOptions, threads: usize) -> (SchurPlan, std::vec::Vec<f64>) {
     let mut b = Bal {
         cameras: refs::Vec::new(),
         points: refs::Vec::new(),
@@ -387,27 +393,66 @@ fn decide_bal_seen(cameras: usize, points: usize, seen: impl Fn(usize) -> std::v
     }
     let mut params = std::vec::Vec::new();
     arael::simple_lm::RootProblem::serialize(&mut b, &mut params);
-    let cfg = LmConfig { max_iters: 1, ..Default::default() };
+    let cfg = LmConfig { max_iters: 1, num_threads: threads, ..Default::default() };
     let mut solver = SparseFaer::from_options(options);
-    lm_solve(&params, &mut solver, &mut b, &cfg).unwrap();
-    solver.plan().expect("a plan")
+    let solved = lm_solve(&params, &mut solver, &mut b, &cfg).unwrap();
+    (solver.plan().expect("a plan"), solved.x)
 }
 
-/// A device orders a large reduced system without a band by its own rule,
-/// where the CPU keeps the natural order or takes AMD: 600 cameras (1800
-/// parameters) left by 1000 points. Dense: three groups of cameras that
-/// share no point, and six cameras, the first, that see every point; the
-/// natural order eliminates those first and fills the whole factor, AMD
-/// leaves them last: AMD on the device, its factor the cheaper. Sparse (3
+/// The cameras that see point `j` of 600: three groups of cameras that
+/// share no point, and six cameras, the first, that see every point. The
+/// natural order eliminates those six first and fills the whole factor of
+/// the reduced system, AMD leaves them last.
+fn three_groups(j: usize) -> std::vec::Vec<usize> {
+    let (hubs, group) = (6, 198);
+    (0..hubs).chain((0..120).map(|m| hubs + (j % 3) * group + (37 * j + m) % group)).collect()
+}
+
+/// A large dense reduced system without a band is priced: 600 cameras
+/// (1800 parameters, [`three_groups`]) left by 1000 points take AMD, its
+/// factor the cheaper, with one thread and with several. The step is the
+/// natural order's. An envelope asked for and the scalar route keep the
+/// natural order, conjugate gradients order nothing, and a system where
+/// AMD finds nothing keeps it too.
+#[test]
+fn a_large_dense_reduced_system_takes_the_cheaper_order() {
+    use arael::simple_lm::{BlockSupernodalMode, CgParams, EnvelopeMode, SparseFaerOptions};
+    let (cameras, points) = (600, 1000);
+    let auto = SparseFaerOptions::default();
+    let natural = auto.clone().with_ordering(SolveOrdering::Natural);
+    for threads in [1, 4] {
+        let (plan, x) = solve_bal_seen(cameras, points, three_groups, &auto, threads);
+        assert_eq!((plan.kept_params, plan.ordering), (1800, Some(ReducedOrdering::Amd)), "{threads} threads");
+        assert!(plan.reduced && plan.block_supernodal && !plan.envelope);
+        let (plan, y) = solve_bal_seen(cameras, points, three_groups, &natural, threads);
+        assert_eq!(plan.ordering, Some(ReducedOrdering::Natural));
+        let off = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-8, "the orders' steps differ by {off:e}");
+    }
+    for (options, want, what) in [
+        (auto.clone().with_envelope_schur(EnvelopeMode::Always), Some(ReducedOrdering::NaturalDense), "an envelope"),
+        (auto.clone().with_block_supernodal(BlockSupernodalMode::Never), Some(ReducedOrdering::NaturalDense), "the scalar route"),
+        (auto.clone().with_iterative_schur(CgParams::default()), None, "conjugate gradients"),
+    ] {
+        assert_eq!(decide_bal_seen(cameras, points, three_groups, &options).ordering, want, "{what}");
+    }
+    // every camera shares a point with every other
+    let all = |j: usize| (0..60).map(|m| (j + 10 * m) % 600).chain((0..60).map(|m| (7 * j + m) % 600)).collect::<std::vec::Vec<_>>();
+    let plan = decide_bal_seen(cameras, points, all, &auto);
+    assert_eq!((plan.kept_params, plan.ordering), (1800, Some(ReducedOrdering::NaturalDense)));
+}
+
+/// A device orders a large reduced system without a band by what its
+/// factor costs: 600 cameras (1800 parameters) left by 1000 points.
+/// Dense ([`three_groups`]): AMD, its factor the cheaper. Sparse (3
 /// cameras a point): AMD or nested dissection, the cheaper factor. An
 /// ordering the caller names is the device's too.
 #[test]
 #[cfg(feature = "gpu-cpu")]
-fn a_device_orders_a_large_reduced_system_by_its_own_rule() {
+fn a_device_orders_a_large_reduced_system_by_its_cost() {
     use arael::simple_lm::{GpuDevice, SparseFaerOptions};
     let (cameras, points) = (600, 1000);
-    let (hubs, group) = (6, 198);
-    let dense = |j: usize| (0..hubs).chain((0..120).map(|m| hubs + (j % 3) * group + (37 * j + m) % group)).collect::<std::vec::Vec<_>>();
+    let dense = three_groups;
     let sparse = |j: usize| vec![j % cameras, (17 * j + 300) % cameras, (5 * j + 150) % cameras];
     let on_cpu = SparseFaerOptions::default();
     let on_device = SparseFaerOptions::default().with_gpu(Some(GpuDevice::cpu()));
@@ -416,8 +461,7 @@ fn a_device_orders_a_large_reduced_system_by_its_own_rule() {
     let dev = decide_bal_seen(cameras, points, dense, &on_device);
     assert!(cpu.reduced && dev.reduced);
     assert_eq!((cpu.kept_params, dev.kept_params), (1800, 1800), "the cameras are kept");
-    assert_eq!(cpu.ordering, Some(ReducedOrdering::NaturalDense));
-    assert_eq!(dev.ordering, Some(ReducedOrdering::Amd), "a dense reduced system AMD factors cheaper, on a device");
+    assert_eq!((cpu.ordering, dev.ordering), (Some(ReducedOrdering::Amd), Some(ReducedOrdering::Amd)), "a dense reduced system AMD factors cheaper");
     assert!(dev.block_supernodal && !dev.envelope, "the device factors the reordered system");
 
     let cpu = decide_bal_seen(cameras, points, sparse, &on_cpu);

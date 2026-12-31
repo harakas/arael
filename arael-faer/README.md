@@ -76,7 +76,8 @@ AMD's, and the factorization takes about half the time.
 camera, not per parameter -- so a block's parameters stay contiguous and the
 factor keeps its supernodes; the graph is also far smaller, so the ordering
 is fast. It returns a permutation faer takes as-is
-(`SymmetricOrdering::Custom`).
+(`SymmetricOrdering::Custom`). `BlockOrder` holds any other order of the
+blocks the same way.
 
 It is NOT a general win, and the caller must know which matrix it has:
 
@@ -199,6 +200,7 @@ never permuted and no scalar copy of it is ever built.
 | `SupernodalContext` | the workspace the factorization and solve reuse across calls; grows once |
 | `SupernodalParams` | amalgamation table, update-batching ratio, postordering, and the work thresholds (`window_update`, `window_solve`) past which a threaded factorization shares a panel between its threads in windows of its columns or rows. `memory_lean()` trades a little speed for a smaller factor |
 | `amd_block_order(a)` | AMD over the block adjacency -- the ordering to hand `new`, blocks kept whole |
+| `amd_block_order_all(a)` | the same with every block ordered, also those with more neighbours than AMD's limit (`10 * sqrt(n)`), which `amd_block_order` puts last: for a matrix whose typical block has many neighbours, as bundle adjustment's reduced camera system |
 | `cheapest_block_order(a, params, candidates, threads)` | prices candidate orderings by their symbolic factorizations, side by side on the pool when `threads > 1`, and returns the cheapest as a `BlockOrderChoice`: the order, its symbolic (factorize through it), which candidate won, and every candidate's cost |
 | `SupernodalSymbolic::flops` / `factor_val_count` | what the factorization will cost and hold, for pricing this route against another |
 | `SupernodalSymbolic::subtree_chunks(workers)` | how many independent subtrees the parallel path hands to that many threads; 0 when it runs sequentially with threaded kernels instead |

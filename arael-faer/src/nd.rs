@@ -819,19 +819,35 @@ pub fn order_graph(g: &Graph, p: NdParams) -> Vec<usize> {
 /// `SymmetricOrdering::Custom(nd.perm())` -- no change to faer is needed, the
 /// custom ordering is part of its public API.
 pub struct NestedDissection {
+    order: BlockOrder,
+}
+
+/// An elimination order of a block matrix's blocks, with the permutation
+/// of its scalars: a block's parameters stay contiguous and in their
+/// original relative order, which keeps the factor's supernodes intact.
+///
+/// ```
+/// use arael_faer::{bsc::SymbolicSparseBlockColMat, nd::BlockOrder, supernodal::amd_block_order_all};
+/// // three blocks of 2, 1 and 2 parameters, the last coupled to both others
+/// let part = vec![0, 2, 3, 5];
+/// let cells = [(0, 0), (1, 1), (0, 2), (1, 2), (2, 2)];
+/// let a = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| cells[k]);
+/// let order = BlockOrder::new(&a, vec![1, 0, 2]);
+/// assert_eq!(order.forward(), [2, 0, 1, 3, 4]);
+/// let amd = BlockOrder::new(&a, amd_block_order_all(&a));
+/// // faer: SymmetricOrdering::Custom(amd.perm()); the block supernodal
+/// // Cholesky: SupernodalSymbolic::new(&a, Some(amd.block_order()), ..)
+/// ```
+pub struct BlockOrder {
     fwd: Vec<crate::SparseIndex>,
     inv: Vec<crate::SparseIndex>,
     block_order: Vec<usize>,
 }
 
-impl NestedDissection {
-    /// Dissect the block graph and expand the result to scalar coordinates.
-    /// Every block's parameters stay contiguous and in their original relative
-    /// order -- which is what keeps the factor's supernodes intact.
-    pub fn of_blocks<I: Index>(sym: &SymbolicSparseBlockColMat<I>, p: NdParams) -> Self {
-        let g = Graph::of_blocks(sym);
-        let block_order = order_graph(&g, p);
-
+impl BlockOrder {
+    /// The order `block_order` of `sym`'s blocks: `block_order[k]` is the
+    /// block eliminated k-th.
+    pub fn new<I: Index>(sym: &SymbolicSparseBlockColMat<I>, block_order: Vec<usize>) -> Self {
         let n = sym.ncols();
         let mut fwd: Vec<crate::SparseIndex> = Vec::with_capacity(n);
         for &b in &block_order {
@@ -841,24 +857,54 @@ impl NestedDissection {
         for (new, &old) in fwd.iter().enumerate() {
             inv[old as usize] = new as crate::SparseIndex;
         }
-        NestedDissection { fwd, inv, block_order }
+        BlockOrder { fwd, inv, block_order }
     }
 
-    /// The permutation, as faer wants it.
+    /// The scalar permutation, as faer wants it.
     pub fn perm(&self) -> PermRef<'_, crate::SparseIndex> {
         PermRef::new_checked(&self.fwd, &self.inv, self.fwd.len())
     }
 
-    /// `fwd[k]` is the scalar index eliminated k-th.
+    /// `forward()[k]` is the scalar index eliminated k-th.
     pub fn forward(&self) -> &[crate::SparseIndex] {
         &self.fwd
+    }
+
+    /// `block_order()[k]` is the block eliminated k-th: what
+    /// [`crate::supernodal::SupernodalSymbolic::new`] takes.
+    pub fn block_order(&self) -> &[usize] {
+        &self.block_order
+    }
+}
+
+impl NestedDissection {
+    /// Dissect the block graph and expand the result to scalar coordinates
+    /// ([`BlockOrder`]).
+    pub fn of_blocks<I: Index>(sym: &SymbolicSparseBlockColMat<I>, p: NdParams) -> Self {
+        let g = Graph::of_blocks(sym);
+        NestedDissection { order: BlockOrder::new(sym, order_graph(&g, p)) }
+    }
+
+    /// The dissection as a [`BlockOrder`].
+    pub fn into_order(self) -> BlockOrder {
+        self.order
+    }
+
+    /// The permutation, as faer wants it.
+    pub fn perm(&self) -> PermRef<'_, crate::SparseIndex> {
+        self.order.perm()
+    }
+
+    /// `fwd[k]` is the scalar index eliminated k-th.
+    pub fn forward(&self) -> &[crate::SparseIndex] {
+        self.order.forward()
     }
 
     /// The order in BLOCK units the scalar permutation was expanded from:
     /// `block_order()[k]` is the block eliminated k-th. What a block-level
     /// factorization ([`crate::supernodal`]) consumes.
     pub fn block_order(&self) -> &[usize] {
-        &self.block_order
+        self.order.block_order()
     }
 }
 

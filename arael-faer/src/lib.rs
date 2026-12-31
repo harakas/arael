@@ -70,7 +70,9 @@
 //! see it and minimum degree drowns in them. It dissects the BLOCK graph, so a
 //! block's parameters stay contiguous and the factor keeps its supernodes.
 //! [`NestedDissection::of_blocks`](nd::NestedDissection::of_blocks) gives a
-//! permutation faer takes as-is (`SymmetricOrdering::Custom`).
+//! permutation faer takes as-is (`SymmetricOrdering::Custom`);
+//! [`BlockOrder`](nd::BlockOrder) holds any other order of the blocks the
+//! same way.
 //!
 //! Not a general win: a banded system (a SLAM trajectory) is slower
 //! dissected, and a pose graph prefers AMD. The caller must know its matrix.
@@ -199,7 +201,9 @@
 //!   [`memory_lean`](supernodal::SupernodalParams::memory_lean) trades a
 //!   little speed for a smaller factor
 //! * [`amd_block_order`](supernodal::amd_block_order) -- AMD over the block
-//!   adjacency, blocks kept whole
+//!   adjacency, blocks kept whole;
+//!   [`amd_block_order_all`](supernodal::amd_block_order_all) also orders
+//!   the blocks with many neighbours, for reduced camera systems
 //! * [`cheapest_block_order`](supernodal::cheapest_block_order) -- prices
 //!   candidate orderings by their symbolic factorizations, side by side on
 //!   the pool when its thread count is above one, and returns the cheapest

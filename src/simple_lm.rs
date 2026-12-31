@@ -4849,10 +4849,11 @@ fn diagonal_positions(
 /// Why the reduced system got the ordering it got. A fill-reducing
 /// ordering pays only where there is fill to reduce: marginalizing shared
 /// landmarks makes the reduced system dense, and on such a matrix AMD
-/// finds nothing the natural order does not already have, for a symbolic
-/// pass of its own. Below that density the matrix is a sparse graph again
-/// and AMD earns its keep; a banded one is already at its fill limit in
-/// the natural order. The verbose output names the choice.
+/// mostly finds nothing the natural order does not already have. Below that
+/// density the matrix is a sparse graph again and AMD earns its keep; a
+/// banded one is already at its fill limit in the natural order. A large
+/// dense system without a band is priced under both. The verbose output
+/// names the choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReducedOrdering {
@@ -4861,15 +4862,15 @@ pub enum ReducedOrdering {
     /// the band limit. AMD then costs a fill-reducing pass to rediscover an
     /// ordering no better than the one we have.
     NaturalBanded,
-    /// The matrix is dense enough that there is no fill to reduce: AMD finds
-    /// nothing the natural order does not already have, for a symbolic pass
-    /// of its own.
+    /// The matrix is dense, and AMD's factor is not clearly cheaper than the
+    /// natural order's, or the system is too small to compare them (see
+    /// [`SolveOrdering::Auto`]).
     NaturalDense,
     /// A general sparse graph. AMD earns its keep -- and on the pose-graph
     /// shape it beats nested dissection outright. Also AMD because the
-    /// caller asked for it ([`SolveOrdering::Amd`]), and on a device for a
-    /// large dense system without a band that it factors cheaper than the
-    /// natural order does (see [`SolveOrdering::Auto`]).
+    /// caller asked for it ([`SolveOrdering::Amd`]), and for a large dense
+    /// system without a band that it factors cheaper than the natural order
+    /// does (see [`SolveOrdering::Auto`]).
     Amd,
     /// Nested dissection, because the caller asked for it
     /// ([`SolveOrdering::NestedDissection`]), or on a device for a large
@@ -4996,9 +4997,22 @@ fn ordering_for(nnz: usize, n: usize, band: usize) -> ReducedOrdering {
     }
 }
 
+/// The flops of a dense Cholesky factor (`n^3 / 3`) past which the host
+/// prices AMD against the natural order of a dense reduced system that has
+/// no band ([`priced_ordering_for`]), on one thread: about 670 parameters.
+/// Below it the pricing costs about what a factorization saves.
+const HOST_REORDER_FLOPS: f64 = 1.0e8;
+
+/// [`HOST_REORDER_FLOPS`] on several threads: about 1150 parameters. One
+/// dense supernode is shared between the threads, the small supernodes of
+/// a reordered system are not. Measured on 8 threads over bundle
+/// adjustment reduced systems: at 824 parameters the natural order is
+/// twice as fast at 1.3 times the flops, at 1242 AMD is the faster.
+const HOST_REORDER_FLOPS_THREADED: f64 = 5.0e8;
+
 /// The flops of a dense Cholesky factor (`n^3 / 3`) past which a discrete
 /// GPU prices a reordering of a reduced system that has no band
-/// ([`device_ordering_for`]): about 1650 parameters. Below it the factor's
+/// ([`priced_ordering_for`]): about 1650 parameters. Below it the factor's
 /// time there is its launches', and one dense supernode has the fewest.
 /// Measured on an RTX 4090 over bundle adjustment reduced systems of 1242
 /// to 3348 parameters (f32 and f64): the natural order is as fast or
@@ -5014,7 +5028,7 @@ const DEVICE_REORDER_FLOPS: f64 = 1.5e9;
 const DEVICE_REORDER_FLOPS_INTEGRATED: f64 = 1.0e8;
 
 /// The density (the stored share of the upper triangle) at or below which
-/// a device prices nested dissection against AMD ([`device_ordering_for`]).
+/// a device prices nested dissection against AMD ([`priced_ordering_for`]).
 /// Measured on an RTX 4090 over bundle adjustment reduced systems: from 57%
 /// down to 11% dense AMD's factor has the fewer flops (by 4 to 55%) and is
 /// the faster; at 8% (Ladybug-1723) nested dissection's has 14% fewer and
@@ -5023,97 +5037,165 @@ const DEVICE_REORDER_FLOPS_INTEGRATED: f64 = 1.0e8;
 const DEVICE_DISSECTION_DENSITY: f64 = 0.10;
 
 /// The share of the natural order's flops an AMD factor may take at most
-/// for a device to leave a dense system's natural order
-/// ([`device_ordering_for`]). Bundle adjustment's camera systems are at 39
-/// to 50% (the cameras that share no point); a trajectory's, whose band
-/// the natural order keeps, at 100 to 137%, and slower under AMD.
-const DEVICE_AMD_FLOPS: f64 = 0.8;
+/// for a device, or the host on one thread, to leave a dense system's
+/// natural order ([`priced_ordering_for`]). Bundle adjustment's camera
+/// systems are at 11 to 50% (the cameras that share no point); a
+/// trajectory's, whose band the natural order keeps, at 98 to 137%, and
+/// slower under AMD.
+const AMD_FLOPS: f64 = 0.8;
+
+/// [`AMD_FLOPS`] on several host threads, which share a dense supernode
+/// better than many small ones.
+const AMD_FLOPS_THREADED: f64 = 0.6;
+
+/// The flops of a dense system's factor past which a discrete GPU that
+/// factors in f32 has AMD order every block ([`price_amd`]); below it the
+/// blocks with many neighbours go last unordered, which is quicker to
+/// find. Measured on an RTX 4090 at 1.5e11 flops (1505 blocks, 54% dense):
+/// ordering every block takes 30 ms more of the setup and saves 2 ms a
+/// step in f32, 40 ms in f64.
+const DEVICE_ORDER_ALL_FLOPS: f64 = 3.0e11;
 
 /// The share of the system a dense reduced system's half-bandwidth stays
-/// under for a device to keep its natural order unpriced
-/// ([`device_ordering_for`]): the band is then mostly full, and the natural
+/// under for its natural order to stand unpriced
+/// ([`priced_ordering_for`]): the band is then mostly full, and the natural
 /// order factors under it. A trajectory's reduced system is at 20 to 50%
 /// (300 to 750 poses, AMD's factor at 100 to 137% of the natural order's
 /// flops, and the pricing 2 to 5 ms of its setup); bundle adjustment's
 /// camera system at 99 to 100%.
-const DEVICE_BAND: f64 = 0.6;
+const PRICED_BAND: f64 = 0.6;
 
-/// What a device prices before it settles a reduced system's ordering
-/// ([`device_ordering_for`]).
+/// What is priced before a reduced system's ordering is settled
+/// ([`priced_ordering_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DevicePricing {
+enum Pricing {
     /// Nothing: the ordering stands.
     None,
-    /// AMD against the natural order ([`device_amd`]).
+    /// AMD against the natural order ([`price_amd`]).
     Amd,
     /// Nested dissection against AMD ([`device_dissection`]).
     Dissection,
 }
 
-/// The reduced system's ordering when a device (GPU) factors it, and what
-/// is priced against it.
-///
-/// A device's factor pays for each launch as well as for its arithmetic,
-/// so the rule differs from the CPU's ([`ordering_for`]) where the system
-/// has no band and is past the size one dense supernode factors fastest
-/// ([`DEVICE_REORDER_FLOPS`], or [`DEVICE_REORDER_FLOPS_INTEGRATED`] with
-/// `integrated`: the device shares the host's memory):
-///
-/// * dense (the CPU keeps its natural order) and its band wide
-///   ([`DEVICE_BAND`]): AMD when its factor is the cheaper
-///   ([`DEVICE_AMD_FLOPS`]), as on bundle adjustment's camera systems,
-///   where AMD still finds the cameras that share no point;
-/// * sparse (the CPU takes AMD): AMD, and where it is sparse enough
-///   ([`DEVICE_DISSECTION_DENSITY`]) nested dissection when its factor
-///   has fewer flops.
-///
-/// A banded system, and one below the size, are ordered as on the CPU.
-///
-/// ```ignore
-/// // 3348 parameters, 40% dense, no band (Ladybug-372's cameras)
-/// assert_eq!(device_ordering_for(false, 2_240_000, 3348, 3303), (ReducedOrdering::NaturalDense, DevicePricing::Amd));
-/// assert_eq!(ordering_for(2_240_000, 3348, 3303), ReducedOrdering::NaturalDense);
-/// ```
-fn device_ordering_for(integrated: bool, nnz: usize, n: usize, band: usize) -> (ReducedOrdering, DevicePricing) {
-    let cpu = ordering_for(nnz, n, band);
-    let banded = n > 0 && (band as f64) < 0.2 * n as f64;
-    let size = if integrated { DEVICE_REORDER_FLOPS_INTEGRATED } else { DEVICE_REORDER_FLOPS };
-    if banded || (n as f64).powi(3) / 3.0 < size {
-        return (cpu, DevicePricing::None);
+/// What factors a reduced system with the block supernodal Cholesky; its
+/// ordering is priced by it ([`priced_ordering_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FactoredOn {
+    Host { threads: usize },
+    /// A GPU; `integrated`: it shares the host's memory.
+    Device { integrated: bool, f32_factor: bool },
+}
+
+impl FactoredOn {
+    /// The flops of a dense factor (`n^3 / 3`) from which a reordering is
+    /// priced.
+    fn reorder_flops(self) -> f64 {
+        match self {
+            FactoredOn::Host { threads } if threads > 1 => HOST_REORDER_FLOPS_THREADED,
+            FactoredOn::Host { .. } => HOST_REORDER_FLOPS,
+            FactoredOn::Device { integrated: true, .. } => DEVICE_REORDER_FLOPS_INTEGRATED,
+            FactoredOn::Device { integrated: false, .. } => DEVICE_REORDER_FLOPS,
+        }
     }
-    let density = nnz as f64 / (n as f64 * (n as f64 + 1.0) / 2.0);
-    match cpu {
-        ReducedOrdering::Amd if density <= DEVICE_DISSECTION_DENSITY => (cpu, DevicePricing::Dissection),
-        ReducedOrdering::Amd => (cpu, DevicePricing::None),
-        _ if (band as f64) < DEVICE_BAND * n as f64 => (cpu, DevicePricing::None),
-        _ => (cpu, DevicePricing::Amd),
+
+    /// The share of the natural order's flops AMD's factor may take at most
+    /// to be the order.
+    fn amd_flops(self) -> f64 {
+        match self {
+            FactoredOn::Host { threads } if threads > 1 => AMD_FLOPS_THREADED,
+            _ => AMD_FLOPS,
+        }
+    }
+
+    /// The flops of a dense system's AMD factor from which AMD orders every
+    /// block of it.
+    fn order_all_flops(self) -> f64 {
+        match self {
+            FactoredOn::Device { integrated: false, f32_factor: true } => DEVICE_ORDER_ALL_FLOPS,
+            _ => 0.0,
+        }
     }
 }
 
-/// AMD priced against the natural order for a reduced system `s` a device
-/// factors: both orders' symbolic factors (under `params`, on `threads`
-/// threads). Returns the two flop counts (natural, AMD) and AMD's symbolic
-/// factor when it is the cheaper by [`DEVICE_AMD_FLOPS`], or `None` when
-/// an order has no symbolic factor.
+/// The reduced system's ordering by the rule ([`ordering_for`]), and what
+/// is priced against it on what factors it (`on`).
+///
+/// Something is priced where the system has no band and is past the size
+/// one dense supernode factors fastest ([`FactoredOn::reorder_flops`]):
+///
+/// * dense (the rule keeps its natural order) and its band wide
+///   ([`PRICED_BAND`]): AMD, which is taken when its factor is clearly the
+///   cheaper ([`FactoredOn::amd_flops`]), as on bundle adjustment's camera
+///   systems, where AMD finds the cameras that share no point;
+/// * sparse (the rule takes AMD), on a device, and sparse enough
+///   ([`DEVICE_DISSECTION_DENSITY`]): nested dissection, which is taken
+///   when its factor has fewer flops.
 ///
 /// ```ignore
-/// let (flops, amd) = device_amd(&schur.s, &params, 8)?;
-/// if let Some(symbolic) = amd { /* factor through it, in AMD's order */ }
+/// // 3348 parameters, 40% dense, no band (Ladybug-372's cameras)
+/// let host = FactoredOn::Host { threads: 8 };
+/// assert_eq!(priced_ordering_for(host, 2_240_000, 3348, 3303), (ReducedOrdering::NaturalDense, Pricing::Amd));
 /// ```
-fn device_amd(
+fn priced_ordering_for(on: FactoredOn, nnz: usize, n: usize, band: usize) -> (ReducedOrdering, Pricing) {
+    let rule = ordering_for(nnz, n, band);
+    let banded = n > 0 && (band as f64) < 0.2 * n as f64;
+    if banded || (n as f64).powi(3) / 3.0 < on.reorder_flops() {
+        return (rule, Pricing::None);
+    }
+    let density = nnz as f64 / (n as f64 * (n as f64 + 1.0) / 2.0);
+    match rule {
+        ReducedOrdering::Amd if density <= DEVICE_DISSECTION_DENSITY && matches!(on, FactoredOn::Device { .. }) => (rule, Pricing::Dissection),
+        ReducedOrdering::Amd => (rule, Pricing::None),
+        _ if (band as f64) < PRICED_BAND * n as f64 => (rule, Pricing::None),
+        _ => (rule, Pricing::Amd),
+    }
+}
+
+/// A reduced system's two orders priced ([`price_amd`]).
+struct AmdPrice {
+    /// The factor's flops in the natural order and in AMD's.
+    flops: [f64; 2],
+    /// Whether AMD is the order.
+    amd: bool,
+    /// The symbolic factor of the order that stands, when it is at hand:
+    /// the pricing keeps the cheaper one's.
+    symbolic: Option<arael_faer::supernodal::SupernodalSymbolic>,
+}
+
+/// AMD priced against the natural order for a reduced system `s` that `on`
+/// factors: both orders' symbolic factors, under `params`, on `threads`
+/// threads. AMD orders every block, or on some devices only when the
+/// factor is large ([`FactoredOn::order_all_flops`]). It is the order when
+/// its factor takes at most [`FactoredOn::amd_flops`] of the natural
+/// order's flops. `None` when an order has no symbolic factor.
+///
+/// ```ignore
+/// let price = price_amd(&schur.s, &params, 8, FactoredOn::Host { threads: 8 })?;
+/// if price.amd { /* factor through price.symbolic, in AMD's order */ }
+/// ```
+fn price_amd(
     s: &arael_faer::bsc::SymbolicSparseBlockColMat<SparseIndex>,
     params: &arael_faer::supernodal::SupernodalParams,
     threads: usize,
-) -> Option<([f64; 2], Option<arael_faer::supernodal::SupernodalSymbolic>)> {
-    let candidates = vec![(0..s.nblk_cols()).collect(), arael_faer::supernodal::amd_block_order(s)];
-    let choice = arael_faer::supernodal::cheapest_block_order(s, params, candidates, threads)?;
-    let flops = [choice.flops[0], choice.flops[1]];
-    if !flops.iter().all(|f| f.is_finite()) {
-        return None;
+    on: FactoredOn,
+) -> Option<AmdPrice> {
+    let price = |amd: Vec<usize>| {
+        let candidates = vec![(0..s.nblk_cols()).collect(), amd];
+        let choice = arael_faer::supernodal::cheapest_block_order(s, params, candidates, threads)?;
+        let flops = [choice.flops[0], choice.flops[1]];
+        if !flops.iter().all(|f| f.is_finite()) {
+            return None;
+        }
+        let amd = flops[1] <= on.amd_flops() * flops[0];
+        Some(AmdPrice { flops, amd, symbolic: (choice.winner == usize::from(amd)).then_some(choice.symbolic) })
+    };
+    if on.order_all_flops() > 0.0 {
+        let quick = price(arael_faer::supernodal::amd_block_order(s))?;
+        if quick.flops[1] < on.order_all_flops() {
+            return Some(quick);
+        }
     }
-    // AMD under the share is the cheaper of the two: the symbolic kept is its
-    let amd = (flops[1] <= DEVICE_AMD_FLOPS * flops[0]).then_some(choice.symbolic);
-    Some((flops, amd))
+    price(arael_faer::supernodal::amd_block_order_all(s))
 }
 
 /// Nested dissection priced against AMD for a reduced system `s` a device
@@ -5132,7 +5214,7 @@ fn device_dissection(
     threads: usize,
 ) -> Option<(arael_faer::supernodal::BlockOrderChoice, arael_faer::nd::NestedDissection)> {
     let dissection = arael_faer::nd::NestedDissection::of_blocks(s, arael_faer::nd::NdParams::default());
-    let candidates = vec![arael_faer::supernodal::amd_block_order(s), dissection.block_order().to_vec()];
+    let candidates = vec![arael_faer::supernodal::amd_block_order_all(s), dissection.block_order().to_vec()];
     arael_faer::supernodal::cheapest_block_order(s, params, candidates, threads).map(|choice| (choice, dissection))
 }
 
@@ -5141,39 +5223,39 @@ fn device_dissection(
 enum OrderedBy {
     /// The caller, by a [`SolveOrdering`] that names one.
     Asked,
-    /// The rule ([`ordering_for`]), a device's pricing included when it
-    /// kept the rule's choice.
+    /// The rule ([`ordering_for`]), a pricing included when it kept the
+    /// rule's choice.
     Rule,
-    /// A device's pricing, which changed the rule's choice
-    /// ([`device_amd`], [`device_dissection`]).
-    Device,
+    /// A pricing, which changed the rule's choice ([`price_amd`],
+    /// [`device_dissection`]).
+    Priced,
 }
 
 /// The reduced system's ordering under the caller's `request`, who chose
-/// it (a device's pricing may change the rule's choice later), and what a
-/// device prices against it: AMD, the
-/// natural order and nested dissection as asked; under
-/// [`SolveOrdering::Auto`] and [`SolveOrdering::MarginalizeFirst`] (the
-/// reduction has eliminated the marginalized parameters already) the rule's
-/// choice: [`device_ordering_for`]'s when a device factors the system
-/// (`device`: whether it is an integrated one), else [`ordering_for`]'s.
+/// it (a pricing may change the rule's choice later), and what is priced
+/// against it: AMD, the natural order and nested dissection as asked;
+/// under [`SolveOrdering::Auto`] and [`SolveOrdering::MarginalizeFirst`]
+/// (the reduction has eliminated the marginalized parameters already) the
+/// rule's choice and [`priced_ordering_for`]'s pricing. `on`: what factors
+/// the system; `None` prices nothing (conjugate gradients, the scalar
+/// route, an envelope the caller asked for).
 ///
 /// ```ignore
 /// // a banded reduced system: natural unless asked otherwise
 /// assert_eq!(reduced_ordering_for(SolveOrdering::Auto, None, nnz, n, band).0, ReducedOrdering::NaturalBanded);
 /// assert_eq!(reduced_ordering_for(SolveOrdering::Amd, None, nnz, n, band).0, ReducedOrdering::Amd);
 /// ```
-fn reduced_ordering_for(request: SolveOrdering, device: Option<bool>, nnz: usize, n: usize, band: usize) -> (ReducedOrdering, OrderedBy, DevicePricing) {
+fn reduced_ordering_for(request: SolveOrdering, on: Option<FactoredOn>, nnz: usize, n: usize, band: usize) -> (ReducedOrdering, OrderedBy, Pricing) {
     match request {
-        SolveOrdering::Amd => (ReducedOrdering::Amd, OrderedBy::Asked, DevicePricing::None),
-        SolveOrdering::Natural => (ReducedOrdering::Natural, OrderedBy::Asked, DevicePricing::None),
-        SolveOrdering::NestedDissection => (ReducedOrdering::NestedDissection, OrderedBy::Asked, DevicePricing::None),
-        SolveOrdering::Auto | SolveOrdering::MarginalizeFirst => match device {
-            Some(integrated) => {
-                let (ord, price) = device_ordering_for(integrated, nnz, n, band);
+        SolveOrdering::Amd => (ReducedOrdering::Amd, OrderedBy::Asked, Pricing::None),
+        SolveOrdering::Natural => (ReducedOrdering::Natural, OrderedBy::Asked, Pricing::None),
+        SolveOrdering::NestedDissection => (ReducedOrdering::NestedDissection, OrderedBy::Asked, Pricing::None),
+        SolveOrdering::Auto | SolveOrdering::MarginalizeFirst => match on {
+            Some(on) => {
+                let (ord, price) = priced_ordering_for(on, nnz, n, band);
                 (ord, OrderedBy::Rule, price)
             }
-            None => (ordering_for(nnz, n, band), OrderedBy::Rule, DevicePricing::None),
+            None => (ordering_for(nnz, n, band), OrderedBy::Rule, Pricing::None),
         },
     }
 }
@@ -5200,12 +5282,12 @@ impl ReducedOrdering {
                 "AMD -- asked for (half-bandwidth {} of {}, {:.0}% dense)",
                 band, n, density
             ),
-            ReducedOrdering::Amd if by == OrderedBy::Device => std::format!(
-                "AMD -- on a device: S is {:.0}% dense with no band (half-bandwidth {} of {}), \
+            ReducedOrdering::Amd if by == OrderedBy::Priced => std::format!(
+                "AMD -- S is {:.0}% dense with no band (half-bandwidth {} of {}), \
                  past the size one dense supernode factors fastest, and its factor is the cheaper",
                 density, band, n
             ),
-            ReducedOrdering::NestedDissection if by == OrderedBy::Device => std::format!(
+            ReducedOrdering::NestedDissection if by == OrderedBy::Priced => std::format!(
                 "nested dissection -- on a device: S is a sparse graph with no band \
                  (half-bandwidth {} of {}, {:.0}% dense), and its factor has fewer flops than AMD's",
                 band, n, density
@@ -5215,7 +5297,7 @@ impl ReducedOrdering {
                 band, n, density
             ),
             ReducedOrdering::NaturalDense => std::format!(
-                "natural order -- S is {:.0}% dense, so there is no fill for AMD to reduce",
+                "natural order -- S is {:.0}% dense, and AMD's factor is not clearly cheaper, or S is too small to compare them",
                 density
             ),
             ReducedOrdering::NaturalBanded => std::format!(
@@ -5247,6 +5329,15 @@ fn chol_params<'a>(supernodal: bool) -> faer::sparse::linalg::cholesky::Cholesky
         p.supernodal_flop_ratio_threshold =
             faer::sparse::linalg::SupernodalThreshold::FORCE_SUPERNODAL;
     }
+    p
+}
+
+/// [`chol_params`] for a reduced system of `n` parameters: its AMD orders
+/// every row, as the block route's does
+/// ([`arael_faer::supernodal::amd_block_order_all`]).
+fn reduced_chol_params<'a>(supernodal: bool, n: usize) -> faer::sparse::linalg::cholesky::CholeskySymbolicParams<'a> {
+    let mut p = chol_params(supernodal);
+    p.amd_params = arael_faer::supernodal::amd_control_all(n);
     p
 }
 
@@ -5353,16 +5444,16 @@ pub enum SolveOrdering {
     /// * whole system otherwise -- AMD or nested dissection, whichever the
     ///   reduction gate ([`SchurPolicy::Auto`]) priced cheaper; AMD when
     ///   the gate did not run;
-    /// * reduced system -- AMD, unless the reduction left it banded, or
-    ///   dense enough (over a quarter of the upper triangle) that AMD has
-    ///   nothing to find, where it is the natural order
+    /// * reduced system -- the natural order when the reduction left it
+    ///   banded, AMD when it is sparse. A dense one (over a quarter of the
+    ///   upper triangle) without a band takes AMD when AMD's factor has
+    ///   clearly fewer flops than the natural order's: at most four fifths
+    ///   on one thread and on a GPU, three fifths on several threads. A
+    ///   small one is not compared and keeps the natural order
     ///   ([`ReducedOrdering`] names the choice);
     /// * reduced system factored on a GPU ([`SparseFaerOptions::with_gpu`])
-    ///   -- the same while it is banded or small; past that, a dense
-    ///   system takes AMD when AMD's factor has at most four fifths of the
-    ///   natural order's flops, and a sparse one AMD or nested dissection,
-    ///   whichever factor has fewer flops. A GPU's factorization pays for
-    ///   each kernel launch as well as for its arithmetic.
+    ///   -- the same, and a large sparse one takes AMD or nested
+    ///   dissection, whichever factor has fewer flops.
     ///
     /// A set of blocks the solver found to marginalize on its own is not
     /// used as an ordering: ordering them first can leave less fill and
@@ -9387,56 +9478,78 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             Some(Ok(ref gpu)) if !iterative => Some(gpu.layout().integrated),
             _ => None,
         };
-        let (mut ord, mut ordered_by, pricing) = match reduced_ordering_for(self.ordering, device, schur.s.val_count(), schur.s.nrows(), band) {
-            (ReducedOrdering::NestedDissection, ..) if iterative => (ordering_for(schur.s.val_count(), schur.s.nrows(), band), OrderedBy::Rule, DevicePricing::None),
+        // The orderings are priced by the block route's symbolic factors, so
+        // only for that route; an envelope the caller asked for keeps the
+        // natural order.
+        let on = match device {
+            Some(integrated) => Some(FactoredOn::Device {
+                integrated,
+                f32_factor: self.sn_num.mixed.is_some() || core::mem::size_of::<T>() == 4,
+            }),
+            None => (!iterative && self.sn_take() && self.envelope_mode != EnvelopeMode::Always)
+                .then(|| FactoredOn::Host { threads: self.ctx.threads() }),
+        };
+        let (mut ord, mut ordered_by, pricing) = match reduced_ordering_for(self.ordering, on, schur.s.val_count(), schur.s.nrows(), band) {
+            (ReducedOrdering::NestedDissection, ..) if iterative => (ordering_for(schur.s.val_count(), schur.s.nrows(), band), OrderedBy::Rule, Pricing::None),
             choice => choice,
         };
-        // Nested dissection of the reduced system, when it is the ordering.
-        // Computed once: the viability gate and the factorization must both
-        // weigh the SAME ordering, or the gate is deciding about a system it is
-        // not going to build.
-        let mut nd = matches!(ord, ReducedOrdering::NestedDissection)
+        // The reduced system's block order, when it is not the natural one:
+        // nested dissection, and on the block route AMD. Computed once: the
+        // viability gate and the factorization must both weigh the SAME
+        // ordering, or the gate is deciding about a system it is not going
+        // to build. (The scalar route's AMD is faer's own.)
+        let mut block_order = matches!(ord, ReducedOrdering::NestedDissection)
             .then(|| {
                 arael_faer::nd::NestedDissection::of_blocks(
                     &schur.s,
                     arael_faer::nd::NdParams::default(),
                 )
+                .into_order()
             });
-        // What a device prices: AMD against a dense system's natural order,
-        // nested dissection against a sparse one's AMD. The symbolic factor
-        // of a reordering that wins is kept for the route below. An order
-        // without a symbolic factor leaves the ordering as it stands, and the
-        // route's own analysis reports the failure.
+        // What is priced: AMD against a dense system's natural order, on a
+        // device also nested dissection against a sparse one's AMD. The
+        // symbolic factor of the order that stands is kept for the route
+        // below. An order without a symbolic factor leaves the ordering as it
+        // stands, and the route's own analysis reports the failure.
         let mut priced_sn: Option<arael_faer::supernodal::SupernodalSymbolic> = None;
-        if pricing != DevicePricing::None {
+        if let Some(on) = on && pricing != Pricing::None {
             let sn_params = arael_faer::supernodal::SupernodalParams {
                 batch_ratio: self.sn_batch_ratio,
                 ..self.sn_params_base()
             };
             let dense = 100.0 * schur.s.val_count() as f64 / (schur.s.nrows() as f64 * (schur.s.nrows() as f64 + 1.0) / 2.0);
             match pricing {
-                DevicePricing::Amd => {
-                    if let Some((flops, amd)) = device_amd(&schur.s, &sn_params, self.ctx.threads()) {
+                Pricing::Amd => {
+                    if let Some(mut price) = price_amd(&schur.s, &sn_params, self.ctx.threads(), on) {
+                        // The natural order may also be factored by the
+                        // envelope, which is taken at a share of its
+                        // competitor's flops: AMD is that competitor here.
+                        if price.amd && matches!(on, FactoredOn::Host { .. }) && self.envelope_mode != EnvelopeMode::Never
+                            && arael_faer::envelope::envelope_flops(&schur.s) <= ENVELOPE_FLOP_MARGIN_BLOCK * price.flops[1]
+                        {
+                            price = AmdPrice { amd: false, symbolic: None, ..price };
+                        }
                         if vb {
                             info!(
-                                "schur: reduced system on a device, {:.0}% dense -- natural order {:.2e} flops, \
+                                "schur: reduced system{}, {:.0}% dense -- natural order {:.2e} flops, \
                                  block-AMD {:.2e} ({:.0}% of it, taken at {:.0}% or less): {}",
+                                if device.is_some() { " on a device" } else { "" },
                                 dense,
-                                flops[0],
-                                flops[1],
-                                100.0 * flops[1] / flops[0],
-                                100.0 * DEVICE_AMD_FLOPS,
-                                if amd.is_some() { "block-AMD" } else { "natural order" },
+                                price.flops[0],
+                                price.flops[1],
+                                100.0 * price.flops[1] / price.flops[0],
+                                100.0 * on.amd_flops(),
+                                if price.amd { "block-AMD" } else { "natural order" },
                             );
                         }
-                        if amd.is_some() {
+                        if price.amd {
                             ord = ReducedOrdering::Amd;
-                            ordered_by = OrderedBy::Device;
-                            priced_sn = amd;
+                            ordered_by = OrderedBy::Priced;
                         }
+                        priced_sn = price.symbolic;
                     }
                 }
-                DevicePricing::Dissection => {
+                Pricing::Dissection => {
                     if let Some((choice, dissection)) = device_dissection(&schur.s, &sn_params, self.ctx.threads()) {
                         let nested = choice.winner == 1;
                         if vb {
@@ -9451,14 +9564,21 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                         }
                         if nested {
                             ord = ReducedOrdering::NestedDissection;
-                            ordered_by = OrderedBy::Device;
-                            nd = Some(dissection);
+                            ordered_by = OrderedBy::Priced;
+                            block_order = Some(dissection.into_order());
                         }
                         priced_sn = Some(choice.symbolic);
                     }
                 }
-                DevicePricing::None => {}
+                Pricing::None => {}
             }
+        }
+        if ord == ReducedOrdering::Amd && !iterative && self.sn_take() {
+            let amd = match &priced_sn {
+                Some(sn) => sn.order().iter().map(|&b| b as usize).collect(),
+                None => arael_faer::supernodal::amd_block_order_all(&schur.s),
+            };
+            block_order = Some(arael_faer::nd::BlockOrder::new(&schur.s, amd));
         }
         // added to what `open_gpu` booked as ordering before the device opened
         let ordered = self.setup_lap();
@@ -9584,18 +9704,18 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             let analyze = |col_ptr: &[SparseIndex],
                            row_idx: &[SparseIndex],
                            dim: usize,
-                           ordering: SymmetricOrdering<'_, SparseIndex>| {
+                           ordering: SymmetricOrdering<'_, SparseIndex>,
+                           params: CholeskySymbolicParams<'_>| {
                 let r = faer::sparse::SymbolicSparseColMatRef::new_checked(
                     dim, dim, col_ptr, None, row_idx,
                 );
-                factorize_symbolic_cholesky(r, faer::Side::Upper, ordering, chol_params(supernodal))
+                factorize_symbolic_cholesky(r, faer::Side::Upper, ordering, params)
                     .ok()
             };
-            let s_pat = schur.s.csc_pattern();
             let h_pat = hsym.csc_pattern();
             let nk = schur.s.nrows();
-            let s_ord = match &nd {
-                Some(nd) => SymmetricOrdering::Custom(nd.perm()),
+            let s_ord = match &block_order {
+                Some(order) => SymmetricOrdering::Custom(order.perm()),
                 None => ord.faer(),
             };
             let ms = |t0: Option<Instant>| t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -9607,14 +9727,23 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             // nested dissection exploits and AMD does not, and pricing the
             // reduction against the worse of the two hands it the
             // comparison. They are independent of each other, so with
-            // threads they run side by side on the pool.
+            // threads they run side by side on the pool. A reduced system
+            // whose ordering was priced has its factor's cost already, in
+            // the same unit. The reduced system's: its factor's flops and
+            // values, and the analysis when one ran.
+            let priced = priced_sn.as_ref().map(|sn| (sn.flops(), sn.factor_val_count()));
             let price_s = || {
                 let t0 = vb.then(Instant::now);
-                (analyze(&s_pat.0, &s_pat.1, nk, s_ord), ms(t0))
+                let cost = priced.map(|(flops, values)| (flops, values, None)).or_else(|| {
+                    let (col_ptr, row_idx) = schur.s.csc_pattern();
+                    analyze(&col_ptr, &row_idx, nk, s_ord, reduced_chol_params(supernodal, nk))
+                        .map(|llt| (symbolic_factor_flops(&llt), llt.len_val(), Some(llt)))
+                });
+                (cost, ms(t0))
             };
             let price_amd = || {
                 let t0 = vb.then(Instant::now);
-                (analyze(&h_pat.0, &h_pat.1, n, SymmetricOrdering::Amd), ms(t0))
+                (analyze(&h_pat.0, &h_pat.1, n, SymmetricOrdering::Amd, chol_params(supernodal)), ms(t0))
             };
             let price_nd = || {
                 let t0 = vb.then(Instant::now);
@@ -9622,10 +9751,10 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                     &hsym, arael_faer::nd::NdParams::default(),
                 );
                 let h_nd =
-                    analyze(&h_pat.0, &h_pat.1, n, SymmetricOrdering::Custom(nd_full.perm()));
+                    analyze(&h_pat.0, &h_pat.1, n, SymmetricOrdering::Custom(nd_full.perm()), chol_params(supernodal));
                 (nd_full, h_nd, ms(t0))
             };
-            let (s_llt, h_amd, nd_full, h_nd);
+            let (s_cost, h_amd, nd_full, h_nd);
             if self.ctx.threads() > 1 {
                 use std::sync::Mutex;
                 let (out_s, out_amd, out_nd) = (Mutex::new(None), Mutex::new(None), Mutex::new(None));
@@ -9634,11 +9763,11 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                     1 => *out_amd.lock().unwrap() = Some(price_amd()),
                     _ => *out_nd.lock().unwrap() = Some(price_nd()),
                 });
-                (s_llt, t_sym_reduced) = out_s.into_inner().unwrap().unwrap();
+                (s_cost, t_sym_reduced) = out_s.into_inner().unwrap().unwrap();
                 (h_amd, t_amd_full) = out_amd.into_inner().unwrap().unwrap();
                 (nd_full, h_nd, t_nd_full) = out_nd.into_inner().unwrap().unwrap();
             } else {
-                (s_llt, t_sym_reduced) = price_s();
+                (s_cost, t_sym_reduced) = price_s();
                 (h_amd, t_amd_full) = price_amd();
                 (nd_full, h_nd, t_nd_full) = price_nd();
             }
@@ -9656,14 +9785,14 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 (None, None) => (None, false),
             };
             full_is_nd = nd_won;
-            if let (Some(sl), Some(hl)) = (s_llt, h_llt)
+            if let (Some((s_flops, s_values, s_llt)), Some(hl)) = (s_cost, h_llt)
                 && hl.len_val() > 0
             {
-                fill_ratio = Some(sl.len_val() as f64 / hl.len_val() as f64);
+                fill_ratio = Some(s_values as f64 / hl.len_val() as f64);
                 // The exact crossover: what one iteration costs down each
                 // route. Reduced pays the reduction GEMMs and the reduced
                 // factor; full pays its factor alone.
-                let reduced_route = schur.reduce_flops() + symbolic_factor_flops(&sl);
+                let reduced_route = schur.reduce_flops() + s_flops;
                 let full_route = symbolic_factor_flops(&hl);
                 route_flops = Some((reduced_route, full_route));
                 if reduced_route > flop_margin * full_route {
@@ -9680,7 +9809,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                         declined_nd = Some(nd_full);
                     }
                 } else {
-                    reduced_llt = Some(sl);
+                    reduced_llt = s_llt;
                 }
             }
         }
@@ -9860,14 +9989,16 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             // for the supernodal, `ord` for the scalar route.
             let env_flops = arael_faer::envelope::envelope_flops(&schur.s);
             if self.sn_take() {
-                match arael_faer::supernodal::SupernodalSymbolic::new(
+                // the pricing's, when it left the natural order standing
+                let analysed = priced_sn.take().map_or_else(|| arael_faer::supernodal::SupernodalSymbolic::new(
                     &schur.s,
                     None,
                     &arael_faer::supernodal::SupernodalParams {
                         batch_ratio: self.sn_batch_ratio,
                         ..self.sn_params_base()
                     },
-                ) {
+                ), Ok);
+                match analysed {
                     Ok(sn) => {
                         let sn_flops = sn.flops();
                         take_envelope = env_flops <= ENVELOPE_FLOP_MARGIN_BLOCK * sn_flops;
@@ -9897,12 +10028,12 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                 let sym_ref = faer::sparse::SymbolicSparseColMatRef::new_checked(
                     nk, nk, &col_ptr, None, &row_idx,
                 );
-                let faer_ord = match &nd {
-                    Some(nd) => faer::sparse::linalg::cholesky::SymmetricOrdering::Custom(nd.perm()),
+                let faer_ord = match &block_order {
+                    Some(order) => faer::sparse::linalg::cholesky::SymmetricOrdering::Custom(order.perm()),
                     None => ord.faer(),
                 };
                 match faer::sparse::linalg::cholesky::factorize_symbolic_cholesky(
-                    sym_ref, faer::Side::Upper, faer_ord, chol_params(self.supernodal),
+                    sym_ref, faer::Side::Upper, faer_ord, reduced_chol_params(self.supernodal, nk),
                 ) {
                     Ok(llt) => {
                         let sparse_flops = symbolic_factor_flops(&llt);
@@ -10028,24 +10159,15 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             self.l_vals = Vec::new();
             self.factor_mem = Vec::new();
             self.solve_mem = Vec::new();
-            // The symbolic factor: the one a device's pricing kept (in the
-            // order it chose), or the envelope gate's (in the natural order
+            // The symbolic factor: the one the pricing kept (in the order
+            // that stood), or the envelope gate's (in the natural order
             // this route uses when the envelope was on the table at all),
             // else built here under the ordering.
             let sn = match priced_sn.or(reduced_sn) {
                 Some(sn) => sn,
                 None => arael_faer::supernodal::SupernodalSymbolic::new(
                     &schur.s,
-                    match &nd {
-                        Some(nd) => Some(nd.block_order().to_vec()),
-                        None => match ord {
-                            ReducedOrdering::Amd | ReducedOrdering::NestedDissection => {
-                                Some(arael_faer::supernodal::amd_block_order(&schur.s))
-                            }
-                            ReducedOrdering::NaturalBanded | ReducedOrdering::NaturalDense | ReducedOrdering::Natural => None,
-                        },
-                    }
-                    .as_deref(),
+                    block_order.as_ref().map(|order| order.block_order()),
                     &arael_faer::supernodal::SupernodalParams {
                         batch_ratio: self.sn_batch_ratio,
                         ..self.sn_params_base()
@@ -10092,15 +10214,15 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                     let sym_ref = faer::sparse::SymbolicSparseColMatRef::new_checked(
                         nk, nk, &self.s_col_ptr, None, &self.s_row_idx,
                     );
-                    let faer_ord = match &nd {
-                        Some(nd) => SymmetricOrdering::Custom(nd.perm()),
+                    let faer_ord = match &block_order {
+                        Some(order) => SymmetricOrdering::Custom(order.perm()),
                         None => ord.faer(),
                     };
                     factorize_symbolic_cholesky(
                         sym_ref,
                         faer::Side::Upper,
                         faer_ord,
-                        chol_params(self.supernodal),
+                        reduced_chol_params(self.supernodal, nk),
                     )
                     .map_err(|_| SetupError::SymbolicFactorization { reduced: true })?
                 }
@@ -11420,7 +11542,7 @@ mod tests {
     /// shape; Auto and MarginalizeFirst leave it to the rule.
     #[test]
     fn a_named_ordering_is_the_reduced_systems() {
-        use super::{reduced_ordering_for, DevicePricing, OrderedBy, SolveOrdering};
+        use super::{reduced_ordering_for, FactoredOn, OrderedBy, Pricing, SolveOrdering};
         let n = 10_000;
         // (nnz, band, the rule's choice): banded, a general sparse graph, dense
         let shapes = [
@@ -11437,11 +11559,11 @@ mod tests {
                 (SolveOrdering::Natural, ReducedOrdering::Natural, OrderedBy::Asked),
                 (SolveOrdering::NestedDissection, ReducedOrdering::NestedDissection, OrderedBy::Asked),
             ] {
-                assert_eq!(reduced_ordering_for(request, None, nnz, n, band), (want, by, DevicePricing::None), "{request:?} on a system the rule orders {rule:?}");
-                // a named ordering is the device's too
+                assert_eq!(reduced_ordering_for(request, None, nnz, n, band), (want, by, Pricing::None), "{request:?} on a system the rule orders {rule:?}");
+                // a named ordering is never priced
                 if by == OrderedBy::Asked {
-                    for integrated in [false, true] {
-                        assert_eq!(reduced_ordering_for(request, Some(integrated), nnz, n, band), (want, by, DevicePricing::None), "{request:?} on a device");
+                    for on in [FactoredOn::Host { threads: 1 }, FactoredOn::Host { threads: 8 }, FactoredOn::Device { integrated: false, f32_factor: true }, FactoredOn::Device { integrated: true, f32_factor: true }] {
+                        assert_eq!(reduced_ordering_for(request, Some(on), nnz, n, band), (want, by, Pricing::None), "{request:?} on {on:?}");
                     }
                 }
             }
@@ -11459,103 +11581,126 @@ mod tests {
         // the reason names who chose
         assert!(ReducedOrdering::Amd.why(OrderedBy::Asked, n, 3 * n, n - 1).starts_with("AMD -- asked for"));
         assert!(ReducedOrdering::Amd.why(OrderedBy::Rule, n, 3 * n, n - 1).starts_with("AMD -- S is a general sparse graph"));
-        assert!(ReducedOrdering::Amd.why(OrderedBy::Device, n, 3 * n, n - 1).starts_with("AMD -- on a device"));
-        assert!(ReducedOrdering::NestedDissection.why(OrderedBy::Device, n, 3 * n, n - 1).starts_with("nested dissection -- on a device"));
+        assert!(ReducedOrdering::Amd.why(OrderedBy::Priced, n, n * (n + 1) / 4, n - 1).starts_with("AMD -- S is 50% dense with no band"));
+        assert!(ReducedOrdering::NestedDissection.why(OrderedBy::Priced, n, 3 * n, n - 1).starts_with("nested dissection -- on a device"));
         assert!(ReducedOrdering::Natural.why(OrderedBy::Asked, n, 3 * n, n - 1).starts_with("natural order -- asked for"));
     }
 
-    /// A device's rule: the CPU's ordering, with a pricing where the system
-    /// has no band and is past the size one dense supernode factors fastest
-    /// (smaller on an integrated GPU): AMD against a dense system's natural
-    /// order, nested dissection against a sparse enough one's AMD.
+    /// What is priced: AMD against a dense system's natural order where the
+    /// system has no band and is past the size one dense supernode factors
+    /// fastest (larger on several threads and on a discrete GPU), and on a
+    /// device nested dissection against a sparse enough one's AMD.
     #[test]
-    fn a_device_prices_large_reduced_systems_without_a_band() {
-        use super::{device_ordering_for, reduced_ordering_for, DevicePricing, OrderedBy, SolveOrdering, DEVICE_REORDER_FLOPS, DEVICE_REORDER_FLOPS_INTEGRATED};
-        use DevicePricing::{Amd, Dissection, None as Nothing};
+    fn large_reduced_systems_without_a_band_are_priced() {
+        use super::{priced_ordering_for, reduced_ordering_for, FactoredOn, OrderedBy, Pricing, SolveOrdering};
+        use Pricing::{Amd, Dissection, None as Nothing};
         let dense = |n: usize, part: f64| (part * (n * (n + 1) / 2) as f64) as usize;
-        // (n, nnz, band, the CPU's choice, what a discrete GPU prices):
-        // bundle adjustment's reduced systems at 138, 170, 200 and 372
-        // cameras, 800 and 1400 of Ladybug-1723's and all of them, then
-        // trajectories (slam: 900 poses, banded; 450 and 300, a band of a
-        // third and of half the system), a dense system of a wide band, and
-        // a small sparse graph
+        let (one, many) = (FactoredOn::Host { threads: 1 }, FactoredOn::Host { threads: 8 });
+        let (discrete, integrated) = (FactoredOn::Device { integrated: false, f32_factor: true }, FactoredOn::Device { integrated: true, f32_factor: true });
+        // (n, nnz, band, the rule's choice, what is priced on the host with
+        // one and with several threads, on a discrete and on an integrated
+        // GPU): bundle adjustment's reduced systems at 49, 100, 138, 170,
+        // 200 and 372 cameras, COLMAP's of 433 images and 1499, 800 and
+        // 1400 cameras of Ladybug-1723's and all of them, then trajectories
+        // (slam: 900 poses, banded; 450 and 300, a band of a third and of
+        // half the system), a dense system of a wide band, and a small
+        // sparse graph
         let cases = [
-            (1242, dense(1242, 0.57), 1241, ReducedOrdering::NaturalDense, Nothing),
-            (1530, dense(1530, 0.54), 1529, ReducedOrdering::NaturalDense, Nothing),
-            (1800, dense(1800, 0.52), 1799, ReducedOrdering::NaturalDense, Amd),
-            (3348, dense(3348, 0.40), 3303, ReducedOrdering::NaturalDense, Amd),
-            (7200, dense(7200, 0.19), 6201, ReducedOrdering::Amd, Nothing),
-            (12600, dense(12600, 0.11), 11979, ReducedOrdering::Amd, Nothing),
-            (15498, dense(15498, 0.08), 13869, ReducedOrdering::Amd, Dissection),
-            (5400, dense(5400, 0.30), 906, ReducedOrdering::NaturalDense, Nothing),
-            (5400, dense(5400, 0.10), 906, ReducedOrdering::NaturalBanded, Nothing),
-            (2700, dense(2700, 0.52), 906, ReducedOrdering::NaturalDense, Nothing),
-            (1800, dense(1800, 0.69), 900, ReducedOrdering::NaturalDense, Nothing),
-            (2700, dense(2700, 0.52), 1700, ReducedOrdering::NaturalDense, Amd),
-            (900, dense(900, 0.05), 899, ReducedOrdering::Amd, Nothing),
+            (441, dense(441, 0.84), 440, ReducedOrdering::NaturalDense, [Nothing, Nothing, Nothing, Nothing]),
+            (900, dense(900, 0.62), 899, ReducedOrdering::NaturalDense, [Amd, Nothing, Nothing, Amd]),
+            (1242, dense(1242, 0.57), 1241, ReducedOrdering::NaturalDense, [Amd, Amd, Nothing, Amd]),
+            (1530, dense(1530, 0.54), 1529, ReducedOrdering::NaturalDense, [Amd, Amd, Nothing, Amd]),
+            (1800, dense(1800, 0.52), 1799, ReducedOrdering::NaturalDense, [Amd; 4]),
+            (3348, dense(3348, 0.40), 3303, ReducedOrdering::NaturalDense, [Amd; 4]),
+            (3464, dense(3464, 0.29), 3463, ReducedOrdering::NaturalDense, [Amd; 4]),
+            (9006, dense(9006, 0.54), 9005, ReducedOrdering::NaturalDense, [Amd; 4]),
+            (7200, dense(7200, 0.19), 6201, ReducedOrdering::Amd, [Nothing; 4]),
+            (12600, dense(12600, 0.11), 11979, ReducedOrdering::Amd, [Nothing; 4]),
+            (15498, dense(15498, 0.08), 13869, ReducedOrdering::Amd, [Nothing, Nothing, Dissection, Dissection]),
+            (5400, dense(5400, 0.30), 906, ReducedOrdering::NaturalDense, [Nothing; 4]),
+            (5400, dense(5400, 0.10), 906, ReducedOrdering::NaturalBanded, [Nothing; 4]),
+            (2700, dense(2700, 0.52), 906, ReducedOrdering::NaturalDense, [Nothing; 4]),
+            (1800, dense(1800, 0.69), 900, ReducedOrdering::NaturalDense, [Nothing; 4]),
+            (2700, dense(2700, 0.52), 1700, ReducedOrdering::NaturalDense, [Amd; 4]),
+            (600, dense(600, 0.05), 599, ReducedOrdering::Amd, [Nothing; 4]),
         ];
-        for (n, nnz, band, cpu, price) in cases {
-            assert_eq!(ordering_for(nnz, n, band), cpu, "the CPU's rule at {n} parameters");
-            assert_eq!(device_ordering_for(false, nnz, n, band), (cpu, price), "a discrete GPU's rule at {n} parameters");
-            assert_eq!(reduced_ordering_for(SolveOrdering::Auto, Some(false), nnz, n, band), (cpu, OrderedBy::Rule, price));
-            assert_eq!(reduced_ordering_for(SolveOrdering::Auto, None, nnz, n, band), (cpu, OrderedBy::Rule, Nothing));
+        for (n, nnz, band, rule, prices) in cases {
+            assert_eq!(ordering_for(nnz, n, band), rule, "the rule at {n} parameters");
+            assert_eq!(reduced_ordering_for(SolveOrdering::Auto, None, nnz, n, band), (rule, OrderedBy::Rule, Nothing));
+            for (on, price) in [one, many, discrete, integrated].into_iter().zip(prices) {
+                assert_eq!(priced_ordering_for(on, nnz, n, band), (rule, price), "{on:?} at {n} parameters");
+                assert_eq!(reduced_ordering_for(SolveOrdering::Auto, Some(on), nnz, n, band), (rule, OrderedBy::Rule, price));
+            }
         }
-        // an integrated GPU prices from a smaller size: bundle adjustment at
-        // 49, 60, 100 and 138 cameras; a banded system as the CPU there too
-        for (n, part, price) in [(441, 0.84, Nothing), (540, 0.75, Nothing), (900, 0.62, Amd), (1242, 0.57, Amd)] {
-            assert_eq!(device_ordering_for(true, dense(n, part), n, n - 1), (ReducedOrdering::NaturalDense, price), "an integrated GPU's rule at {n} parameters");
-            assert_eq!(device_ordering_for(false, dense(n, part), n, n - 1), (ReducedOrdering::NaturalDense, Nothing));
-        }
-        assert_eq!(device_ordering_for(true, dense(5400, 0.10), 5400, 906), (ReducedOrdering::NaturalBanded, Nothing));
         // the sizes: a dense factor's flops
-        for (integrated, flops) in [(false, DEVICE_REORDER_FLOPS), (true, DEVICE_REORDER_FLOPS_INTEGRATED)] {
-            let edge = (3.0 * flops).cbrt() as usize;
-            assert_eq!(device_ordering_for(integrated, dense(edge - 1, 0.5), edge - 1, edge - 2).1, Nothing);
-            assert_eq!(device_ordering_for(integrated, dense(edge + 1, 0.5), edge + 1, edge).1, Amd);
+        for on in [one, many, discrete, integrated] {
+            let edge = (3.0 * on.reorder_flops()).cbrt() as usize;
+            assert_eq!(priced_ordering_for(on, dense(edge - 1, 0.5), edge - 1, edge - 2).1, Nothing);
+            assert_eq!(priced_ordering_for(on, dense(edge + 1, 0.5), edge + 1, edge).1, Amd);
         }
     }
 
-    /// AMD priced against the natural order: taken when its factor has four
-    /// fifths of the natural order's flops or less. Blocks that all couple
-    /// to the first few (eliminated first, the natural order fills the whole
-    /// factor; AMD leaves them last): AMD. A band, which the natural order
-    /// factors without fill: the natural order stands.
+    /// AMD priced against the natural order: taken when its factor has the
+    /// given share of the natural order's flops or less, and the symbolic
+    /// factor of the order that stands handed on. Groups of blocks that
+    /// share nothing, interleaved: AMD, also where each block has more
+    /// neighbours than AMD's own limit orders; a discrete GPU with an f32
+    /// factor orders those blocks only when the factor is large. A band,
+    /// which the natural order factors without fill: the natural order
+    /// stands.
     #[test]
-    fn a_devices_amd_is_priced_against_the_natural_order() {
-        use super::{device_amd, DEVICE_AMD_FLOPS};
+    fn amd_is_priced_against_the_natural_order() {
+        use super::{price_amd, FactoredOn, AMD_FLOPS};
         use arael_faer::bsc::SymbolicSparseBlockColMat;
         use arael_faer::supernodal::SupernodalParams;
-        let build = |n: usize, cells: &[(usize, usize)]| {
-            let part: Vec<super::SparseIndex> = (0..=n).map(|b| 3 * b as super::SparseIndex).collect();
-            SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| (3 * cells[k].0, 3 * cells[k].1))
+        let build = |n: usize, width: usize, cells: &[(usize, usize)]| {
+            let part: Vec<super::SparseIndex> = (0..=n).map(|b| (width * b) as super::SparseIndex).collect();
+            SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| (width * cells[k].0, width * cells[k].1))
         };
-        // 4 hubs first, then 3 groups of 60 blocks, each group fully coupled
-        let (hubs, group, n) = (4usize, 60usize, 4 + 3 * 60);
-        let mut cells = Vec::new();
-        for b in 0..n {
-            cells.push((b, b));
-            for h in 0..hubs.min(b) {
-                cells.push((h, b));
-            }
-            if b >= hubs {
-                let g = (b - hubs) / group;
-                for c in hubs + g * group..b {
-                    cells.push((c, b));
+        let discrete = |f32_factor| FactoredOn::Device { integrated: false, f32_factor };
+        // 4 hubs first, then 3 groups, each fully coupled, a block of one
+        // after a block of the next
+        for group in [60usize, 300] {
+            let (hubs, n) = (4usize, 4 + 3 * group);
+            let mut cells = Vec::new();
+            for b in 0..n {
+                cells.push((b, b));
+                for h in 0..hubs.min(b) {
+                    cells.push((h, b));
+                }
+                if b >= hubs {
+                    let first = hubs + (b - hubs) % 3;
+                    cells.extend((first..b).step_by(3).map(|c| (c, b)));
                 }
             }
+            // 300 blocks a group: each has more neighbours than 10 sqrt(n)
+            assert_eq!((group + hubs - 1) as f64 > 10.0 * (n as f64).sqrt(), group == 300);
+            let hubbed = build(n, 3, &cells);
+            for (threads, on) in [(1, FactoredOn::Host { threads: 1 }), (2, FactoredOn::Host { threads: 2 }), (2, discrete(false))] {
+                let price = price_amd(&hubbed, &SupernodalParams::default(), threads, on).expect("both orders factor it");
+                assert!(price.amd, "{on:?} takes AMD: {:?}", price.flops);
+                // three separate groups are a ninth of the whole
+                assert!(price.flops[1] < 0.15 * price.flops[0], "{:?}", price.flops);
+                assert_eq!(price.symbolic.expect("AMD's symbolic factor").flops(), price.flops[1]);
+            }
+            // a small factor: AMD within its limit, which 60 blocks a group are
+            let price = price_amd(&hubbed, &SupernodalParams::default(), 1, discrete(true)).unwrap();
+            assert_eq!(price.amd, group == 60, "{:?}", price.flops);
+            // 12 parameters a block, 4e11 flops: every block
+            if group == 300 {
+                let price = price_amd(&build(n, 12, &cells), &SupernodalParams::default(), 1, discrete(true)).unwrap();
+                assert!(price.amd && price.flops[1] < 0.15 * price.flops[0], "{:?}", price.flops);
+            }
         }
-        let hubbed = build(n, &cells);
-        let (flops, amd) = device_amd(&hubbed, &SupernodalParams::default(), 1).expect("both orders factor it");
-        assert!(flops[1] <= DEVICE_AMD_FLOPS * flops[0], "AMD's factor is the cheaper: {flops:?}");
-        let amd = amd.expect("AMD is taken");
-        assert_eq!(amd.flops(), flops[1], "AMD's symbolic factor is handed on");
 
         // a band of 3 blocks: no fill in the natural order
         let n = 300usize;
         let cells: Vec<(usize, usize)> = (0..n).flat_map(|b| (b.saturating_sub(3)..=b).map(move |c| (c, b))).collect();
-        let (flops, amd) = device_amd(&build(n, &cells), &SupernodalParams::default(), 1).unwrap();
-        assert!(flops[1] > DEVICE_AMD_FLOPS * flops[0], "{flops:?}");
-        assert!(amd.is_none(), "the natural order stands");
+        let price = price_amd(&build(n, 3, &cells), &SupernodalParams::default(), 1, FactoredOn::Host { threads: 1 }).unwrap();
+        assert!(price.flops[1] > AMD_FLOPS * price.flops[0], "{:?}", price.flops);
+        assert!(!price.amd, "the natural order stands");
+        // the symbolic factor kept is the natural order's or none
+        assert!(price.symbolic.is_none_or(|s| s.flops() == price.flops[0]));
     }
 
     /// The dissection priced against AMD: both orders' symbolic factors, the

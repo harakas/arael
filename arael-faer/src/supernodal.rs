@@ -1094,7 +1094,55 @@ pub fn cheapest_block_order(
 /// Approximate-minimum-degree order of the block graph: faer's AMD run on
 /// the block adjacency, so blocks stay whole. Returns the block
 /// elimination order [`SupernodalSymbolic::new`] takes.
+///
+/// A block with more than `10 * sqrt(n)` neighbours, of `n` blocks, is not
+/// ordered: it goes last, with the others like it. That keeps the ordering
+/// fast where a few blocks couple to nearly all others, as a camera and
+/// the points it sees in a whole Hessian. [`amd_block_order_all`] orders
+/// those too.
 pub fn amd_block_order(a: &SymbolicSparseBlockColMat<SparseIndex>) -> Vec<usize> {
+    amd_order_with(a, faer::sparse::linalg::amd::Control::default())
+}
+
+/// [`amd_block_order`] with every block ordered, however many neighbours
+/// it has.
+///
+/// For a system whose typical block has many neighbours, as bundle
+/// adjustment's reduced camera system: with the limit most of its blocks
+/// stay unordered, and the factor fills in. The two orders are the same up
+/// to 100 blocks.
+///
+/// ```
+/// use arael_faer::{bsc::SymbolicSparseBlockColMat, supernodal::*};
+/// // 1000 scalar blocks: the even and the odd ones, two groups each fully
+/// // coupled, and block 0 coupled to all. About 500 neighbours a block,
+/// // over the limit of 316. Block 0 first couples the groups to each other;
+/// // last, it leaves them apart.
+/// let part: Vec<arael_faer::SparseIndex> = (0..=1000).collect();
+/// let cells: Vec<(usize, usize)> = (0..1000)
+///     .flat_map(|j| (0..=j).filter(move |i| *i == 0 || i % 2 == j % 2).map(move |i| (i, j)))
+///     .collect();
+/// let a = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| cells[k]);
+/// let flops = |order: Vec<usize>| SupernodalSymbolic::new(&a, Some(&order), &SupernodalParams::default()).unwrap().flops();
+/// assert!(flops(amd_block_order_all(&a)) < 0.5 * flops(amd_block_order(&a)));
+/// ```
+pub fn amd_block_order_all(a: &SymbolicSparseBlockColMat<SparseIndex>) -> Vec<usize> {
+    amd_order_with(a, amd_control_all(a.nblk_cols()))
+}
+
+/// The AMD settings that order every row of a system of `n` rows, however
+/// many neighbours it has: what [`amd_block_order_all`] runs with, for
+/// faer's own analyses (`CholeskySymbolicParams::amd_params`).
+pub fn amd_control_all(n: usize) -> faer::sparse::linalg::amd::Control {
+    // the limit is `dense * sqrt(n)`, at least n here; faer's own "no
+    // limit", a negative factor, takes n - 2
+    faer::sparse::linalg::amd::Control { dense: n as f64, ..Default::default() }
+}
+
+fn amd_order_with(
+    a: &SymbolicSparseBlockColMat<SparseIndex>,
+    control: faer::sparse::linalg::amd::Control,
+) -> Vec<usize> {
     let nblk = a.nblk_cols();
     let (_, _, bcp, bri, _) = a.parts();
     let pattern =
@@ -1113,7 +1161,7 @@ pub fn amd_block_order(a: &SymbolicSparseBlockColMat<SparseIndex>) -> Vec<usize>
         &mut fwd,
         &mut inv,
         pattern,
-        faer::sparse::linalg::amd::Control::default(),
+        control,
         faer::dyn_stack::MemStack::new(&mut mem),
     )
     .expect("amd on a checked block pattern");
@@ -1584,10 +1632,19 @@ impl<T> Scratch<T> {
     where
         T: SchurReal,
     {
-        self.upd.resize(sym.max_update, T::ZERO);
+        // Zeroed pages from the allocator: a thread that computes a few
+        // windows of each panel never touches the rest of its buffer, and
+        // memory never touched is not resident. A longer buffer is kept.
+        let grow = |v: &mut Vec<T>, len: usize| {
+            if v.len() < len {
+                *v = Vec::new(); // freed before the new one is allocated
+                *v = vec![T::ZERO; len];
+            }
+        };
+        grow(&mut self.upd, sym.max_update);
+        grow(&mut self.a_cat, sym.max_a_cat);
+        grow(&mut self.b_cat, sym.max_b_cat);
         self.blk_row.resize(sym.nblk, 0);
-        self.a_cat.resize(sym.max_a_cat, T::ZERO);
-        self.b_cat.resize(sym.max_b_cat, T::ZERO);
         let req = faer::linalg::cholesky::llt::factor::cholesky_in_place_scratch::<T>(
             sym.max_ncols,
             gate(sym.max_ncols.pow(3), PAR_MIN_LLT, par),
@@ -3260,24 +3317,36 @@ mod tests {
         assert!(b.n_supernodes() >= 12, "without postorder the alternation blocks merging");
     }
 
-    /// One context serves repeated attempts and then a bigger problem:
-    /// the buffers regrow as needed and the answers stay exact.
+    /// One context serves repeated attempts, then a bigger problem and a
+    /// smaller one: the buffers grow as needed, a longer one is kept, and
+    /// the answers stay exact.
     #[test]
     fn a_context_is_reusable_across_attempts_and_problems() {
-        let mut ctx = SupernodalContext::new();
-        for (nblk, seed) in [(12usize, 4u64), (48, 5), (20, 6)] {
-            let (a, dense, rhs) = random_spd(nblk, 4, 2, seed);
-            let n = a.symbolic().ncols();
-            let sn =
-                SupernodalSymbolic::new(a.symbolic(), None, &SupernodalParams::default()).unwrap();
-            let mut factor = vec![0.0f64; sn.factor_val_count()];
-            for _ in 0..3 {
-                supernodal_factorize(&sn, &a, &mut factor, &mut ctx, 1).unwrap();
-                let mut x = rhs.clone();
-                supernodal_solve(&sn, &factor, &mut x, &mut ctx, 1);
-                let resid = rel_resid(&dense, n, &x, &rhs);
-                assert!(resid < 1e-10, "resid {} nblk {}", resid, nblk);
+        for threads in [1, 3] {
+            let mut ctx = SupernodalContext::new();
+            let mut longest = [0usize; 3];
+            for (nblk, seed) in [(12usize, 4u64), (48, 5), (20, 6)] {
+                let (a, dense, rhs) = random_spd(nblk, 4, 2, seed);
+                let n = a.symbolic().ncols();
+                let sn =
+                    SupernodalSymbolic::new(a.symbolic(), None, &SupernodalParams::default()).unwrap();
+                for (l, need) in longest.iter_mut().zip([sn.max_update, sn.max_a_cat, sn.max_b_cat]) {
+                    *l = need.max(*l);
+                }
+                let mut factor = vec![0.0f64; sn.factor_val_count()];
+                for _ in 0..3 {
+                    supernodal_factorize(&sn, &a, &mut factor, &mut ctx, threads).unwrap();
+                    let mut x = rhs.clone();
+                    supernodal_solve(&sn, &factor, &mut x, &mut ctx, threads);
+                    let resid = rel_resid(&dense, n, &x, &rhs);
+                    assert!(resid < 1e-10, "resid {} nblk {}", resid, nblk);
+                }
+                assert_eq!(ctx.workers.len(), if threads > 1 { threads } else { 0 });
+                for w in core::iter::once(&ctx.main).chain(&ctx.workers) {
+                    assert_eq!([w.upd.len(), w.a_cat.len(), w.b_cat.len()], longest, "nblk {nblk}");
+                }
             }
+            assert!(longest[0] > 0);
         }
     }
 
