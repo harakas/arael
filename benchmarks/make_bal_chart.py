@@ -20,43 +20,43 @@
 # medians over the rounds. Rows: arael first, then the rest, each group by
 # full-iter ascending.
 PANELS = [
-    # 2026-12-27: 8 rounds at Ladybug-49, 4 at 138 and 372, one at 1723-clean.
+    # 2026-12-31: 8 rounds at Ladybug-49, 4 at 138 and 372, one at 1723-clean.
     ("Ladybug-49 -- 23,769 params", 1, (60.0, 20.0), [
-        ("arael f32 Schur", 8.03, 9.96, "arael"),
-        ("arael f64 Schur", 9.55, 11.45, "arael"),
-        ("arael f32 sparse", 11.30, 24.42, "arael"),
-        ("arael f64 sparse", 13.95, 27.46, "arael"),
-        ("g2o (Schur)", 20.56, 35.16, "other"),
-        ("Ceres dense_schur", 20.98, 40.48, "other"),
-        ("Ceres sparse_schur", 21.76, 52.64, "other"),
+        ("arael f32 Schur", 8.00, 9.91, "arael"),
+        ("arael f64 Schur", 9.64, 11.64, "arael"),
+        ("arael f32 sparse", 11.24, 24.46, "arael"),
+        ("arael f64 sparse", 14.05, 27.78, "arael"),
+        ("Ceres dense_schur", 20.46, 40.50, "other"),
+        ("g2o (Schur)", 20.58, 34.92, "other"),
+        ("Ceres sparse_schur", 21.88, 52.18, "other"),
     ]),
     ("Ladybug-138 -- 60,876 params", 1, (200.0, 50.0), [
-        ("arael f32 Schur", 27.19, 32.86, "arael"),
-        ("arael f64 Schur", 36.25, 41.94, "arael"),
-        ("arael f32 sparse", 38.15, 76.41, "arael"),
-        ("arael f64 sparse", 50.56, 92.05, "arael"),
-        ("Ceres sparse_schur", 69.46, 169.88, "other"),
-        ("g2o (Schur)", 70.07, 123.74, "other"),
-        ("Ceres dense_schur", 78.70, 141.33, "other"),
+        ("arael f32 Schur", 27.21, 32.71, "arael"),
+        ("arael f64 Schur", 35.49, 41.35, "arael"),
+        ("arael f32 sparse", 38.01, 79.38, "arael"),
+        ("arael f64 sparse", 50.37, 98.32, "arael"),
+        ("Ceres sparse_schur", 69.36, 167.79, "other"),
+        ("g2o (Schur)", 70.55, 123.00, "other"),
+        ("Ceres dense_schur", 78.32, 142.12, "other"),
     ]),
     ("Ladybug-372 -- 145,617 params", 1, (800.0, 200.0), [
-        ("arael f32 Schur", 121.06, 147.34, "arael"),
-        ("arael f32 sparse", 141.89, 252.04, "arael"),
-        ("arael f64 Schur", 188.07, 224.54, "arael"),
-        ("arael f64 sparse", 213.25, 333.44, "arael"),
-        ("Ceres sparse_schur", 269.52, 576.40, "other"),
-        ("g2o (Schur)", 278.17, 435.28, "other"),
-        ("Ceres dense_schur", 460.05, 665.49, "other"),
+        ("arael f32 Schur", 115.16, 139.05, "arael"),
+        ("arael f32 sparse", 141.86, 248.20, "arael"),
+        ("arael f64 Schur", 176.29, 207.61, "arael"),
+        ("arael f64 sparse", 211.15, 330.30, "arael"),
+        ("Ceres sparse_schur", 267.01, 568.43, "other"),
+        ("g2o (Schur)", 278.08, 431.87, "other"),
+        ("Ceres dense_schur", 456.99, 656.18, "other"),
     ]),
     # Exploratory: no system meets the shared tolerances here -- see the panel
     # footnote.
     ("Ladybug-1723-clean -- 484,842 params (exploratory)", 0, (4500.0, 1500.0), [
-        ("arael f32 Schur", 1030.77, 1132.39, "arael"),
-        ("arael f32 sparse", 1515.24, 1869.81, "arael"),
-        ("arael f64 Schur", 1779.02, 1923.29, "arael"),
-        ("arael f64 sparse", 2641.80, 3052.96, "arael"),
-        ("g2o (Schur)", 2322.23, 2945.09, "other"),
-        ("Ceres sparse_schur", 2937.27, 4173.11, "other"),
+        ("arael f32 Schur", 1031.87, 1122.12, "arael"),
+        ("arael f32 sparse", 1504.01, 1856.35, "arael"),
+        ("arael f64 Schur", 1771.99, 1905.85, "arael"),
+        ("arael f64 sparse", 2617.74, 3088.25, "arael"),
+        ("g2o (Schur)", 2309.20, 2926.32, "other"),
+        ("Ceres sparse_schur", 2916.82, 4127.30, "other"),
     ]),
 ]
 
