@@ -111,7 +111,7 @@ from a source checkout.
 
 | system | version |
 |--------|---------|
-| arael | 0.11.0 (this tree) |
+| arael | 0.11.1 (this tree) |
 | Ceres | 2.2.0 (libceres-dev) |
 | g2o | 2023-08-06 snapshot (libg2o-dev) |
 | GTSAM | 4.2.0 (libgtsam-dev) |
