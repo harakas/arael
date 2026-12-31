@@ -227,8 +227,7 @@ then 1.4x cheaper at 372 and 4.8x cheaper here -- but 1.4x more expensive than
 arael's own CG route on this dataset, and 1.8x more than the implicit one.
 
 The factorized Schur route still beats the full sparse solve (1779 vs 2642 ms),
-on the largest reduced system in the suite -- 15,498 parameters. That holds only
-under nested dissection; see the section below.
+on the largest reduced system in the suite -- 15,498 parameters.
 
 arael's f32 rows stop on the plateau with the f64 rows, at 768657 to 768707.
 What gets them there is the `with_wide` scope around each residual, which
@@ -262,7 +261,7 @@ it. The threads chart (`../charts/v<version>/threads-*.svg`, from
 from the arael rows of a run with `ARAEL_GPU` at 8 threads; the script lists
 the commands.
 
-## The Schur reduction, and the ordering it needs
+## The Schur reduction, and its ordering
 
 Marginalizing the points is automatic. arael's sparse backend defaults to
 `SchurPolicy::Auto`: it finds the eliminable blocks in the model's coupling graph
@@ -275,22 +274,17 @@ in both directions -- `Never` for the `sparse` rows, `Force` for the `schur` one
 (`ARAEL_SCHUR` sets the `schur` rows' policy) -- so that it measures the two
 routes rather than the policy's verdict about them.
 
-The ordering is the opt-in, and it is what makes the reduction pay. The
-reduced system S is camera-camera, and a 3D point makes a CLIQUE of every camera
-that sees it, so S is a union of cliques -- the structure AMD is worst at. The
-benchmark therefore orders S with nested dissection. `ARAEL_ORDERING` picks
-another: `auto` is arael's own rule (docs/SOLVERS.md), `amd` and `natural`
-name one. It is not a small effect: `cargo run -r
---bin schur_stats` measures S under AMD and reports 4716 ms to factorize it on
-Ladybug-1723, where under nested dissection the WHOLE Schur iteration -- assembly,
-reduction, factorization, solve -- takes 1796 ms. The same swap moves the fill
-ratio the policy decides on from 1.21 to 0.55, which is the difference between
-declining the reduction and taking it.
+The order S is factorized in is arael's own choice (`SolveOrdering::Auto`),
+made from the number of flops of the factor: approximate minimum degree (AMD)
+on Ladybug-372, nested dissection on Ladybug-1723. `ARAEL_ORDERING` names one
+instead: `amd`, `nd` or `natural`.
 
-With that ordering the Schur route has the cheaper iteration on every dataset in
-the suite, including the 1723-clean exploratory one (1779 ms against the full
-system's 2642). `schur_stats` reports S's size, density, fill and the split
-between forming it and factorizing it, per dataset.
+The Schur route has the cheaper iteration on every dataset in the suite,
+including the 1723-clean exploratory one (1779 ms against the full system's
+2642). `schur_stats` reports S's size, density, fill and the split between
+forming it and factorizing it, per dataset. It orders S with faer's AMD, which
+leaves the cameras with the most neighbours unordered, so its factorization
+times on the large datasets are longer than the benchmark's.
 
 ## Covariance recovery (2026-08-06, Apple M4 Pro, single core)
 
@@ -409,7 +403,7 @@ produced it. The variables of bal alone, and bal's values of the shared ones:
 | `ROUNDS` | 5 |
 | `ARAEL_LAMBDA0` | per dataset (see Damping) |
 | `DRIVER` | `nielsen`; `fixed` is the ladder the pose-graph benchmarks use |
-| `ARAEL_ORDERING` | the schur rows' reduced camera system; `nd` |
+| `ARAEL_ORDERING` | the schur rows' reduced camera system; `auto` |
 | `ARAEL_SCHUR` | the schur rows; `force` |
 | `ARAEL_CG_TOL` | the schur-cg rows; 1e-3, not arael's 1e-6 |
 | `ARAEL_COV_ORDERING` | `amd` |

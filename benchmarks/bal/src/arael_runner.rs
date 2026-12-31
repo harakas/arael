@@ -182,12 +182,10 @@ impl Route {
 }
 
 /// Elimination ordering of the schur rows' reduced camera system:
-/// ARAEL_ORDERING ([`bench_harness::arael::ordering`]), nested dissection
-/// when unset. A 3D point makes a clique of the cameras that see it, and
-/// AMD drowns in cliques -- at Ladybug-1723 it factorizes S in 1508 ms
-/// against AMD's 4730.
+/// ARAEL_ORDERING ([`bench_harness::arael::ordering`]), arael's own choice
+/// when unset.
 pub fn schur_ordering() -> arael::simple_lm::SolveOrdering {
-    bench_harness::arael::ordering().unwrap_or(arael::simple_lm::SolveOrdering::NestedDissection)
+    bench_harness::arael::ordering().unwrap_or(arael::simple_lm::SolveOrdering::Auto)
 }
 
 /// Whether the schur rows reduce: ARAEL_SCHUR
