@@ -65,17 +65,20 @@
 //!
 //! # nd -- nested dissection
 //!
-//! A fill-reducing ordering for matrices with no band and no small degrees --
-//! bundle adjustment, where every 3D point makes a clique of the cameras that
-//! see it and minimum degree drowns in them. It dissects the BLOCK graph, so a
-//! block's parameters stay contiguous and the factor keeps its supernodes.
+//! A fill-reducing ordering for matrices with no band, such as the camera
+//! system of a bundle adjustment. It dissects the BLOCK graph, so a block's
+//! parameters stay contiguous and the factor keeps its supernodes.
 //! [`NestedDissection::of_blocks`](nd::NestedDissection::of_blocks) gives a
 //! permutation faer takes as-is (`SymmetricOrdering::Custom`);
 //! [`BlockOrder`](nd::BlockOrder) holds any other order of the blocks the
 //! same way.
+//! [`of_blocks_while`](nd::NestedDissection::of_blocks_while) asks after
+//! every cut whether to go on, to give up early on an order that loses.
 //!
 //! Not a general win: a banded system (a SLAM trajectory) is slower
-//! dissected, and a pose graph prefers AMD. The caller must know its matrix.
+//! dissected, a pose graph prefers AMD, and on a camera system it depends on
+//! the problem ([`cheapest_block_order`](supernodal::cheapest_block_order)
+//! compares).
 //!
 //! Nested dissection normally comes from METIS, a C library -- it is what
 //! CHOLMOD uses, and faer's `SymmetricOrdering` offers `Amd`, `Identity` and

@@ -67,11 +67,6 @@ fill can reach from one half to the other. Recurse.
 order(V) = order(A) ++ order(B) ++ S      S separates A from B
 ```
 
-This is what bundle adjustment needs and minimum degree cannot give it: a 3D
-point seen by k cameras makes a k-clique among them, and AMD drowns in cliques:
-on a large bundle problem this ordering leaves a factor about half the size of
-AMD's, and the factorization takes about half the time.
-
 `NestedDissection::of_blocks` dissects the graph of BLOCKS -- one node per
 camera, not per parameter -- so a block's parameters stay contiguous and the
 factor keeps its supernodes; the graph is also far smaller, so the ordering
@@ -79,12 +74,18 @@ is fast. It returns a permutation faer takes as-is
 (`SymmetricOrdering::Custom`). `BlockOrder` holds any other order of the
 blocks the same way.
 
-It is NOT a general win, and the caller must know which matrix it has:
+`NestedDissection::of_blocks_while` asks after every cut whether to go on,
+with the flops of the separators found so far, and stops when told to: a way
+to compare the order with another one and give up early when it loses.
+
+It is NOT a general win:
 
 - **banded** (a SLAM trajectory's reduced system) -- the natural order is
   already at the fill limit, and dissecting it only makes it slower.
 - **very sparse graphs** (a pose graph) -- AMD wins outright.
-- **cliquey, no band** (bundle adjustment) -- this is the one.
+- **cliquey, no band** (the camera system of a bundle adjustment) -- depends
+  on the problem. Compare `SupernodalSymbolic::flops` with that of
+  `amd_block_order_all`; `cheapest_block_order` does it for any orders.
 
 Nested dissection normally comes from METIS, a C library -- it is what CHOLMOD
 uses. faer's `SymmetricOrdering` offers `Amd`, `Identity` and `Custom` and

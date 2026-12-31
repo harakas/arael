@@ -10,17 +10,17 @@
 //! order(V) = order(A) ++ order(B) ++ S      S separates A from B
 //! ```
 //!
-//! This is what bundle adjustment needs and minimum degree cannot give it: a
-//! 3D point seen by k cameras makes a k-clique among them, and AMD drowns in
-//! cliques: on a large bundle problem this ordering leaves a factor about
-//! half the size of AMD's, and the factorization takes about half the time.
-//!
-//! It is NOT a general win, and the caller must know which matrix it has:
+//! It is NOT a general win:
 //!
 //! * **banded** (a SLAM trajectory's reduced system) -- the natural order is
 //!   already at the fill limit, and dissecting it only makes it slower.
 //! * **very sparse graphs** (a pose graph) -- AMD wins outright.
-//! * **cliquey, no band** (bundle adjustment) -- this is the one.
+//! * **cliquey, no band** (the camera system of a bundle adjustment) --
+//!   depends on the problem.
+//!   [`cheapest_block_order`](crate::supernodal::cheapest_block_order)
+//!   compares it with
+//!   [`amd_block_order_all`](crate::supernodal::amd_block_order_all), and
+//!   [`NestedDissection::of_blocks_while`] gives up early when it loses.
 //!
 //! # Ordering the block graph, not the matrix
 //!
@@ -194,6 +194,8 @@ struct Scratch {
     /// the separator)
     on_a: Vec<usize>,
     on_b: Vec<usize>,
+    /// where a node of a cut's right boundary sits in it
+    place: Vec<usize>,
 }
 
 impl Scratch {
@@ -209,6 +211,7 @@ impl Scratch {
             locked: vec![false; n],
             on_a: vec![0; n],
             on_b: vec![0; n],
+            place: vec![0; n],
         }
     }
 }
@@ -486,141 +489,169 @@ fn pseudo_peripheral(g: &Graph, nodes: &[usize], s: &mut Scratch) -> usize {
 /// Returns `None` when the cut is degenerate (no cut edges at all).
 fn min_vertex_cover(
     g: &Graph,
-    s: &Scratch,
+    s: &mut Scratch,
     bnd_a: &[usize],
     bnd_b: &[usize],
 ) -> Option<Vec<usize>> {
     if bnd_a.is_empty() || bnd_b.is_empty() {
         return None;
     }
-    // Dinic on a tiny network: source, |bnd_a| + |bnd_b| nodes, sink.
+    // The cut edges, from the left (`bnd_a`) and from the right (`bnd_b`);
+    // the source and the sink are the capacities left on the two sides.
     let (nl, nr) = (bnd_a.len(), bnd_b.len());
-    let (src, snk) = (0usize, 1 + nl + nr);
-    let n = snk + 1;
-    let inf = usize::MAX / 4;
-
-    let mut head: Vec<usize> = Vec::new(); // to
-    let mut cap: Vec<usize> = Vec::new();
-    let mut next: Vec<Vec<usize>> = vec![Vec::new(); n]; // edge ids out of each node
-    let add = |u: usize,
-                   v: usize,
-                   c: usize,
-                   head: &mut Vec<usize>,
-                   cap: &mut Vec<usize>,
-                   next: &mut Vec<Vec<usize>>| {
-        next[u].push(head.len());
-        head.push(v);
-        cap.push(c);
-        next[v].push(head.len());
-        head.push(u);
-        cap.push(0); // the reverse edge
-    };
-
-    let mut idx_a = std::collections::HashMap::with_capacity(nl);
-    for (i, &u) in bnd_a.iter().enumerate() {
-        idx_a.insert(u, 1 + i);
-        add(src, 1 + i, g.w(u), &mut head, &mut cap, &mut next);
-    }
-    let mut idx_b = std::collections::HashMap::with_capacity(nr);
     for (j, &v) in bnd_b.iter().enumerate() {
-        idx_b.insert(v, 1 + nl + j);
-        add(1 + nl + j, snk, g.w(v), &mut head, &mut cap, &mut next);
+        s.place[v] = j;
     }
-    let mut any_edge = false;
-    for &u in bnd_a {
+    let mut left = vec![0usize; nl + 1]; // a left node's edges
+    let mut right_of: Vec<usize> = Vec::new(); // an edge's right node
+    let mut right = vec![0usize; nr + 1]; // a right node's places in `edge_at`
+    for (i, &u) in bnd_a.iter().enumerate() {
         for &v in g.neighbours(u) {
-            if s.inset[v] && s.side[v] == 2 && let Some(&jv) = idx_b.get(&v) {
-                add(idx_a[&u], jv, inf, &mut head, &mut cap, &mut next);
-                any_edge = true;
+            if s.inset[v] && s.side[v] == 2 {
+                // a cut edge's right end is on the right boundary
+                right_of.push(s.place[v]);
+                right[s.place[v] + 1] += 1;
             }
         }
+        left[i + 1] = right_of.len();
     }
-    if !any_edge {
+    if right_of.is_empty() {
         return None;
     }
+    for j in 0..nr {
+        right[j + 1] += right[j];
+    }
+    let mut edge_at = vec![(0usize, 0usize); right_of.len()]; // (edge, its left node)
+    let mut cur = right.clone();
+    for i in 0..nl {
+        for e in left[i]..left[i + 1] {
+            let j = right_of[e];
+            edge_at[cur[j]] = (e, i);
+            cur[j] += 1;
+        }
+    }
+    let mut supply: Vec<usize> = bnd_a.iter().map(|&u| g.w(u)).collect();
+    let mut demand: Vec<usize> = bnd_b.iter().map(|&v| g.w(v)).collect();
+    let mut flow = vec![0usize; right_of.len()];
 
-    // Dinic: level graph by BFS, then blocking flow by DFS.
-    let mut level = vec![usize::MAX; n];
-    let mut iter = vec![0usize; n];
+    // Dinic: levels by BFS over the residual graph, then a blocking flow by
+    // DFS. An edge goes left to right always, right to left where it has
+    // flow to give back.
+    const NONE: usize = usize::MAX;
+    let (mut level_l, mut level_r) = (vec![NONE; nl], vec![NONE; nr]);
+    let (mut next_l, mut next_r) = (vec![0usize; nl], vec![0usize; nr]);
+    let mut queue: Vec<(bool, usize)> = Vec::with_capacity(nl + nr); // (on the right, node)
     loop {
-        level.fill(usize::MAX);
-        level[src] = 0;
-        let mut q = std::collections::VecDeque::from([src]);
-        while let Some(u) = q.pop_front() {
-            for &e in &next[u] {
-                if cap[e] > 0 && level[head[e]] == usize::MAX {
-                    level[head[e]] = level[u] + 1;
-                    q.push_back(head[e]);
+        level_l.fill(NONE);
+        level_r.fill(NONE);
+        queue.clear();
+        for i in 0..nl {
+            if supply[i] > 0 {
+                level_l[i] = 0;
+                queue.push((false, i));
+            }
+        }
+        let mut sink = NONE; // the level of the first right nodes with demand
+        let mut head = 0;
+        while head < queue.len() {
+            let (on_right, x) = queue[head];
+            head += 1;
+            if on_right {
+                if demand[x] > 0 {
+                    sink = level_r[x];
+                }
+                if sink != NONE {
+                    continue; // no shorter path goes on from here
+                }
+                for &(e, i) in &edge_at[right[x]..right[x + 1]] {
+                    if flow[e] > 0 && level_l[i] == NONE {
+                        level_l[i] = level_r[x] + 1;
+                        queue.push((false, i));
+                    }
+                }
+            } else {
+                for &j in &right_of[left[x]..left[x + 1]] {
+                    if level_r[j] == NONE {
+                        level_r[j] = level_l[x] + 1;
+                        queue.push((true, j));
+                    }
                 }
             }
         }
-        if level[snk] == usize::MAX {
-            break; // no augmenting path: the flow is maximal
+        if sink == NONE {
+            // No path left: the flow is maximal, and the levels mark what
+            // the source still reaches. A left node it does not reach is in
+            // the cover, and so is a right node it does.
+            break;
         }
-        iter.fill(0);
-        // iterative DFS, so a deep network cannot blow the stack
-        loop {
-            let mut path: Vec<usize> = Vec::new();
-            let mut u = src;
-            let pushed = loop {
-                if u == snk {
-                    break path.iter().map(|&e| cap[e]).min().unwrap_or(0);
-                }
-                let mut advanced = false;
-                while iter[u] < next[u].len() {
-                    let e = next[u][iter[u]];
-                    let v = head[e];
-                    if cap[e] > 0 && level[v] == level[u] + 1 {
+        next_l.copy_from_slice(&left[..nl]);
+        next_r.copy_from_slice(&right[..nr]);
+        // Iterative DFS, so a deep network cannot blow the stack: the path's
+        // edges, left to right and right to left in turn.
+        let mut path: Vec<usize> = Vec::new();
+        for root in 0..nl {
+            while supply[root] > 0 {
+                path.clear();
+                let (mut on_right, mut x) = (false, root);
+                let found = loop {
+                    if on_right && demand[x] > 0 {
+                        break true;
+                    }
+                    let step = if on_right {
+                        let mut step = None;
+                        while next_r[x] < right[x + 1] {
+                            let (e, i) = edge_at[next_r[x]];
+                            if flow[e] > 0 && level_l[i] == level_r[x] + 1 {
+                                step = Some((e, i));
+                                break;
+                            }
+                            next_r[x] += 1;
+                        }
+                        step
+                    } else {
+                        let mut step = None;
+                        while next_l[x] < left[x + 1] {
+                            let j = right_of[next_l[x]];
+                            if level_r[j] == level_l[x] + 1 {
+                                step = Some((next_l[x], j));
+                                break;
+                            }
+                            next_l[x] += 1;
+                        }
+                        step
+                    };
+                    if let Some((e, to)) = step {
                         path.push(e);
-                        u = v;
-                        advanced = true;
-                        break;
+                        (on_right, x) = (!on_right, to);
+                        continue;
                     }
-                    iter[u] += 1;
+                    // a dead end: never come back
+                    if on_right { level_r[x] = NONE } else { level_l[x] = NONE }
+                    let Some(e) = path.pop() else { break false };
+                    // back to the edge's other end
+                    x = if on_right { left.partition_point(|&at| at <= e) - 1 } else { right_of[e] };
+                    on_right = !on_right;
+                };
+                if !found {
+                    break;
                 }
-                if !advanced {
-                    level[u] = usize::MAX; // dead end; never come back
-                    match path.pop() {
-                        Some(e) => u = head[e ^ 1],
-                        None => break 0,
-                    }
+                let mut pushed = supply[root].min(demand[x]);
+                for e in path.iter().skip(1).step_by(2) {
+                    pushed = pushed.min(flow[*e]);
                 }
-            };
-            if pushed == 0 {
-                break;
-            }
-            for &e in &path {
-                cap[e] -= pushed;
-                cap[e ^ 1] += pushed;
+                for (k, &e) in path.iter().enumerate() {
+                    if k % 2 == 0 { flow[e] += pushed } else { flow[e] -= pushed }
+                }
+                supply[root] -= pushed;
+                demand[x] -= pushed;
             }
         }
     }
-
-    // The min cut, read off the residual graph: a left node whose source edge
-    // is saturated (unreachable from the source) is in the cover, and so is a
-    // right node still reachable from it.
-    let mut seen = vec![false; n];
-    let mut q = std::collections::VecDeque::from([src]);
-    seen[src] = true;
-    while let Some(u) = q.pop_front() {
-        for &e in &next[u] {
-            if cap[e] > 0 && !seen[head[e]] {
-                seen[head[e]] = true;
-                q.push_back(head[e]);
-            }
-        }
-    }
-    let mut cover = Vec::new();
-    for (i, &u) in bnd_a.iter().enumerate() {
-        if !seen[1 + i] {
-            cover.push(u);
-        }
-    }
-    for (j, &v) in bnd_b.iter().enumerate() {
-        if seen[1 + nl + j] {
-            cover.push(v);
-        }
-    }
+    let cover: Vec<usize> = (0..nl)
+        .filter(|&i| level_l[i] == NONE)
+        .map(|i| bnd_a[i])
+        .chain((0..nr).filter(|&j| level_r[j] != NONE).map(|j| bnd_b[j]))
+        .collect();
     if cover.is_empty() { None } else { Some(cover) }
 }
 
@@ -753,64 +784,108 @@ fn amd_leaf(g: &Graph, nodes: &[usize], s: &mut Scratch) -> Vec<usize> {
     perm.iter().map(|&i| nodes[i]).collect()
 }
 
-// An explicit work stack rather than recursion: the bisection makes no
-// balance promise, and on a bundle-adjustment whole-graph (tens of
-// thousands of point leaves peeled a few at a time) the recursion depth
-// grew past the thread stack. The LIFO order reproduces the recursive
-// traversal exactly: dissect A fully, then B, then emit the separator
-// (eliminated last: it pays for both halves).
-enum DissectTask {
-    Dissect(Vec<usize>),
-    EmitSep(Vec<usize>),
+/// A piece of the graph in the dissection's tree.
+enum Piece {
+    /// Not cut yet.
+    Whole(Vec<usize>),
+    /// Small enough to order as it is: its nodes in elimination order.
+    Leaf(Vec<usize>),
+    /// Two pieces, by their places in the tree, and the separator between
+    /// them (eliminated last: it pays for both halves).
+    Cut([usize; 2], Vec<usize>),
 }
 
-fn dissect(g: &Graph, nodes: Vec<usize>, p: NdParams, s: &mut Scratch, out: &mut Vec<usize>) {
-    let mut work = vec![DissectTask::Dissect(nodes)];
-    while let Some(task) = work.pop() {
-        let nodes = match task {
-            DissectTask::EmitSep(sep) => {
-                out.extend(sep);
-                continue;
-            }
-            DissectTask::Dissect(nodes) => nodes,
-        };
-        if nodes.len() <= p.leaf {
-            let leaf = amd_leaf(g, &nodes, s);
-            out.extend(leaf);
-            continue;
-        }
-        for &u in &nodes {
-            s.inset[u] = true;
-        }
-        let (mut a, mut b, mut sep) = bisect(g, &nodes, s);
-        if p.fm_passes > 0 {
-            refine(g, &nodes, &mut a, &mut b, &mut sep, s, p);
-        }
-        for &u in &nodes {
-            s.inset[u] = false;
-        }
+/// The flops of eliminating a separator of weight `w` whose columns reach
+/// `h` more rows below it: the sum of the squared column heights.
+fn separator_flops(w: usize, h: usize) -> f64 {
+    let (w, h) = (w as f64, h as f64);
+    w * (w + 1.0) * (2.0 * w + 1.0) / 6.0 + h * w * (w + 1.0) + w * h * h
+}
 
-        // A cut that separates nothing would loop forever.
-        if a.is_empty() || b.is_empty() {
-            let leaf = amd_leaf(g, &nodes, s);
-            out.extend(leaf);
-            continue;
+/// The weight of the nodes outside the current subgraph (`s.inset`, its
+/// nodes `nodes`) that touch it. They all sit in enclosing separators, and
+/// once the subgraph's halves are gone its separator is coupled to them.
+fn reach(g: &Graph, nodes: &[usize], s: &mut Scratch) -> usize {
+    s.stamp += 1;
+    let mut weight = 0;
+    for &u in nodes {
+        for &v in g.neighbours(u) {
+            if !s.inset[v] && s.seen[v] != s.stamp {
+                s.seen[v] = s.stamp;
+                weight += g.w(v);
+            }
         }
-        work.push(DissectTask::EmitSep(sep));
-        work.push(DissectTask::Dissect(b));
-        work.push(DissectTask::Dissect(a));
     }
+    weight
+}
+
+/// The elimination order, or `None` when `go_on` stopped it. The tree is a
+/// list worked through front to back, level by level, rather than a
+/// recursion: the bisection makes no balance promise, and on a
+/// bundle-adjustment whole-graph (tens of thousands of point leaves peeled
+/// a few at a time) the recursion depth grew past the thread stack.
+fn dissect(g: &Graph, p: NdParams, go_on: Option<&dyn Fn(f64) -> bool>) -> Option<Vec<usize>> {
+    let n = g.nodes();
+    let mut s = Scratch::new(n);
+    let mut tree = vec![Piece::Whole((0..n).collect())];
+    let mut flops = 0.0;
+    let mut k = 0;
+    while k < tree.len() {
+        let Piece::Whole(nodes) = std::mem::replace(&mut tree[k], Piece::Leaf(Vec::new())) else {
+            unreachable!("a piece is worked on once")
+        };
+        let cut = (nodes.len() > p.leaf).then(|| {
+            for &u in &nodes {
+                s.inset[u] = true;
+            }
+            let (mut a, mut b, mut sep) = bisect(g, &nodes, &mut s);
+            if p.fm_passes > 0 {
+                refine(g, &nodes, &mut a, &mut b, &mut sep, &mut s, p);
+            }
+            if go_on.is_some() {
+                let weight = sep.iter().map(|&u| g.w(u)).sum();
+                flops += separator_flops(weight, reach(g, &nodes, &mut s));
+            }
+            for &u in &nodes {
+                s.inset[u] = false;
+            }
+            (a, b, sep)
+        });
+        tree[k] = match cut {
+            Some((a, b, sep)) if !a.is_empty() && !b.is_empty() => {
+                if go_on.is_some_and(|go_on| !go_on(flops)) {
+                    return None;
+                }
+                let first = tree.len();
+                tree.push(Piece::Whole(a));
+                tree.push(Piece::Whole(b));
+                Piece::Cut([first, first + 1], sep)
+            }
+            // Small, or a cut that separates nothing and would loop forever.
+            _ => Piece::Leaf(amd_leaf(g, &nodes, &mut s)),
+        };
+        k += 1;
+    }
+
+    // Each piece's first half, its second half, then its separator.
+    let mut out = Vec::with_capacity(n);
+    let mut stack = vec![(0usize, false)];
+    while let Some((k, halves_done)) = stack.pop() {
+        match &tree[k] {
+            Piece::Cut(_, sep) if halves_done => out.extend_from_slice(sep),
+            Piece::Cut([a, b], _) => stack.extend([(k, true), (*b, false), (*a, false)]),
+            Piece::Leaf(nodes) => out.extend_from_slice(nodes),
+            Piece::Whole(_) => unreachable!("every piece was worked on"),
+        }
+    }
+    debug_assert_eq!(out.len(), n);
+    Some(out)
 }
 
 /// Order a graph's nodes by nested dissection. The result is the elimination
 /// order: `order[k]` is the node eliminated k-th.
 pub fn order_graph(g: &Graph, p: NdParams) -> Vec<usize> {
-    let n = g.nodes();
-    let mut s = Scratch::new(n);
-    let mut out = Vec::with_capacity(n);
-    dissect(g, (0..n).collect(), p, &mut s, &mut out);
-    debug_assert_eq!(out.len(), n);
-    out
+    dissect(g, p, None).expect("nothing stops it")
 }
 
 /// A nested-dissection permutation of a block matrix, ready for faer.
@@ -883,6 +958,35 @@ impl NestedDissection {
     pub fn of_blocks<I: Index>(sym: &SymbolicSparseBlockColMat<I>, p: NdParams) -> Self {
         let g = Graph::of_blocks(sym);
         NestedDissection { order: BlockOrder::new(sym, order_graph(&g, p)) }
+    }
+
+    /// [`of_blocks`](Self::of_blocks), given up when `go_on` returns false.
+    /// It is asked after every cut, level by level from the whole graph
+    /// down, with the flops of eliminating the separators found so far: about what the
+    /// factor will cost at least, in the unit of
+    /// [`SupernodalSymbolic::flops`](crate::supernodal::SupernodalSymbolic::flops).
+    ///
+    /// ```
+    /// use arael_faer::{bsc::SymbolicSparseBlockColMat, nd::*, supernodal::*};
+    /// // a 40 x 40 grid of scalar blocks
+    /// let part: Vec<arael_faer::SparseIndex> = (0..=1600).collect();
+    /// let cells: Vec<(usize, usize)> = (0..1600)
+    ///     .flat_map(|j| [(j, j), (if j % 40 > 0 { j - 1 } else { j }, j), (if j >= 40 { j - 40 } else { j }, j)])
+    ///     .collect();
+    /// let a = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| cells[k]);
+    /// // only while it can still be the cheaper order
+    /// let amd = SupernodalSymbolic::new(&a, Some(&amd_block_order_all(&a)), &SupernodalParams::default()).unwrap();
+    /// let nd = NestedDissection::of_blocks_while(&a, NdParams::default(), |flops| flops < amd.flops());
+    /// assert!(nd.is_some());
+    /// assert!(NestedDissection::of_blocks_while(&a, NdParams::default(), |flops| flops < 1000.0).is_none());
+    /// ```
+    pub fn of_blocks_while<I: Index>(
+        sym: &SymbolicSparseBlockColMat<I>,
+        p: NdParams,
+        go_on: impl Fn(f64) -> bool,
+    ) -> Option<Self> {
+        let g = Graph::of_blocks(sym);
+        dissect(&g, p, Some(&go_on)).map(|order| NestedDissection { order: BlockOrder::new(sym, order) })
     }
 
     /// The dissection as a [`BlockOrder`].
@@ -1050,7 +1154,7 @@ mod tests {
         assert_eq!(bnd_a.len(), 5, "every a touches across");
         assert_eq!(bnd_b.len(), 5, "every b touches across");
 
-        let cover = min_vertex_cover(&g, &s, &bnd_a, &bnd_b).expect("a cover exists");
+        let cover = min_vertex_cover(&g, &mut s, &bnd_a, &bnd_b).expect("a cover exists");
         assert_eq!(
             cover.len(),
             2,
@@ -1072,6 +1176,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The cover's weight is the least there is, by trying every set of
+    /// boundary nodes: random cuts of up to 6 by 6 nodes, weighted.
+    #[test]
+    fn the_cover_weighs_the_least_of_all_covers() {
+        let mut x = 7u64;
+        let mut below = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        for round in 0..400 {
+            let (na, nb) = (1 + below(6), 1 + below(6));
+            let n = na + nb;
+            let density = 1 + below(4);
+            let edges: Vec<(usize, usize)> =
+                (0..na).flat_map(|i| (na..n).map(move |j| (i, j))).filter(|_| below(5) < density).collect();
+            let g = Graph::from_edges(n, edges.iter().copied()).with_weights((0..n).map(|_| 1 + below(9)).collect());
+            let mut s = Scratch::new(n);
+            for u in 0..n {
+                s.inset[u] = true;
+                s.side[u] = if u < na { 1 } else { 2 };
+            }
+            let touched = |r: std::ops::Range<usize>| r.filter(|&u| !g.neighbours(u).is_empty()).collect::<Vec<_>>();
+            let (bnd_a, bnd_b) = (touched(0..na), touched(na..n));
+            let Some(cover) = min_vertex_cover(&g, &mut s, &bnd_a, &bnd_b) else {
+                assert!(edges.is_empty(), "round {round}: a cut with edges has a cover");
+                continue;
+            };
+            let covers = |set: usize| edges.iter().all(|&(i, j)| set >> i & 1 == 1 || set >> j & 1 == 1);
+            let weight = |set: usize| (0..n).filter(|u| set >> u & 1 == 1).map(|u| g.w(u)).sum::<usize>();
+            let found = cover.iter().fold(0usize, |set, &u| set | 1 << u);
+            assert!(covers(found), "round {round}");
+            let least = (0..1usize << n).filter(|&set| covers(set)).map(weight).min().unwrap();
+            assert_eq!(weight(found), least, "round {round}: {cover:?} of {edges:?}");
+        }
+    }
+
+    /// The dissection asked at every cut: the order of an uninterrupted
+    /// one, costs that only grow and stay under the factor's, and none
+    /// once stopped.
+    #[test]
+    fn a_dissection_stops_when_told_to() {
+        use crate::supernodal::{SupernodalParams, SupernodalSymbolic};
+        use std::cell::RefCell;
+        let side = 40usize;
+        let part: Vec<crate::SparseIndex> = (0..=side * side).map(|b| 3 * b as crate::SparseIndex).collect();
+        let mut cells = Vec::new();
+        for b in 0..side * side {
+            cells.push((3 * b, 3 * b));
+            if b % side > 0 {
+                cells.push((3 * (b - 1), 3 * b));
+            }
+            if b >= side {
+                cells.push((3 * (b - side), 3 * b));
+            }
+        }
+        let a = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |k| cells[k]);
+        let whole = NestedDissection::of_blocks(&a, NdParams::default());
+        let costs = RefCell::new(Vec::new());
+        let asked = NestedDissection::of_blocks_while(&a, NdParams::default(), |flops| {
+            costs.borrow_mut().push(flops);
+            true
+        })
+        .expect("never stopped");
+        assert_eq!(asked.block_order(), whole.block_order());
+        let costs = costs.into_inner();
+        assert!(costs.len() > 5 && costs[0] > 0.0 && costs.windows(2).all(|w| w[0] <= w[1]), "{costs:?}");
+        let factor = SupernodalSymbolic::new(&a, Some(whole.block_order()), &SupernodalParams::default()).unwrap().flops();
+        let last = *costs.last().unwrap();
+        assert!(last < factor && last > 0.2 * factor, "separators {last:e} of {factor:e}");
+        let asks = std::cell::Cell::new(0);
+        let stopped = NestedDissection::of_blocks_while(&a, NdParams::default(), |flops| {
+            asks.set(asks.get() + 1);
+            flops < costs[2]
+        });
+        assert!(stopped.is_none());
+        assert_eq!(asks.get(), costs.iter().position(|&c| c >= costs[2]).unwrap() + 1, "stopped at the first cut that costs too much");
     }
 
     /// A disconnected graph has nothing to separate: each component is ordered
