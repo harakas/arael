@@ -275,6 +275,65 @@ fn every_device_failure_in_an_f32_solve_is_reported_and_the_next_solve_succeeds(
     every_failure_is_reported(world_f32, Near::f32(), "f32");
 }
 
+/// Solves that take no step, on every route: with `max_iters` 0, and with
+/// nothing free (`fix` fixes every parameter). Each reports the model's cost
+/// as its start and end and leaves the parameters; a NaN cost (`spoil` puts
+/// one in) is an error.
+fn no_step_reports_the_cost<T: Float, R: LmProblemInternals<T> + RootProblem<T>>(make: impl Fn() -> R, fix: impl Fn(&mut R), spoil: impl Fn(&mut R), near: Near, world: &str)
+where
+    SparseFaer<T>: LmSolver<T>,
+{
+    let none = LmConfig::<T> { max_iters: 0, ..Default::default() };
+    for (route, options) in routes() {
+        for (fixed, config, status) in [(false, &none, LmStatus::MaxIterations), (true, &none, LmStatus::Converged), (true, &config(), LmStatus::Converged)] {
+            let route = format!("{world}, {route}, fixed {fixed}, max_iters {}", config.max_iters);
+            let mut w = make();
+            if fixed {
+                fix(&mut w);
+            }
+            let mut x = Vec::new();
+            w.serialize(&mut x);
+            assert_eq!(x.is_empty(), fixed, "{route}");
+            let cost = w.calc_cost(&x).to_f64().unwrap();
+            assert!(cost > 0.0, "{route}");
+            let r = arael::simple_lm::lm_solve(&x, &mut SparseFaer::<T>::from_options(&options), &mut w, config).unwrap_or_else(|f| panic!("{route}: {f}"));
+            let (start, end) = (r.start_cost.to_f64().unwrap(), r.end_cost.to_f64().unwrap());
+            assert!(near.holds(start, cost, 0.0), "{route}: {start} against {cost}");
+            assert_eq!(start, end, "{route}");
+            assert_eq!((r.iterations, r.accepted_iterations), (0, 0), "{route}");
+            assert_eq!(r.status, status, "{route}");
+            assert!(r.x == x, "{route}: the parameters stay");
+            eprintln!("{route}: cost {start:e}, on the CPU {cost:e}, {:?}", r.gpu.as_ref().map(|g| g.backend));
+
+            spoil(&mut w);
+            let failure = arael::simple_lm::lm_solve(&x, &mut SparseFaer::<T>::from_options(&options), &mut w, config).err().unwrap_or_else(|| panic!("{route}: a NaN cost passed"));
+            assert!(matches!(failure.kind, SolveFailureKind::NanCost { .. }), "{route}: {failure}");
+        }
+    }
+}
+
+#[test]
+fn a_solve_that_takes_no_step_reports_its_cost() {
+    let _turn = one_at_a_time();
+    if f64_world("a solve that takes no step") {
+        let fix = |w: &mut World| {
+            w.cams.iter_mut().for_each(|c| (c.t.optimize, c.ea.optimize) = (false, false));
+            w.pts.iter_mut().for_each(|p| p.pos.optimize = false);
+        };
+        no_step_reports_the_cost(world, fix, |w| w.obs[0].xy.x = f64::NAN, Near::f64(), "f64");
+    }
+}
+
+#[test]
+fn an_f32_solve_that_takes_no_step_reports_its_cost() {
+    let _turn = one_at_a_time();
+    let fix = |w: &mut WorldF| {
+        w.cams.iter_mut().for_each(|c| (c.t.optimize, c.ea.optimize) = (false, false));
+        w.pts.iter_mut().for_each(|p| p.pos.optimize = false);
+    };
+    no_step_reports_the_cost(world_f32, fix, |w| w.obs[0].xy.x = f32::NAN, Near::f32(), "f32");
+}
+
 fn a_session_recovers<T: Float, R: LmProblemInternals<T> + RootProblem<T> + arael::model::Model>(make: impl Fn() -> R, near: Near, world: &str)
 where
     SparseFaer<T>: LmSolver<T>,
