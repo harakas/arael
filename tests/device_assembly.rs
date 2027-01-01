@@ -2018,6 +2018,44 @@ fn cameras_of_many_observations_and_fixed_intrinsics_assemble_on_the_device_as_o
     );
 }
 
+/// The index columns that follow from the observations' order: by point, the
+/// points' slots rise by steps and their instances are in order; by camera,
+/// the cameras'; of one camera alone, its slots are all alike and both
+/// sides' instances in order; shuffled, neither side's is. Each order
+/// assembles as on the CPU, with the rules and without (`device_check`).
+#[test]
+fn index_columns_follow_the_order_of_the_observations() {
+    use arael::__gpu::{IndexRules, Wide};
+    let rules = |sort: &dyn Fn(&mut std::vec::Vec<Obs<f32>>)| -> IndexRules {
+        let (cameras, points, mut observations) = many_observations_scene::<f32>();
+        sort(&mut observations);
+        let mut s = SceneF { cameras, points, observations };
+        let mut x = Vec::new();
+        s.serialize(&mut x);
+        let x1: Vec<f32> = x.iter().enumerate().map(|(k, v)| v + 1e-3 * (k as f32).sin()).collect();
+        let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), Wide::Df32);
+        assert!((chk.device_cost - chk.host_cost).abs() <= 1e-5 * chk.host_cost, "{chk:?}");
+        assert!(chk.grad_err < 1e-4 && chk.hess_err < 1e-4, "{chk:?}");
+        chk.rules
+    };
+    let by_point = rules(&|_| {});
+    let by_camera = rules(&|o| o.sort_by_key(|o| o.cam.index()));
+    let one_camera = rules(&|o| {
+        let first = o[0].cam;
+        o.retain(|o| o.cam == first);
+    });
+    let shuffled = rules(&|o| {
+        let n = o.len();
+        let from = o.clone();
+        (0..n).for_each(|k| o[k] = from[k * 1009 % n].clone());
+    });
+    assert_eq!((by_point.steps, by_camera.steps, shuffled.steps), (1, 1, 0));
+    // the strides of the tiles are alike in any order
+    assert!(shuffled.lines >= 3, "{shuffled:?}");
+    assert!(by_point.lines > shuffled.lines && by_camera.lines > shuffled.lines, "{by_point:?}, {by_camera:?}, {shuffled:?}");
+    assert!(one_camera.lines > by_point.lines, "{one_camera:?}, {by_point:?}");
+}
+
 /// [`many_observations_scene`] with every camera fixed whole: the records'
 /// camera side holds no partials, so the points' partials sit right after
 /// the residual.

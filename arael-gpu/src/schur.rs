@@ -1947,7 +1947,7 @@ impl<D: Device> GpuSchur<D> {
     /// and refinement, which is what makes it a graph.
     fn launch_attempt(&self, factor: &GpuFactor<D>, max_steps: usize, tol_rel: f64) -> Result<(), GpuError> {
         self.launch_reduce()?;
-        self.launch_solve(factor, max_steps, tol_rel)?;
+        self.launch_solve(factor, None, max_steps, tol_rel)?;
         self.launch_backsub()
     }
 
@@ -1963,24 +1963,39 @@ impl<D: Device> GpuSchur<D> {
     /// and for a refinement of a reduction with
     /// [`GpuSchurParams::f32_reduction`].
     pub fn launch_factored(&self, factor: &GpuFactor<D>, refine: Option<(usize, f64)>) -> Result<(), GpuError> {
+        self.launch_factored_at(factor, None, refine)
+    }
+
+    /// [`launch_factored`](Self::launch_factored) with the factor stored in
+    /// a byte range of the caller's block, when it has no storage of its
+    /// own ([`GpuFactor::without_storage`]). S is formed by then, so the
+    /// range may be the one W was in
+    /// ([`launch_reduce_with_w`](Self::launch_reduce_with_w)). A graph
+    /// recorded here must keep the block and its layout for every replay.
+    #[doc(hidden)]
+    pub fn launch_factored_in(&self, factor: &GpuFactor<D>, block: &D::Block, range: std::ops::Range<usize>, refine: Option<(usize, f64)>) -> Result<(), GpuError> {
+        if range.start % 256 != 0 || range.len() < factor.storage_bytes() {
+            return Err(GpuError::Limit("misaligned or short storage for the factor".into()));
+        }
+        self.launch_factored_at(factor, Some((block, range.start)), refine)
+    }
+
+    fn launch_factored_at(&self, factor: &GpuFactor<D>, storage: Option<(&D::Block, usize)>, refine: Option<(usize, f64)>) -> Result<(), GpuError> {
         assert!(Arc::ptr_eq(&self.dev, factor.device()), "the factor runs on the reduction's device, so S never leaves it");
         let (max_steps, tol_rel) = refine.filter(|r| r.0 > 0).unwrap_or((0, 0.0));
-        self.launch_solve(factor, max_steps, tol_rel)
+        self.launch_solve(factor, storage, max_steps, tol_rel)
     }
 
     /// [`launch_factored`](Self::launch_factored) with the refinement's
-    /// steps and tolerance as they are launched.
-    fn launch_solve(&self, factor: &GpuFactor<D>, max_steps: usize, tol_rel: f64) -> Result<(), GpuError> {
+    /// steps and tolerance as they are launched, the factor in `storage`
+    /// when it has none of its own.
+    fn launch_solve(&self, factor: &GpuFactor<D>, storage: Option<(&D::Block, usize)>, max_steps: usize, tol_rel: f64) -> Result<(), GpuError> {
         assert!(!(self.f32_reduction && max_steps > 0), "a refinement measures its residuals against S, which GpuSchurParams::f32_reduction forms in f32");
         let s = &self.sec;
         let w = |at: usize| Arg::Block(&self.work, at);
         {
             let _scope = Scope::new(&*self.dev, "factorize");
-            if self.f32_reduction {
-                factor.factorize_device_f32((&self.work, s.s), (&self.work, self.flag_at(F_FACTOR)))?;
-            } else {
-                factor.factorize_device((&self.work, s.s), (&self.work, self.flag_at(F_FACTOR)))?;
-            }
+            factor.factorize_at(storage, (&self.work, s.s), self.f32_reduction, (&self.work, self.flag_at(F_FACTOR)))?;
         }
         let nks = self.nks as u32;
         let per_entry = nks.div_ceil(THREADS);
@@ -1994,18 +2009,14 @@ impl<D: Device> GpuSchur<D> {
         {
             let _scope = Scope::new(&*self.dev, "solve");
             copy(on, s.x_kept, s.rhs_kept)?;
-            if self.f32_reduction {
-                factor.solve_device_f32((&self.work, s.x_kept))?;
-            } else {
-                factor.solve_device((&self.work, s.x_kept))?;
-            }
+            factor.solve_at(storage, (&self.work, s.x_kept), None, self.f32_reduction)?;
         }
         if max_steps > 0 {
             let _scope = Scope::new(&*self.dev, "refine");
             residual(on)?;
             self.run(&self.k.refine_start, 1, THREADS, &[w(s.rhs_kept), w(s.r), state, flags, Arg::U32(nks), self.wide.arg(tol_rel)])?;
             for _ in 0..max_steps {
-                factor.solve_device_if((&self.work, s.r), (&self.work, self.flag_at(F_ACTIVE)))?;
+                factor.solve_at(storage, (&self.work, s.r), Some((&self.work, self.flag_at(F_ACTIVE))), false)?;
                 self.run(&self.k.refine_apply, per_entry, THREADS, &[flags, w(s.x_kept), w(s.x_prev), w(s.r), Arg::U32(nks)])?;
                 residual(gate)?;
                 self.run(&self.k.refine_judge, 1, THREADS, &[w(s.r), state, flags, Arg::U32(nks)])?;
@@ -4726,6 +4737,86 @@ mod tests {
         let (step3, got3) = read_result(&g);
         assert_eq!(got3.steps, stats.steps);
         assert!(err_max(&step3, &want) < 1e-12, "the stages against solve");
+    }
+
+    /// The factor in W's place, both in a caller's block full of NaNs at
+    /// every attempt: launched, recorded, replayed, and after a failed
+    /// attempt, the step is the one with a storage each.
+    #[test]
+    fn a_factor_takes_the_place_of_w() {
+        let dev = device();
+        for wide in wides(&*dev) {
+            a_factor_takes_the_place_of_w_in(&dev, wide);
+        }
+    }
+
+    fn a_factor_takes_the_place_of_w_in(dev: &Arc<TestDevice>, wide: Wide) {
+        let (h, dense, rhs, _, sym, sn) = setup(30, 400, 1);
+        let n = h.symbolic().ncols();
+        // and an f32 factor of an f32 reduction, unrefined
+        let settings = solve_settings(dev).into_iter().map(|s| (false, s)).chain([(true, (GpuPrecision::F32, None, 1e-3))]);
+        for (f32_reduction, (precision, refine, tol)) in settings {
+            let params = GpuSchurParams { f32_reduction, ..Default::default() };
+            let mut own = GpuSchur::with_params(dev, &sym, h.symbolic(), wide, &params).unwrap();
+            let mut own_f = factor(dev, precision, &sn, &sym.s, wide);
+            assert_eq!(own_f.storage_bytes(), 0);
+            let mut g = GpuSchur::with_external_w(dev, &sym, h.symbolic(), wide, &params).unwrap();
+            let mut f = GpuFactor::without_storage(dev, precision, &sn, &sym.s, &Default::default(), wide).unwrap();
+            let (w, bytes) = (g.external_w_bytes(), f.storage_bytes());
+            assert!(w > 0 && bytes > 0);
+            let (at, len) = (256, w.max(bytes));
+            let mut lent = dev.alloc(at + len + 256).unwrap();
+            let poison = vec![0xff; at + len + 256];
+            // no storage, or not all of it: an error, nothing launched
+            assert!(g.launch_factored(&f, refine).is_err());
+            assert!(g.launch_factored_in(&f, &lent, at + 4..at + 4 + bytes, refine).is_err());
+            assert!(g.launch_factored_in(&f, &lent, at..at + bytes - 1, refine).is_err());
+            assert!(f.factorize(&vec![1.0; sym.s.val_count()]).is_err() && f.solve(&mut vec![1.0; sym.s.ncols()]).is_err(), "no room for a host matrix");
+            let mut graph = None;
+            for (round, lambda) in [1.0, 0.0, 3.0, 0.5].into_iter().enumerate() {
+                // round 1: a matrix that is not positive definite
+                let (damped, _) = damped(&h, &dense);
+                let vals: Vec<f64> = damped.vals().iter().map(|v| if round == 1 { -v } else { v * (1.0 + lambda) }).collect();
+                g.upload(&vals, &rhs).unwrap();
+                dev.write(&mut lent, 0, &poison).unwrap();
+                let attempt = || {
+                    g.launch_reduce_with_w(&lent, at..at + len)?;
+                    g.launch_factored_in(&f, &lent, at..at + len, refine)?;
+                    g.launch_backsub()
+                };
+                match round {
+                    0 | 1 => attempt().unwrap(),
+                    2 => {
+                        let made = dev.capture(attempt).unwrap();
+                        dev.replay(&made).unwrap();
+                        graph = Some(made);
+                    }
+                    _ => dev.replay(graph.as_ref().unwrap()).unwrap(),
+                }
+                let (mut step, mut status) = (vec![0u8; g.values().bytes() * n], [0u8; STATUS_BYTES]);
+                let ((sb, sa), (tb, ta)) = (g.step_view(), g.status_view());
+                dev.read_many(&mut [(sb, sa, &mut step[..]), (tb, ta, &mut status[..])]).unwrap();
+                let (mut got, mut want) = (vec![0.0; n], vec![0.0; n]);
+                g.values().decode(&step, &mut got);
+                let solved = own.solve(&mut own_f, &vals, &rhs, refine, &mut want);
+                assert_eq!(g.outcome(&status, refine).is_ok(), solved.is_ok(), "{wide:?}, {precision:?}, round {round}");
+                assert_eq!(solved.is_ok(), round != 1);
+                if solved.is_ok() {
+                    let e = err_max(&got, &want);
+                    assert!(e < tol, "{wide:?}, {precision:?}, {refine:?}, round {round}: {e}");
+                }
+                for edge in [0, at + len] {
+                    let mut guard = [0; 256];
+                    dev.read(&lent, edge, &mut guard).unwrap();
+                    assert_eq!(guard, [0xff; 256], "written outside the lent range");
+                }
+            }
+            drop(graph);
+            // and with a storage of its own after all
+            f.own_storage().unwrap();
+            assert_eq!(f.storage_bytes(), 0);
+            g.launch_factored(&f, refine).unwrap();
+        }
     }
 
     /// Solves, their captures and replays included, allocate nothing: the

@@ -61,14 +61,16 @@ SUB_DOCS = {
 
 OWNERS = {"image": "DeviceAssembly (src/device.rs)", "lm": "LmVectors (arael-gpu/src/lm.rs)",
           "schur.plan": "GpuSchur (arael-gpu/src/schur.rs)", "schur.work": "GpuSchur (arael-gpu/src/schur.rs)",
-          "factor.plan": "GpuSupernodal (arael-gpu/src/supernodal.rs)", "factor.work": "GpuSupernodal (arael-gpu/src/supernodal.rs)"}
+          "factor.plan": "GpuSupernodal (arael-gpu/src/supernodal.rs)", "factor.work": "GpuSupernodal (arael-gpu/src/supernodal.rs)",
+          "factor.host": "GpuSupernodal (arael-gpu/src/supernodal.rs)"}
 
-BLOCK_DOCS = {"image": "The model's structure, values and computed columns. Schur W can reuse the derivative records after assembly.",
+BLOCK_DOCS = {"image": "The model's structure, values and computed columns. Schur W, then the factor of S, can reuse the derivative records after assembly. An index column that follows a rule is in the layout table alone.",
               "lm": "The LM loop's vectors and the scalars the loop decides on.",
               "schur.plan": "The Schur reduction's index arrays.",
               "schur.work": "H, the gradient, the eliminated blocks' factors, S, the reduced vectors, the step and the status. W lives here when the assembly does not supply its storage.",
               "factor.plan": "The supernodal factor's index arrays.",
-              "factor.work": "The factor's values, the solve's working vector, the inverted diagonal tiles."}
+              "factor.work": "The factor's values, the solve's working vector, the inverted diagonal tiles. They live here when the assembly does not supply their storage.",
+              "factor.host": "A matrix and a right-hand side the host uploads, for a factor that solves without the assembly."}
 
 FLOW_ORDER = ["setup", "compute", "start", "attempt", "linearize", "finish"]
 

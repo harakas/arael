@@ -146,6 +146,9 @@ DEVICE float atomic_add(float* p, float v) { return atomicAdd(p, v); }
 DEVICE double atomic_add(double* p, double v) { return atomicAdd(p, v); }
 DEVICE u32 atomic_add(u32* p, u32 v) { return atomicAdd(p, v); }
 
+// The bits of `v` that are 1, counted.
+DEVICE u32 bits_set(u32 v) { return (u32)__popc(v); }
+
 // `v` of lane (this lane XOR mask), `mask` below 32, and `v` of lane `src`
 // mod 32, within the warp. Every lane of the warp calls them. (On HIP the
 // width WARP keeps each warp of a 64-lane wavefront to its own lanes.)
@@ -249,6 +252,7 @@ ARAEL_UNFUSED(double, mul_rn, *)
 DEVICE float atomic_add(device float* p, float v) { return atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed); }
 DEVICE u32 atomic_add(device u32* p, u32 v) { return atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
 
+DEVICE u32 bits_set(u32 v) { return popcount(v); }
 DEVICE float shfl_xor(float v, u32 mask) { return simd_shuffle_xor(v, (ushort)mask); }
 DEVICE u32 shfl_xor(u32 v, u32 mask) { return simd_shuffle_xor(v, (ushort)mask); }
 DEVICE float shfl(float v, u32 src) { return simd_shuffle(v, (ushort)(src % WARP)); }
@@ -322,6 +326,7 @@ DEVICE float expm1(float x) {
 #define WARP_BARRIER() arael_cpu::warp_barrier()
 #define HAS_F64 1
 
+DEVICE u32 bits_set(u32 v) { return (u32)__builtin_popcount(v); }
 DEVICE u32 thread_x() { return arael_cpu::thread_x(); }
 DEVICE u32 block_x() { return arael_cpu::block_x(); }
 DEVICE u32 block_dim_x() { return arael_cpu::block_dim_x(); }

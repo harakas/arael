@@ -43,6 +43,52 @@ typedef SCALAR F;
 // The entries a warp of reduce_entity_warp sums at once.
 #define ENTRY_CHUNK 0x00000008u
 
+// An index column: the values as the block holds them, or the rule they
+// follow (src/device/index_form.rs, Form). Its word of the layout table
+// says which in the two top bits: 0, the values at that byte offset of the
+// block; 1, start + step k, the start in the low 32 bits and the step in
+// the 30 above, nothing in the block; 2, sorted values, each the one before
+// it or one more: at the offset, per 32 values the first and a bit for each
+// that is one more.
+#define INDEX_STORED 0u
+#define INDEX_LINE 1u
+#define INDEX_STEPS 2u
+struct IndexCol {
+    GLOBAL const u32* p;
+    u32 form, start, step;
+};
+DEVICE IndexCol index_col(GLOBAL const u8* block, u64 word) {
+    IndexCol c;
+    c.form = (u32)(word >> 62);
+    c.start = (u32)word;
+    c.step = (u32)(word >> 32) & 0x3fffffffu;
+    c.p = (GLOBAL const u32*)(block + (c.form == INDEX_LINE ? (u64)0 : (word & (((u64)1 << 62) - 1))));
+    return c;
+}
+// Value k of a column that is stored or a line: every one but the sides'
+// slots (slot_at).
+DEVICE u32 index_at(IndexCol c, u32 k) { return c.form == INDEX_STORED ? c.p[k] : c.start + c.step * k; }
+// Value k of a side's slots, of any form.
+DEVICE u32 slot_at(IndexCol c, u32 k) {
+    if (c.form != INDEX_STEPS) return index_at(c, k);
+    const u32 b = 2u * (k / 32u);
+    return c.p[b] + bits_set(c.p[b + 1] & ((2u << (k % 32u)) - 1u));
+}
+
+// The tiles of an entity or cross table in H's values: where a slot's
+// starts (base), its stride with TILE_STORE (sw), and an entity's first
+// live index or a cross block's flip (at).
+struct TileCols {
+    IndexCol base, sw, at;
+};
+DEVICE TileCols tile_cols(GLOBAL const u8* block, u64 base, u64 sw, u64 at) {
+    TileCols t;
+    t.base = index_col(block, base);
+    t.sw = index_col(block, sw);
+    t.at = index_col(block, at);
+    return t;
+}
+
 // The helpers of arael's external functions (arael-sym's EXTERN_CPP), as
 // arael::utils computes them, for float, double and df32.
 
@@ -838,14 +884,14 @@ DEVICE_INLINE EntityEntry entity_entry(u32 n, u32 e) {
 
 // An entity's summed entry (entity_entry) into H or the gradient: gi and gj
 // its parameters' global indices (gj unused for the gradient), tile the
-// slot's tile record. A stored tile (TILE_STORE) gets zeros below its
-// diagonal too.
-DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, GLOBAL const u32* RESTRICT tile, bool grad, u32 gi,
-                       u32 gj, V acc) {
+// table's tiles, s the slot. A stored tile (TILE_STORE) gets zeros below
+// its diagonal too.
+DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, TileCols tile, u32 s, bool grad, u32 gi, u32 gj,
+                       V acc) {
     if (grad) {
         g[gi] += acc;
     } else {
-        u32 base = tile[0], sw = tile[1], start = tile[2];
+        u32 base = index_at(tile.base, s), sw = index_at(tile.sw, s), start = index_at(tile.at, s);
         u32 stride = sw & ~TILE_STORE;
         bool store = (sw & TILE_STORE) != 0;
         tile_put(h, base + (gj - start) * stride + (gi - start), acc, store);
@@ -869,14 +915,13 @@ DEVICE void entity_put(GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, GLOBAL const 
 // For entities of few instances; reduce_entity_block and
 // reduce_entity_warp for many.
 template <u32 N, u32 R>
-DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
-                          GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile,
-                          GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride,
-                          u32 roff, u32 slots, u32 nlive, u32 t) {
+DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst, GLOBAL const u32* RESTRICT idx,
+                          TileCols tile, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
+                          u32 rstride, u32 roff, u32 slots, u32 nlive, u32 t) {
     if (t >= slots * nlive) return;
     u32 s = t / nlive;
     const EntityEntry x = entity_entry(N, live[t - s * nlive]);
-    u32 q0 = off[s], q1 = off[s + 1];
+    u32 q0 = index_at(off, s), q1 = index_at(off, s + 1);
     if (q0 == q1) return;
     u32 gi = idx[s * N + x.i];
     if (gi == FIXED) return;
@@ -890,12 +935,12 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
         // the instance's record at rec[at], its values read by 32-bit
         // indices (with a run-time stride, fewer instructions than a
         // pointer per row)
-        const u32 at = inst[q] * (R * rstride);
+        const u32 at = index_at(inst, q) * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) acc = v_fma(acc, rec[at + row * rstride + ci], rec[at + row * rstride + cj]);
     }
     acc += acc;
-    entity_put(h, g, tile + s * 3, x.grad, gi, gj, acc);
+    entity_put(h, g, tile, s, x.grad, gi, gj, acc);
 }
 
 // reduce_entity's sums for entities of many instances (a bundle
@@ -914,15 +959,15 @@ DEVICE void reduce_entity(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRI
 // (src/device.rs, REC's tail), for parameters fixed in every entity, whose
 // entries are never stored. tid: the thread's index in its block.
 template <u32 N, u32 R>
-DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
-                                GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
-                                GLOBAL const u32* RESTRICT tile, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
-                                SHARED_PTR V* sh, u32 rstride, u32 roff, u32 slots, u32 s, u32 tid, u32 bt) {
+DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst,
+                                GLOBAL const u32* RESTRICT idx, TileCols tile, GLOBAL V* RESTRICT h,
+                                GLOBAL V* RESTRICT g, SHARED_PTR V* sh, u32 rstride, u32 roff, u32 slots, u32 s,
+                                u32 tid, u32 bt) {
     const u32 nt = N * (N + 1) / 2;
     const u32 ne = nt + N;
     // uniform over the block: every thread returns, or none
     if (s >= slots) return;
-    const u32 q0 = off[s], q1 = off[s + 1];
+    const u32 q0 = index_at(off, s), q1 = index_at(off, s + 1);
     if (q0 == q1) return;
     // an entity whose parameters are all fixed has nothing to sum
     bool live = false;
@@ -933,7 +978,7 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
 #pragma unroll
     for (u32 e = 0; e < ne; e++) acc[e] = 0.0f;
     for (u32 q = q0 + tid; q < q1; q += bt) {
-        GLOBAL const F* r = rec + inst[q] * (R * rstride);
+        GLOBAL const F* r = rec + index_at(inst, q) * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
             GLOBAL const F* rr = r + row * rstride;
@@ -971,7 +1016,7 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
         if (gi == FIXED) continue;
         const u32 gj = x.grad ? 0u : idx[s * N + x.j];
         if (!x.grad && gj == FIXED) continue;
-        entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum);
+        entity_put(h, g, tile, s, x.grad, gi, gj, sum);
     }
 }
 
@@ -985,10 +1030,10 @@ DEVICE void reduce_entity_block(GLOBAL const F* RESTRICT rec, GLOBAL const u32* 
 // accumulators, where reduce_entity_block holds every entry of the entity.
 // t is the thread's global index; a warp is uniform in its slot and chunk.
 template <u32 N, u32 R>
-DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
-                               GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT idx,
-                               GLOBAL const u32* RESTRICT tile, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
-                               GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive, u32 t) {
+DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst,
+                               GLOBAL const u32* RESTRICT idx, TileCols tile, GLOBAL const u32* RESTRICT live,
+                               GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive,
+                               u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = t / WARP;
     const u32 lane = t % WARP;
@@ -996,7 +1041,7 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
     if (w >= slots * chunks) return;
     const u32 s = w / chunks;
     const u32 first = (w - s * chunks) * ENTRY_CHUNK;
-    const u32 q0 = off[s], q1 = off[s + 1];
+    const u32 q0 = index_at(off, s), q1 = index_at(off, s + 1);
     if (q0 == q1) return;
     // the chunk's entries; past the list, entry (0, 0) summed and not stored
     u32 ei[ENTRY_CHUNK];
@@ -1012,7 +1057,7 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
         acc[m] = 0.0f;
     }
     for (u32 q = q0 + lane; q < q1; q += WARP) {
-        const u32 at = inst[q] * (R * rstride);
+        const u32 at = index_at(inst, q) * (R * rstride);
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
             // the entry's two values in the row, as reduce_entity takes them
@@ -1030,22 +1075,25 @@ DEVICE void reduce_entity_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* R
         if (gi == FIXED) continue;
         const u32 gj = eg[m] ? 0u : idx[s * N + ej[m]];
         if (!eg[m] && gj == FIXED) continue;
-        entity_put(h, g, tile + s * 3, eg[m], gi, gj, sum);
+        entity_put(h, g, tile, s, eg[m], gi, gj, sum);
     }
 }
 
 // Split long lists on a side with too few warps. Each stripe takes every
 // parts-th group of 32 instances. One pair of kernels serves the whole
-// model, with the geometry and stripe count passed at launch.
-KERNEL_THREADS(256) void k_entity_parts(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
-                                        GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT live,
-                                        GLOBAL V* RESTRICT partial, u32 n, u32 rows, u32 rstride, u32 roff,
-                                        u32 slots, u32 nlive, u32 parts) {
+// model, with the geometry and stripe count passed at launch. Its registers
+// are not capped: CUDA's compiler makes the loop over the instances, which
+// reads an index column, much slower under the default cap.
+KERNEL_THREADS_REGS(256) void k_entity_parts(GLOBAL const u8* B, GLOBAL const F* RESTRICT rec, u64 off_word,
+                                             u64 inst_word, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT partial,
+                                             u32 n, u32 rows, u32 rstride, u32 roff, u32 slots, u32 nlive, u32 parts) {
+    const IndexCol off = index_col(B, off_word);
+    const IndexCol inst = index_col(B, inst_word);
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = global_x() / WARP, lane = global_x() % WARP;
     const u32 chunk = w / parts, p = w % parts;
     const u32 s = chunk / chunks, first = (chunk % chunks) * ENTRY_CHUNK;
-    if (s >= slots || off[s] == off[s + 1]) return;
+    if (s >= slots || index_at(off, s) == index_at(off, s + 1)) return;
     u32 ci[ENTRY_CHUNK], cj[ENTRY_CHUNK];
     V acc[ENTRY_CHUNK];
 #pragma unroll
@@ -1056,8 +1104,8 @@ KERNEL_THREADS(256) void k_entity_parts(GLOBAL const F* RESTRICT rec, GLOBAL con
         acc[m] = 0.0f;
     }
     // A wide index keeps the last stripe's increment from wrapping.
-    for (u64 q = u64(off[s]) + p * WARP + lane; q < off[s + 1]; q += parts * WARP) {
-        const u64 at = u64(inst[q]) * rows * rstride;
+    for (u64 q = u64(index_at(off, s)) + p * WARP + lane; q < index_at(off, s + 1); q += parts * WARP) {
+        const u64 at = u64(index_at(inst, q)) * rows * rstride;
         for (u32 row = 0; row < rows; row++) {
             const u64 rr = at + u64(row) * rstride;
 #pragma unroll
@@ -1072,14 +1120,16 @@ KERNEL_THREADS(256) void k_entity_parts(GLOBAL const F* RESTRICT rec, GLOBAL con
 }
 
 // One warp per output. Empty slots left no partials and must not write.
-KERNEL_THREADS(256) void k_entity_finish(GLOBAL const V* RESTRICT partial, GLOBAL const u32* RESTRICT off,
-                                         GLOBAL const u32* RESTRICT idx, GLOBAL const u32* RESTRICT tile,
+KERNEL_THREADS(256) void k_entity_finish(GLOBAL const u8* B, GLOBAL const V* RESTRICT partial, u64 off_word,
+                                         GLOBAL const u32* RESTRICT idx, u64 tile_base, u64 tile_sw, u64 tile_at,
                                          GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g,
                                          u32 n, u32 slots, u32 nlive, u32 parts) {
+    const IndexCol off = index_col(B, off_word);
+    const TileCols tile = tile_cols(B, tile_base, tile_sw, tile_at);
     const u32 w = global_x() / WARP, lane = global_x() % WARP;
     if (w >= slots * nlive) return;
     const u32 s = w / nlive;
-    if (off[s] == off[s + 1]) return;
+    if (index_at(off, s) == index_at(off, s + 1)) return;
     V v = 0.0f;
     for (u32 p = lane; p < parts; p += WARP) v += partial[w * parts + p];
     const V sum = warp_sum(v);
@@ -1089,7 +1139,7 @@ KERNEL_THREADS(256) void k_entity_finish(GLOBAL const V* RESTRICT partial, GLOBA
     if (gi == FIXED) return;
     const u32 gj = x.grad ? 0u : idx[s * n + x.j];
     if (gj == FIXED) return;
-    entity_put(h, g, tile + s * 3, x.grad, gi, gj, sum + sum);
+    entity_put(h, g, tile, s, x.grad, gi, gj, sum + sum);
 }
 
 // Entry (i, j)'s products in a record row, A's derivatives at da and B's at
@@ -1107,7 +1157,7 @@ DEVICE V cross_fma(V acc, GLOBAL const F* RESTRICT da, GLOBAL const F* RESTRICT 
 }
 
 // Puts the sum of the entry of global parameters (gi, gj) into its cross
-// slot's tile (base, sw and flip: the slot's words of tile_x): an aliased
+// slot's tile (base, sw and flip: the slot's of tile_x): an aliased
 // slot's into the entity's own tile, its upper triangle, added to; the
 // others as tile_put puts them.
 DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 start_a, u32 start_b, bool alias, u32 gi,
@@ -1133,7 +1183,7 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
 // first, per slot), into the cross tile `tile_x` of the slot, between the
 // live parameters of the entities (global indices idx_a, idx_b; first live
-// ones in tile_a, tile_b). A's derivatives sit at roffa in each row of
+// ones in first_a, first_b). A's derivatives sit at roffa in each row of
 // rstride values, B's at roffb. An instance of the pair the other way round
 // (its A the first's B: two entities of one array, NA = NB) adds dA_j dB_i.
 // A slot whose two sides are one entity (aliased refs) sums into that
@@ -1143,20 +1193,19 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 // is added to. A cross tile with this kernel its only writer (TILE_STORE)
 // is stored. t is the thread's global index.
 template <u32 NA, u32 NB, u32 R, u32 C>
-DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off, GLOBAL const u32* RESTRICT inst,
-                         GLOBAL const u32* RESTRICT slot_a, GLOBAL const u32* RESTRICT slot_b,
-                         GLOBAL const u32* RESTRICT idx_a, GLOBAL const u32* RESTRICT tile_a,
-                         GLOBAL const u32* RESTRICT idx_b, GLOBAL const u32* RESTRICT tile_b,
-                         GLOBAL const u32* RESTRICT tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
+DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst, IndexCol slot_a, IndexCol slot_b,
+                         GLOBAL const u32* RESTRICT idx_a, IndexCol first_a, GLOBAL const u32* RESTRICT idx_b,
+                         IndexCol first_b, TileCols tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
                          u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + C - 1) / C;
     if (t >= slots * chunks) return;
     const u32 x = t / chunks;
     const u32 first = (t - x * chunks) * C;
-    const u32 q0 = off[x], q1 = off[x + 1];
+    const u32 q0 = index_at(off, x), q1 = index_at(off, x + 1);
     if (q0 == q1) return;
-    const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
-    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const u32 o = index_at(inst, q0);
+    const u32 sa = slot_at(slot_a, o), sb = slot_at(slot_b, o);
+    const u32 start_a = index_at(first_a, sa), start_b = index_at(first_b, sb);
     const bool alias = NA == NB && start_a == start_b;
     // the chunk's entries (past the list, entry (0, 0), summed and not
     // stored) and, bit m of `keep`, whether the slot stores entry m: both
@@ -1176,11 +1225,11 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
         if (first + m < nlive && gi != FIXED && gj != FIXED && !(alias && ei[m] > ej[m])) keep |= 1u << m;
     }
     if (keep == 0) return;
-    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
+    const u32 base = index_at(tile_x.base, x), sw = index_at(tile_x.sw, x), flip = index_at(tile_x.at, x);
     // an aliased slot's loop and the others', each with its products fixed
     if (alias) {
         for (u32 q = q0; q < q1; q++) {
-            GLOBAL const F* r = rec + inst[q] * (R * rstride);
+            GLOBAL const F* r = rec + index_at(inst, q) * (R * rstride);
 #pragma unroll
             for (u32 row = 0; row < R; row++) {
                 GLOBAL const F* rr = r + row * rstride;
@@ -1190,8 +1239,8 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
         }
     } else {
         for (u32 q = q0; q < q1; q++) {
-            GLOBAL const F* r = rec + inst[q] * (R * rstride);
-            const bool reversed = NA == NB && slot_a[inst[q]] != sa;
+            GLOBAL const F* r = rec + index_at(inst, q) * (R * rstride);
+            const bool reversed = NA == NB && slot_at(slot_a, index_at(inst, q)) != sa;
 #pragma unroll
             for (u32 row = 0; row < R; row++) {
                 GLOBAL const F* rr = r + row * rstride;
@@ -1216,11 +1265,9 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRIC
 // the chunk's entry m as reduce_cross does. t is the thread's global index;
 // a warp is uniform in its slot and chunk.
 template <u32 NA, u32 NB, u32 R>
-DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
-                              GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
-                              GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT idx_a,
-                              GLOBAL const u32* RESTRICT tile_a, GLOBAL const u32* RESTRICT idx_b,
-                              GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT tile_x,
+DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst, IndexCol slot_a,
+                              IndexCol slot_b, GLOBAL const u32* RESTRICT idx_a, IndexCol first_a,
+                              GLOBAL const u32* RESTRICT idx_b, IndexCol first_b, TileCols tile_x,
                               GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb,
                               u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
@@ -1230,10 +1277,11 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
     if (w >= slots * chunks) return;
     const u32 x = w / chunks;
     const u32 first = (w - x * chunks) * ENTRY_CHUNK;
-    const u32 q0 = off[x], q1 = off[x + 1];
+    const u32 q0 = index_at(off, x), q1 = index_at(off, x + 1);
     if (q0 == q1) return;
-    const u32 sa = slot_a[inst[q0]], sb = slot_b[inst[q0]];
-    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const u32 o = index_at(inst, q0);
+    const u32 sa = slot_at(slot_a, o), sb = slot_at(slot_b, o);
+    const u32 start_a = index_at(first_a, sa), start_b = index_at(first_b, sb);
     const bool alias = NA == NB && start_a == start_b;
     // the chunk's entries; past the list, entry (0, 0) summed and not stored
     u32 ei[ENTRY_CHUNK];
@@ -1247,8 +1295,8 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
         acc[m] = 0.0f;
     }
     for (u32 q = q0 + lane; q < q1; q += WARP) {
-        GLOBAL const F* r = rec + inst[q] * (R * rstride);
-        const bool reversed = !alias && NA == NB && slot_a[inst[q]] != sa;
+        GLOBAL const F* r = rec + index_at(inst, q) * (R * rstride);
+        const bool reversed = !alias && NA == NB && slot_at(slot_a, index_at(inst, q)) != sa;
 #pragma unroll
         for (u32 row = 0; row < R; row++) {
             GLOBAL const F* rr = r + row * rstride;
@@ -1258,7 +1306,7 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
             for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
         }
     }
-    const u32 base = tile_x[x * 3], sw = tile_x[x * 3 + 1], flip = tile_x[x * 3 + 2];
+    const u32 base = index_at(tile_x.base, x), sw = index_at(tile_x.sw, x), flip = index_at(tile_x.at, x);
 #pragma unroll
     for (u32 m = 0; m < ENTRY_CHUNK; m++) {
         const V sum = warp_sum(acc[m]);
@@ -1277,20 +1325,27 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RE
 // as reduce_cross_warp takes them. na and nb are the sides' entity widths
 // (reduce_cross_warp's NA and NB): when equal, an instance may be reversed
 // and a slot aliased. One pair of kernels serves the whole model, with the
-// geometry and stripe count passed at launch.
-KERNEL_THREADS(256) void k_cross_parts(GLOBAL const F* RESTRICT rec, GLOBAL const u32* RESTRICT off,
-                                       GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
-                                       GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT tile_a,
-                                       GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT live,
-                                       GLOBAL V* RESTRICT partial, u32 na, u32 nb, u32 rows, u32 rstride, u32 roffa,
-                                       u32 roffb, u32 slots, u32 nlive, u32 parts) {
+// geometry and stripe count passed at launch. Its registers are not capped,
+// as k_entity_parts' are not.
+KERNEL_THREADS_REGS(256) void k_cross_parts(GLOBAL const u8* B, GLOBAL const F* RESTRICT rec, u64 off_word,
+                                            u64 inst_word, u64 slot_a_word, u64 slot_b_word, u64 first_a_word,
+                                            u64 first_b_word, GLOBAL const u32* RESTRICT live,
+                                            GLOBAL V* RESTRICT partial, u32 na, u32 nb, u32 rows, u32 rstride, u32 roffa,
+                                            u32 roffb, u32 slots, u32 nlive, u32 parts) {
+    const IndexCol off = index_col(B, off_word);
+    const IndexCol inst = index_col(B, inst_word);
+    const IndexCol slot_a = index_col(B, slot_a_word);
+    const IndexCol slot_b = index_col(B, slot_b_word);
+    const IndexCol first_a = index_col(B, first_a_word);
+    const IndexCol first_b = index_col(B, first_b_word);
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = global_x() / WARP, lane = global_x() % WARP;
     const u32 chunk = w / parts, p = w % parts;
     const u32 x = chunk / chunks, first = (chunk % chunks) * ENTRY_CHUNK;
-    if (x >= slots || off[x] == off[x + 1]) return;
-    const u32 sa = slot_a[inst[off[x]]], sb = slot_b[inst[off[x]]];
-    const bool alias = na == nb && tile_a[sa * 3 + 2] == tile_b[sb * 3 + 2];
+    if (x >= slots || index_at(off, x) == index_at(off, x + 1)) return;
+    const u32 o = index_at(inst, index_at(off, x));
+    const u32 sa = slot_at(slot_a, o), sb = slot_at(slot_b, o);
+    const bool alias = na == nb && index_at(first_a, sa) == index_at(first_b, sb);
     // the chunk's entries; past the list, entry (0, 0) summed and not stored
     u32 ei[ENTRY_CHUNK], ej[ENTRY_CHUNK];
     V acc[ENTRY_CHUNK];
@@ -1302,9 +1357,9 @@ KERNEL_THREADS(256) void k_cross_parts(GLOBAL const F* RESTRICT rec, GLOBAL cons
         acc[m] = 0.0f;
     }
     // A wide index keeps the last stripe's increment from wrapping.
-    for (u64 q = u64(off[x]) + p * WARP + lane; q < off[x + 1]; q += parts * WARP) {
-        const u32 k = inst[q];
-        const bool reversed = !alias && na == nb && slot_a[k] != sa;
+    for (u64 q = u64(index_at(off, x)) + p * WARP + lane; q < index_at(off, x + 1); q += parts * WARP) {
+        const u32 k = index_at(inst, q);
+        const bool reversed = !alias && na == nb && slot_at(slot_a, k) != sa;
         const u64 at = u64(k) * rows * rstride;
         for (u32 row = 0; row < rows; row++) {
             GLOBAL const F* rr = rec + at + u64(row) * rstride;
@@ -1322,29 +1377,37 @@ KERNEL_THREADS(256) void k_cross_parts(GLOBAL const F* RESTRICT rec, GLOBAL cons
 // k_cross_parts' stripes summed, a warp per (cross slot, listed entry), and
 // put as reduce_cross_warp puts them. Empty slots left no partials and must
 // not write.
-KERNEL_THREADS(256) void k_cross_finish(GLOBAL const V* RESTRICT partial, GLOBAL const u32* RESTRICT off,
-                                        GLOBAL const u32* RESTRICT inst, GLOBAL const u32* RESTRICT slot_a,
-                                        GLOBAL const u32* RESTRICT slot_b, GLOBAL const u32* RESTRICT idx_a,
-                                        GLOBAL const u32* RESTRICT tile_a, GLOBAL const u32* RESTRICT idx_b,
-                                        GLOBAL const u32* RESTRICT tile_b, GLOBAL const u32* RESTRICT tile_x,
-                                        GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 na, u32 nb,
-                                        u32 slots, u32 nlive, u32 parts) {
+KERNEL_THREADS(256) void k_cross_finish(GLOBAL const u8* B, GLOBAL const V* RESTRICT partial, u64 off_word,
+                                        u64 inst_word, u64 slot_a_word, u64 slot_b_word,
+                                        GLOBAL const u32* RESTRICT idx_a, u64 first_a_word,
+                                        GLOBAL const u32* RESTRICT idx_b, u64 first_b_word, u64 tile_x_base,
+                                        u64 tile_x_sw, u64 tile_x_at, GLOBAL const u32* RESTRICT live,
+                                        GLOBAL V* RESTRICT h, u32 na, u32 nb, u32 slots, u32 nlive, u32 parts) {
+    const IndexCol off = index_col(B, off_word);
+    const IndexCol inst = index_col(B, inst_word);
+    const IndexCol slot_a = index_col(B, slot_a_word);
+    const IndexCol slot_b = index_col(B, slot_b_word);
+    const IndexCol first_a = index_col(B, first_a_word);
+    const IndexCol first_b = index_col(B, first_b_word);
+    const TileCols tile_x = tile_cols(B, tile_x_base, tile_x_sw, tile_x_at);
     const u32 w = global_x() / WARP, lane = global_x() % WARP;
     if (w >= slots * nlive) return;
     const u32 x = w / nlive;
-    if (off[x] == off[x + 1]) return;
+    if (index_at(off, x) == index_at(off, x + 1)) return;
     V v = 0.0f;
     for (u32 p = lane; p < parts; p += WARP) v += partial[w * parts + p];
     const V sum = warp_sum(v);
     if (lane != 0) return;
-    const u32 sa = slot_a[inst[off[x]]], sb = slot_b[inst[off[x]]];
-    const u32 start_a = tile_a[sa * 3 + 2], start_b = tile_b[sb * 3 + 2];
+    const u32 o = index_at(inst, index_at(off, x));
+    const u32 sa = slot_at(slot_a, o), sb = slot_at(slot_b, o);
+    const u32 start_a = index_at(first_a, sa), start_b = index_at(first_b, sb);
     const bool alias = na == nb && start_a == start_b;
     const u32 entry = live[w - x * nlive];
     const u32 ei = entry & 0xffffu, ej = entry >> 16;
     const u32 gi = idx_a[sa * na + ei], gj = idx_b[sb * nb + ej];
     if (gi == FIXED || gj == FIXED || (alias && ei > ej)) return;
-    cross_put(h, tile_x[x * 3], tile_x[x * 3 + 1], tile_x[x * 3 + 2], start_a, start_b, alias, gi, gj, sum + sum);
+    cross_put(h, index_at(tile_x.base, x), index_at(tile_x.sw, x), index_at(tile_x.at, x), start_a, start_b, alias, gi, gj,
+              sum + sum);
 }
 
 // The layout table: the byte offset of each of a model's ARAEL_COLS columns
@@ -1361,3 +1424,6 @@ struct ArgLayout {
 // this way.
 #define COL(base, T, k) ((GLOBAL const T*)((base) + L.w[ARAEL_COL_##k]))
 #define COL_MUT(base, T, k) ((GLOBAL T*)((base) + L.w[ARAEL_COL_##k]))
+// An index column (IndexCol) and a table's tiles (TileCols).
+#define COL_INDEX(base, k) index_col(base, L.w[ARAEL_COL_##k])
+#define COL_TILES(base, k) tile_cols(base, L.w[ARAEL_COL_##k], L.w[ARAEL_COL_##k##_SW], L.w[ARAEL_COL_##k##_AT])

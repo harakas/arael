@@ -947,7 +947,7 @@ fn cpp_kernels(
     };
     let expr = |e: &E| -> Result<String, String> { e.to_cpp_in(ft, "W", &map).map_err(|e| e.0) };
     let prologue = |b: &str| {
-        let slots: String = (0..ns.len()).map(|i| format!("const u32 s{i} = COL({b}, u32, C{cid}_S{i})[o];\n")).collect();
+        let slots: String = (0..ns.len()).map(|i| format!("const u32 s{i} = slot_at(COL_INDEX({b}, C{cid}_S{i}), o);\n")).collect();
         format!("const u32 o = global_x();\nCACC c = 0.0f;\nif (o < n) {{\n{slots}")
     };
     // the linearization: per instance its record, R rows of the residual
@@ -1047,22 +1047,22 @@ fn cpp_kernels(
             "\n// C{cid}, side {i}: each entity's tile and gradient, summed over its instances' records, a thread per live entry\n\
              // ({n} parameters)\n\
              KERNEL_THREADS(256) void __dk{cid}_r{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive) {{\n\
-             reduce_entity<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
+             reduce_entity<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_OFF{i}), COL_INDEX(B, C{cid}_INST{i}), \
+             COL(B, u32, C{cid}_IDX{i}), COL_TILES(B, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
         ));
         reduce.push_str(&format!(
             "\n// C{cid}, side {i}, for wide entities of many instances: a warp per entity and chunk of live entries\n\
              KERNEL_THREADS(256) void __dk{cid}_rw{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 nlive) {{\n\
-             reduce_entity_warp<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
+             reduce_entity_warp<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_OFF{i}), COL_INDEX(B, C{cid}_INST{i}), \
+             COL(B, u32, C{cid}_IDX{i}), COL_TILES(B, C{cid}_TILE{i}), COL(B, u32, C{cid}_ELIVE{i}), h, g, rstride, roff, slots, nlive, global_x());\n}}\n"
         ));
         let ne = n * (n + 1) / 2 + n;
         reduce.push_str(&format!(
             "\n// C{cid}, side {i}, for entities of many instances: a block of `threads` (a multiple of WARP, at most 256) per entity\n\
              KERNEL_THREADS(256) void __dk{cid}_rb{i}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, GLOBAL V* RESTRICT g, u32 rstride, u32 roff, u32 slots, u32 threads) {{\n\
              SHARED V arael_rsh[(256u / WARP) * {ne}u];\n\
-             reduce_entity_block<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_OFF{i}), COL(B, u32, C{cid}_INST{i}), \
-             COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), h, g, arael_rsh, rstride, roff, slots, block_x(), thread_x(), threads);\n}}\n"
+             reduce_entity_block<{n}u, {rows}u>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_OFF{i}), COL_INDEX(B, C{cid}_INST{i}), \
+             COL(B, u32, C{cid}_IDX{i}), COL_TILES(B, C{cid}_TILE{i}), h, g, arael_rsh, rstride, roff, slots, block_x(), thread_x(), threads);\n}}\n"
         ));
     }
     for (p, &(i, j)) in pairs.iter().enumerate() {
@@ -1070,17 +1070,17 @@ fn cpp_kernels(
         reduce.push_str(&format!(
             "\n// C{cid}, cross tile {p} (sides {i} and {j}): each tile summed over its instances' products, a thread per tile and chunk of CROSS_CHUNK live entries\n\
              KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
-             reduce_cross<{ni}u, {nj}u, {rows}u, CROSS_CHUNK>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
-             COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
-             COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
+             reduce_cross<{ni}u, {nj}u, {rows}u, CROSS_CHUNK>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_XOFF{p}), COL_INDEX(B, C{cid}_XINST{p}), \
+             COL_INDEX(B, C{cid}_S{i}), COL_INDEX(B, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL_INDEX(B, C{cid}_TILE{i}_AT), \
+             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_TILES(B, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
              rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
         reduce.push_str(&format!(
             "\n// C{cid}, cross tile {p}, for cross slots of many instances: a warp per tile and chunk of live entries\n\
              KERNEL_THREADS(256) void __dk{cid}_xw{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
-             reduce_cross_warp<{ni}u, {nj}u, {rows}u>(COL(B, F, C{cid}_REC), COL(B, u32, C{cid}_XOFF{p}), COL(B, u32, C{cid}_XINST{p}), \
-             COL(B, u32, C{cid}_S{i}), COL(B, u32, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL(B, u32, C{cid}_TILE{i}), \
-             COL(B, u32, C{cid}_IDX{j}), COL(B, u32, C{cid}_TILE{j}), COL(B, u32, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
+             reduce_cross_warp<{ni}u, {nj}u, {rows}u>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_XOFF{p}), COL_INDEX(B, C{cid}_XINST{p}), \
+             COL_INDEX(B, C{cid}_S{i}), COL_INDEX(B, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL_INDEX(B, C{cid}_TILE{i}_AT), \
+             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_TILES(B, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
              rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
     }
@@ -1384,7 +1384,8 @@ pub(crate) fn device_root(
     let mut cpp = format!(
         "// Device assembly of the root `{root_name}`{}, generated by #[arael::model].\n\
          // Compiled after arael-gpu's kernels/assembly.cpp: F is {ft}, W the wide scalar of the sums.\n\
-         // A column is read as COL(B, type, name), through the layout table L at the start of the block B.\n\
+         // A column is read as COL(B, type, name), through the layout table L; an index column, which may follow\n\
+         // from a rule instead of being in the block B, as COL_INDEX(B, name), a table's tiles as COL_TILES(B, name).\n\
          //\n",
         site(&root_name.to_string())
     );
@@ -1394,7 +1395,7 @@ pub(crate) fn device_root(
         if cost_f64 { "W" } else { "V" }
     ));
     cpp.push_str("// Entity tables, a row per entity in slot order: E<e>_EV its parameter values, E<e>_IDX their\n\
-                  // global indices, E<e>_TILE its Hessian tile, E<e>_DATA its data record E<e>Data.\n");
+                  // global indices, E<e>_TILE its Hessian tile (_SW its stride, _AT its first index), E<e>_DATA its data record E<e>Data.\n");
     for (e, en) in entities.iter().enumerate() {
         cpp.push_str(&format!("//   E{e}: `{}`{}, self block `{}`, parameters: {}\n", en.ty, site(&en.ty), en.hb, en.params.join(", ")));
     }
@@ -1415,7 +1416,7 @@ pub(crate) fn device_root(
         }
     }
     if !crosses.is_empty() {
-        cpp.push_str("// Cross tile arrays, X<x>_TILE a cross block's Hessian tile:\n");
+        cpp.push_str("// Cross tile arrays, X<x>_TILE a cross block's Hessian tile (_SW its stride, _AT its flip):\n");
         for (x, (holder, block)) in crosses.iter().enumerate() {
             cpp.push_str(&format!("//   X{x}: `{holder}.{block}`\n"));
         }
@@ -1453,9 +1454,14 @@ pub(crate) fn device_root(
             for col in ["EV", "IDX", "TILE", "DATA"] {
                 alias(&format!("{col}{i}"), format!("E{e}_{col}"));
             }
+            for word in ["_SW", "_AT"] {
+                alias(&format!("TILE{i}{word}"), format!("E{e}_TILE{word}"));
+            }
         }
         for (p, (_, _, x)) in id.pairs.iter().enumerate() {
-            alias(&format!("TILEX{p}"), format!("X{x}_TILE"));
+            for word in ["", "_SW", "_AT"] {
+                alias(&format!("TILEX{p}{word}"), format!("X{x}_TILE{word}"));
+            }
         }
         for (lr, &r) in id.refs.iter().enumerate() {
             alias(&format!("VAL{lr}"), format!("R{r}_VAL"));

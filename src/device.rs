@@ -23,8 +23,14 @@
 //! from the launch's parameters, not from device memory). A kernel reads a
 //! column through its slot of the table (`ARAEL_COL_<name>`), so a root's
 //! kernels compile once whatever the problem's size, and only the offsets
-//! change with it.
+//! change with it. An index column that follows a rule has the rule in its
+//! slot, and its values are not in the block ([`Form`]): the host writes
+//! the whole structure, then the block is laid out for what is left of it
+//! ([`Layout::packed`]).
 
+mod index_form;
+
+use index_form::Form;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -1114,6 +1120,9 @@ pub struct DeviceCheck {
     /// The split sums of the form with the most parts
     /// ([`DeviceAssembly::split_sums`]).
     pub split: SplitSums,
+    /// The index columns the device's own form holds by a rule
+    /// ([`DeviceAssembly::index_rules`]); one form holds none.
+    pub rules: IndexRules,
 }
 
 /// Threads per block of every assembly kernel (`kernels/assembly.cpp`).
@@ -1290,10 +1299,30 @@ fn word_names(k: &DeviceConstraint) -> impl Iterator<Item = String> {
     (0..k.sides.len()).map(|i| format!("S{i}"))
 }
 
-/// Words of a tile's record in the image's TILE columns: its base in H's
-/// values, its stride (with [`TILE_STORE`]), and an entity's start or a
-/// cross block's flip ([`tiles`]).
-const TILE_WORDS: usize = 3;
+/// Words of a tile's record: its base in H's values, its stride (with
+/// [`TILE_STORE`]), and an entity's start or a cross block's flip
+/// ([`tiles`]).
+const TILE_WORDS: usize = TILE_COLUMNS.len();
+/// The image's column of each of them, after the table's name.
+const TILE_COLUMNS: [&str; 3] = ["TILE", "TILE_SW", "TILE_AT"];
+
+/// A column's kind: its name without the table it is of and the numbers
+/// (`XINST` of `C0_XINST2`, `TILE_SW` of `E1_TILE_SW`).
+fn kind(name: &str) -> &str {
+    name.split_once('_').map_or(name, |(_, k)| k).trim_end_matches(|x: char| x.is_ascii_digit())
+}
+
+/// Whether the kernels read the column `name` as an index column, which the
+/// block may hold by its rule ([`Form`]), and then whether they take
+/// [`Form::Steps`].
+fn index_column(name: &str) -> Option<bool> {
+    match kind(name) {
+        "S" => Some(true),
+        "OFF" | "INST" | "XOFF" | "XINST" => Some(false),
+        k if TILE_COLUMNS.contains(&k) => Some(false),
+        _ => None,
+    }
+}
 
 /// The root's columns in layout table order and the first indices of
 /// the values, computed columns and per-constraint scratch pairs.
@@ -1311,13 +1340,13 @@ fn columns(
     for (e, &n) in shape.entities.iter().enumerate() {
         let s = slots[e];
         v.push(col(format!("E{e}_IDX"), 4, n * s));
-        v.push(col(format!("E{e}_TILE"), 4, TILE_WORDS * s));
+        v.extend(TILE_COLUMNS.map(|t| col(format!("E{e}_{t}"), 4, s)));
     }
     for (r, rf) in shape.references.iter().enumerate() {
         v.push(col(format!("R{r}_AT"), 4, slots[rf.entity]));
     }
     for (x, &s) in cross_slots.iter().enumerate() {
-        v.push(col(format!("X{x}_TILE"), 4, TILE_WORDS * s));
+        v.extend(TILE_COLUMNS.map(|t| col(format!("X{x}_{t}"), 4, s)));
     }
     for (c, k) in shape.constraints.iter().enumerate() {
         let n = counts[c];
@@ -1377,13 +1406,33 @@ fn columns(
     (v, structure, values, scratch)
 }
 
+/// What a solve keeps in the records' place after each assembly, one after
+/// the other: bytes of W, until S is formed, then of the factor of S.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LentRecords {
+    pub w: usize,
+    pub factor: usize,
+}
+
+impl LentRecords {
+    fn bytes(self) -> usize {
+        self.w.max(self.factor)
+    }
+}
+
 /// Where every column sits in the block: each column on a 256-byte
 /// boundary. The structure columns end at `structure_bytes`, the values
 /// columns at `host_bytes`: what the host writes. The kernels write the
-/// rest. `table`: the offsets as the kernels take them, the layout table.
+/// rest. `table`: the offsets as the kernels take them, the layout table,
+/// an index column's with its form ([`Form::word`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Layout {
     columns: Vec<Column>,
+    /// How the block holds each column, and which column's place it has:
+    /// its own, or that of an earlier one with the same values.
+    forms: Vec<(Form, usize)>,
+    /// The first of the values, the computed columns and the scratch pairs.
+    groups: [usize; 3],
     offsets: Vec<usize>,
     table: Vec<u64>,
     structure_bytes: usize,
@@ -1393,13 +1442,24 @@ struct Layout {
 }
 
 impl Layout {
+    /// Every column as it is, in a place of its own: the host's image.
     fn new((columns, structure, values, scratch): (Vec<Column>, usize, usize, usize)) -> Self {
+        let forms = (0..columns.len()).map(|k| (Form::Stored, k)).collect();
+        Self::with_forms(columns, forms, [structure, values, scratch])
+    }
+
+    fn with_forms(columns: Vec<Column>, forms: Vec<(Form, usize)>, groups: [usize; 3]) -> Self {
+        let [structure, values, scratch] = groups;
         let mut at = 0;
         let mut offsets = vec![0; columns.len()];
         let mut place = |k: usize, at: &mut usize| {
-            let c = &columns[k];
-            offsets[k] = *at;
-            *at = c.elem.checked_mul(c.len)
+            let (c, (form, of)) = (&columns[k], forms[k]);
+            offsets[k] = if of == k { *at } else { offsets[of] };
+            if of != k || matches!(form, Form::Line { .. }) {
+                return;
+            }
+            let bytes = if form == Form::Stored { c.elem.checked_mul(c.len) } else { Some(form.bytes(c.len)) };
+            *at = bytes
                 .and_then(|n| n.max(1).checked_next_multiple_of(256))
                 .and_then(|n| at.checked_add(n))
                 .unwrap_or_else(|| panic!("device column {} exceeds the address space", c.name));
@@ -1424,16 +1484,70 @@ impl Layout {
         for k in (scratch..columns.len()).step_by(2) {
             place(k, &mut at);
         }
-        let table = offsets.iter().map(|&o| o as u64).collect();
-        Layout { columns, offsets, table, structure_bytes, host_bytes, records_at, bytes: at }
+        let table = forms.iter().zip(&offsets).map(|((form, _), &o)| form.word(o)).collect();
+        Layout { columns, forms, groups, offsets, table, structure_bytes, host_bytes, records_at, bytes: at }
     }
 
-    /// Reserve the larger of the record area and W. The split sums use
-    /// scratch after both, and must be able to read records while writing it.
-    fn reserve_w(&mut self, bytes: usize) -> Result<(), GpuError> {
+    /// The bytes of column `k` in its own place: none of a line, nor of a
+    /// column that has another's.
+    fn stored_bytes(&self, k: usize) -> usize {
+        let (c, (form, of)) = (&self.columns[k], self.forms[k]);
+        match form {
+            _ if of != k => 0,
+            Form::Stored => c.elem * c.len,
+            form => form.bytes(c.len),
+        }
+    }
+
+    /// The layout of the block for the structure in `image`, which `self`
+    /// lays out: each index column in the form its values have, columns of
+    /// the same values once. The image's columns are put into their forms,
+    /// and the copies that take them to the block returned: the bytes of
+    /// the image, and where they go.
+    fn packed(&self, image: &mut [u8], threads: usize) -> (Layout, Vec<(core::ops::Range<usize>, usize)>) {
+        use arael_gpu::bytemuck::{cast_slice, cast_slice_mut};
+        let structure = self.groups[0];
+        let mut forms = self.forms.clone();
+        let mut steps = Vec::new();
+        let values = |k: usize| -> &[u32] { cast_slice(&image[self.offsets[k]..self.offsets[k] + 4 * self.columns[k].len]) };
+        for k in 0..structure {
+            let Some(takes_steps) = index_column(&self.columns[k].name) else { continue };
+            forms[k].0 = Form::of(values(k), takes_steps, threads);
+            match forms[k].0 {
+                Form::Line { .. } => {}
+                Form::Steps => steps.push((k, index_form::steps(values(k), threads))),
+                Form::Stored => {
+                    let twin = (0..k).find(|&j| {
+                        forms[j] == (Form::Stored, j) && index_column(&self.columns[j].name).is_some() && index_form::same(values(j), values(k), threads)
+                    });
+                    forms[k].1 = twin.unwrap_or(k);
+                }
+            }
+        }
+        for (k, words) in steps {
+            cast_slice_mut(&mut image[self.offsets[k]..self.offsets[k] + 4 * words.len()]).copy_from_slice(&words);
+        }
+        let block = Self::with_forms(self.columns.clone(), forms, self.groups);
+        let mut copies: Vec<(core::ops::Range<usize>, usize)> = Vec::new();
+        for k in (0..structure).filter(|&k| block.stored_bytes(k) > 0) {
+            let (from, to) = (self.offsets[k], block.offsets[k]);
+            let end = from + block.stored_bytes(k);
+            match copies.last_mut() {
+                // as far apart in the image as in the block: one copy
+                Some((range, at)) if from - range.start == to - *at => range.end = end,
+                _ => copies.push((from..end, to)),
+            }
+        }
+        (block, copies)
+    }
+
+    /// Reserve `bytes` from the records' start on, where they take less.
+    /// The split sums use scratch after both, and must be able to read
+    /// records while writing it.
+    fn reserve(&mut self, bytes: usize) -> Result<(), GpuError> {
         let end = self.records_at.checked_add(bytes)
             .and_then(|n| n.checked_next_multiple_of(256))
-            .ok_or_else(|| GpuError::Limit("Schur W storage size overflow".into()))?;
+            .ok_or_else(|| GpuError::Limit("size of the storage in the records' place overflows".into()))?;
         self.bytes = self.bytes.max(end);
         Ok(())
     }
@@ -1445,8 +1559,7 @@ impl Layout {
         let (mut rest, mut at) = (image, 0);
         let mut out = Vec::new();
         for (c, &o) in self.columns.iter().zip(&self.offsets) {
-            let kind = c.name.trim_start_matches(|x: char| x == 'C' || x.is_ascii_digit()).trim_end_matches(|x: char| x.is_ascii_digit());
-            if matches!(kind, "_OFF" | "_INST" | "_XOFF" | "_XINST") {
+            if matches!(kind(&c.name), "OFF" | "INST" | "XOFF" | "XINST") {
                 let (column, tail) = rest.split_at_mut(o - at).1.split_at_mut(4 * c.len);
                 out.push(arael_gpu::bytemuck::cast_slice_mut(column));
                 (rest, at) = (tail, o + 4 * c.len);
@@ -1468,6 +1581,11 @@ impl Layout {
 
     fn index(&self) -> HashMap<String, usize> {
         self.columns.iter().zip(&self.offsets).map(|(c, &o)| (c.name.clone(), o)).collect()
+    }
+
+    /// The index columns' words of the table, by name.
+    fn words(&self) -> HashMap<String, u64> {
+        self.columns.iter().zip(&self.table).filter(|(c, _)| index_column(&c.name).is_some()).map(|(c, &w)| (c.name.clone(), w)).collect()
     }
 }
 
@@ -1598,6 +1716,10 @@ pub struct AssemblyForms {
     /// The warps the device is taken to run at once, which a split side or
     /// pair fills ([`split_parts`]); 0 splits none.
     pub warps_at_once: Option<usize>,
+    /// Whether the block holds the index columns that follow a rule (the
+    /// instances in order, a stride alike for every tile) by the rule,
+    /// without their values: unless `Some(false)`.
+    pub index_rules: Option<bool>,
 }
 
 /// The minimum average number of instances per slot for parallel sums
@@ -1695,6 +1817,18 @@ pub struct SplitSums {
     pub pairs: usize,
     /// The most parts a side or pair takes.
     pub parts: usize,
+}
+
+/// The index columns of a device assembly whose values are not in its block
+/// as they are ([`DeviceAssembly::index_rules`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexRules {
+    /// The columns that are `start + step * k`: none of their values there.
+    pub lines: usize,
+    /// The sides' slots in order, a bit per instance.
+    pub steps: usize,
+    /// The columns with the values of an earlier one, there once.
+    pub twins: usize,
 }
 
 /// How a pair of constraint sides reduces its cross tiles. A split pair
@@ -1826,11 +1960,11 @@ impl<H> HostBuf<H> {
         }
     }
 
-    /// Its first `len` bytes into `dst` from byte `offset` on.
-    fn upload<D: Device<Host = H>>(&self, dev: &D, dst: &mut D::Block, offset: usize, len: usize) -> Result<(), GpuError> {
+    /// Its bytes `range` into `dst` from byte `offset` on.
+    fn upload<D: Device<Host = H>>(&self, dev: &D, dst: &mut D::Block, offset: usize, range: core::ops::Range<usize>) -> Result<(), GpuError> {
         match self {
-            HostBuf::Pinned(h) => dev.write_from_host(dst, offset, h, 0..len),
-            HostBuf::Pageable(v, _) => dev.write(dst, offset, &arael_gpu::bytemuck::cast_slice(v)[..len]),
+            HostBuf::Pinned(h) => dev.write_from_host(dst, offset, h, range),
+            HostBuf::Pageable(v, _) => dev.write(dst, offset, &arael_gpu::bytemuck::cast_slice(v)[range]),
         }
     }
 }
@@ -1878,7 +2012,10 @@ pub struct DeviceAssembly<T, D: Device> {
     /// The parts of the structure walk, which the values walk follows.
     parts: WalkParts,
     layout: Layout,
+    /// Per column its byte offset in the block, and per index column its
+    /// word of the layout table, by name.
     offset: HashMap<String, usize>,
+    words: HashMap<String, u64>,
     block: D::Block,
     /// The values range of the block on the host: what a refresh rewrites.
     staged: HostBuf<D::Host>,
@@ -2896,23 +3033,32 @@ fn write_structure(
     // Each range of records has one writer for all its slot columns.
     enum Fill<'a> {
         Copy(&'a [u8]),
+        /// One word of every tile record.
+        Tiles(&'a [u32], usize),
         Slots(usize),
     }
     enum Work<'a> {
         Copy(&'a mut [u8], &'a [u8]),
+        Tiles(&'a mut [[u8; 4]], &'a [u32], usize),
         Slots { rows: &'a [u32], width: usize, columns: Vec<&'a mut [[u8; 4]]> },
     }
     let mut tasks = Vec::new();
-    let mut jobs: Vec<(usize, usize, Fill<'_>)> = Vec::new();
+    type Jobs<'a> = Vec<(usize, usize, Fill<'a>)>;
+    fn tile_jobs<'a>(offset: &HashMap<String, usize>, table: String, records: &'a [u32], jobs: &mut Jobs<'a>) {
+        for (w, name) in TILE_COLUMNS.iter().enumerate() {
+            jobs.push((offset[&format!("{table}_{name}")], records.len() / TILE_WORDS * 4, Fill::Tiles(records, w)));
+        }
+    }
+    let mut jobs: Jobs<'_> = Vec::new();
     for (e, (idx, tile)) in st.idx.iter().zip(&t.entity).enumerate() {
         jobs.push((offset[&format!("E{e}_IDX")], idx.len() * 4, Fill::Copy(cast_slice(idx))));
-        jobs.push((offset[&format!("E{e}_TILE")], tile.len() * 4, Fill::Copy(cast_slice(tile))));
+        tile_jobs(offset, format!("E{e}"), tile, &mut jobs);
     }
     for (r, at) in ats.iter().enumerate() {
         jobs.push((offset[&format!("R{r}_AT")], at.len() * 4, Fill::Copy(cast_slice(at))));
     }
     for (x, tile) in t.cross.iter().enumerate() {
-        jobs.push((offset[&format!("X{x}_TILE")], tile.len() * 4, Fill::Copy(cast_slice(tile))));
+        tile_jobs(offset, format!("X{x}"), tile, &mut jobs);
     }
     for (c, k) in shape.constraints.iter().enumerate() {
         let (w, rows) = (k.words(), &st.rows[c]);
@@ -2954,6 +3100,11 @@ fn write_structure(
                 const CHUNK: usize = 1024 * 1024;
                 tasks.extend(dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)).map(|(d, s)| Work::Copy(d, s)));
             }
+            Fill::Tiles(records, w) => {
+                const TILES: usize = 128 * 1024;
+                let tiles = dst.as_chunks_mut::<4>().0.chunks_mut(TILES).zip(records.chunks(TILES * TILE_WORDS));
+                tasks.extend(tiles.map(|(d, r)| Work::Tiles(d, r, w)));
+            }
             Fill::Slots(id) => {
                 let Work::Slots { columns, .. } = &mut tasks[id] else { unreachable!() };
                 // The layout places the slot columns in side order.
@@ -2965,10 +3116,16 @@ fn write_structure(
     }
     let weight = |t: &Work<'_>| match t {
         Work::Copy(_, bytes) => bytes.len(),
+        Work::Tiles(_, records, _) => std::mem::size_of_val(*records),
         Work::Slots { rows, .. } => std::mem::size_of_val(*rows),
     };
     pack_columns(tasks, threads, weight, |_, task| match task {
         Work::Copy(dst, src) => dst.copy_from_slice(src),
+        Work::Tiles(dst, records, w) => {
+            for (d, r) in dst.iter_mut().zip(records.as_chunks::<TILE_WORDS>().0) {
+                *d = r[*w].to_le_bytes();
+            }
+        }
         Work::Slots { rows, width, columns } => pack_slots(rows, *width, columns),
     });
     ref_index
@@ -2999,11 +3156,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
     ) -> Result<Self, GpuError> {
-        Self::with_schur_w(dev, root, pattern, threads, wide, staging, structure, forms, 0)
+        Self::with_lent_records(dev, root, pattern, threads, wide, staging, structure, forms, LentRecords::default())
     }
 
+    /// [`new`](Self::new) with room in the records' place for what it is
+    /// `lent` to after each assembly ([`record_storage`](Self::record_storage)).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_schur_w(
+    pub(crate) fn with_lent_records(
         dev: &Arc<D>,
         root: &dyn DeviceRoot<T>,
         pattern: &arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>,
@@ -3012,7 +3171,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         staging: Staging,
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
-        w_bytes: usize,
+        lent: LentRecords,
     ) -> Result<Self, GpuError> {
         let ts = core::mem::size_of::<T>();
         assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
@@ -3041,8 +3200,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let owners = all_tile_owners(&t, pattern.nblocks(), (threads, PAR_MIN));
         let live = live_params(&shape, &st);
         let geometry = record_geometry(&shape, &live);
-        let mut layout = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
-        layout.reserve_w(w_bytes)?;
+        // the image on the host; the block's layout follows from its contents
+        let whole = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
         let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
         let mut scratch = 0;
         let mut side_sums = Vec::with_capacity(shape.constraints.len());
@@ -3073,9 +3232,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         }
         let split_sides = side_sums.iter().flatten().any(|s| matches!(s.1, SideSum::Split { .. }));
         let split_crosses = cross_sums.iter().flatten().any(|s| matches!(s.1, CrossSum::Split { .. }));
-        let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
         let scalar = if ts == 8 { "double" } else { "float" };
-        let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), layout.defines());
+        let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), whole.defines());
         let kinds = reference_kinds(&shape.references);
         // the scalars of the values an accepted step is added to: the
         // root's, the wide one
@@ -3139,16 +3297,23 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 SplitKernels { sides, crosses, bytes: scratch }
             }),
         };
-        let mut block = dev.alloc(bytes)?;
-        let offset = layout.index();
         // the structure: the structure columns, copied once
-        let mut host = HostBuf::new(&**dev, staging, layout.structure_bytes)?;
+        let mut host = HostBuf::new(&**dev, staging, whole.structure_bytes)?;
         let image = host.bytes_mut(&**dev)?;
-        let grouping = groups(image, &layout, &shape, &st, &owners, (threads, PAR_MIN, SPLIT_PASSES));
-        let zero_h = stores(&shape, &Starts::of(image, &layout, &shape), &mut t, pattern.nblocks());
-        let pack = packing_threads(threads, layout.structure_bytes);
-        let ref_index = write_structure(image, &offset, &shape, &st, &slots, &t, (&elive, &xlive, &geometry), (pack, PAR_MIN));
-        host.upload(&**dev, &mut block, 0, layout.structure_bytes)?;
+        let grouping = groups(image, &whole, &shape, &st, &owners, (threads, PAR_MIN, SPLIT_PASSES));
+        let zero_h = stores(&shape, &Starts::of(image, &whole, &shape), &mut t, pattern.nblocks());
+        let pack = packing_threads(threads, whole.structure_bytes);
+        let ref_index = write_structure(image, &whole.index(), &shape, &st, &slots, &t, (&elive, &xlive, &geometry), (pack, PAR_MIN));
+        let (mut layout, copies) = match forms.index_rules {
+            Some(false) => (whole.clone(), vec![(0..whole.structure_bytes, 0)]),
+            _ => whole.packed(image, pack),
+        };
+        layout.reserve(lent.bytes())?;
+        let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
+        let mut block = dev.alloc(bytes)?;
+        for (range, at) in copies {
+            host.upload(&**dev, &mut block, at, range)?;
+        }
         drop(host);
         let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
         let mut asm = DeviceAssembly {
@@ -3168,8 +3333,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             ref_index,
             keep: st.keep,
             parts: st.parts,
+            offset: layout.index(),
+            words: layout.words(),
             layout,
-            offset,
             block,
             staged,
             kernels,
@@ -3177,15 +3343,17 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             leaf_bits: 53,
             _t: core::marker::PhantomData,
         };
-        asm.dev.describe(&asm.block, "image", &|| asm.sections(w_bytes));
+        asm.dev.describe(&asm.block, "image", &|| asm.sections(lent));
         // the structure's working copies, released off this thread
         arael_faer::pool::drop_later((st.idx, st.rows, t, owners, grouping));
         asm.refresh(root)?;
         Ok(asm)
     }
 
-    /// The records are dead after assembly. A new assembly rewrites
-    /// them before any sums, even after a failed reduction or graph replay.
+    /// The records' place, for what it was laid out for
+    /// ([`LentRecords`]). The records are dead after assembly. A new
+    /// assembly rewrites them before any sums, even after a failed
+    /// reduction or graph replay.
     pub(crate) fn record_storage(&self) -> (&D::Block, std::ops::Range<usize>) {
         (&self.block, self.layout.records_at..self.layout.bytes)
     }
@@ -3240,32 +3408,36 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             *bits = w.bits;
         });
         self.leaf_bits = parts.iter().map(|&(_, bits)| bits).fold(w.bits, u32::min);
-        self.staged.upload(&*self.dev, &mut self.block, base, len)
+        self.staged.upload(&*self.dev, &mut self.block, base, 0..len)
     }
 
     /// The block's sections, for the tools that inspect a device's work
     /// ([`Device::describe`]): every column with its group (`structure`:
     /// written once; `values`: rewritten per solve; `computed`: written by
     /// the kernels), stored type and meaning.
-    fn sections(&self, w_bytes: usize) -> Vec<Section> {
+    fn sections(&self, lent: LentRecords) -> Vec<Section> {
         let l = &self.layout;
         let (f, w) = (if core::mem::size_of::<T>() == 4 { "f32" } else { "f64" }, self.wide.name());
         let mut v = Vec::with_capacity(l.columns.len());
-        for (c, &at) in l.columns.iter().zip(&l.offsets) {
-            let group = if at < l.structure_bytes {
+        for (k, (c, &at)) in l.columns.iter().zip(&l.offsets).enumerate() {
+            let group = if k < l.groups[0] {
                 "structure"
-            } else if at < l.host_bytes {
+            } else if k < l.groups[1] {
                 "values"
             } else {
                 "computed"
             };
-            // E3_IDX: the table letter, its number, the column's kind
-            let kind = c.name.split_once('_').map_or(c.name.as_str(), |(_, k)| k);
-            let kind = kind.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            // what the block does not hold is no section of it
+            let bytes = l.stored_bytes(k);
+            if bytes == 0 && c.len > 0 {
+                continue;
+            }
             let number = |name: &str| name[1..].split('_').next().and_then(|n| n.parse::<usize>().ok());
-            let (ty, role, doc): (&str, &str, &str) = match (c.name.as_bytes()[0], kind) {
+            let (ty, role, doc): (&str, &str, &str) = match (c.name.as_bytes()[0], kind(&c.name)) {
                 (b'E', "IDX") => ("u32", "", "per entity parameter: its global index in x, FIXED when not optimized"),
-                (b'E', "TILE") => ("u32", "", "per entity: its diagonal tile in H's values (base, stride with TILE_STORE when its kernel stores it, first live index)"),
+                (b'E', "TILE") => ("u32", "", "per entity: where its diagonal tile starts in H's values"),
+                (b'E' | b'X', "TILE_SW") => ("u32", "", "per tile: its stride, with TILE_STORE when its kernel stores it"),
+                (b'E', "TILE_AT") => ("u32", "", "per entity: its first live index"),
                 (b'E', "FIXED") => (f, "F", "per entity parameter: its value where fixed (zero, no step, where a reference holds the value)"),
                 (b'E', "DATA") => (f, "F", "per entity: the record of its data the constraints read (W values first, then F values)"),
                 (b'E', "EV") => (f, "F", "per entity parameter: its value at the current x, gathered"),
@@ -3274,7 +3446,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'R', "VAL") => (f, "F", "per entity: the referenced field's composed values"),
                 (b'R', "VALW") => (w, "W", "per entity: the referenced field's composed values in the wide scalar"),
                 (b'R', "DER") => (number(&c.name).map_or(f, |r| self.shape.references[r].derivative_scalar(self.route).ty()), "", "per entity: the composed values' derivatives by the step"),
-                (b'X', "TILE") => ("u32", "", "per cross block: its tile in H's values (base, stride with TILE_STORE when its kernel stores it, flip: 1 when the second side's span lies on the tile's rows)"),
+                (b'X', "TILE") => ("u32", "", "per cross block: where its tile starts in H's values"),
+                (b'X', "TILE_AT") => ("u32", "", "per cross block: its flip, 1 when the second side's span lies on the tile's rows"),
                 (b'C', "S") => ("u32", "", "per instance: this side's entity slot"),
                 (b'C', "OFF") => ("u32", "", "per entity slot of this side: where its instances start in INST"),
                 (b'C', "INST") => ("u32", "", "the instances grouped by this side's entity"),
@@ -3294,20 +3467,32 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             // a record of F values counts by its values
             let ts = core::mem::size_of::<T>();
             let elem = if role == "F" && c.elem > ts { ts } else { c.elem };
-            let record = if kind == "TILE" { TILE_WORDS } else { 1 };
-            v.push(Section::new(c.name.clone(), at, c.elem * c.len, elem, ty).role(role).group(group).doc(doc).record(record));
+            let mut doc = doc.to_string();
+            if l.forms[k].0 == Form::Steps {
+                doc.push_str("; sorted, so per 32 values the first and a bit for each that is one more than the value before it");
+            }
+            let also: Vec<&str> = (k + 1..l.groups[0]).filter(|&j| l.forms[j].1 == k).map(|j| l.columns[j].name.as_str()).collect();
+            if !also.is_empty() {
+                doc.push_str(&format!("; also {}, with the same values", also.join(", ")));
+            }
+            v.push(Section::new(c.name.clone(), at, bytes, elem, ty).role(role).group(group).doc(&doc));
         }
         v.sort_unstable_by_key(|s| s.at);
-        if w_bytes != 0 {
+        if lent.bytes() != 0 {
             // Describe only the additional bytes as a section. Counting
             // the overlapping prefix again would overstate live memory.
             let end = v.last().map_or(l.records_at, |s| (s.at + s.bytes).max(l.records_at));
             if let Some(first) = v.iter_mut().find(|s| s.at == l.records_at) {
-                first.doc.push_str(&format!("; Schur W reuses {w_bytes} bytes starting here after assembly"));
+                for (what, bytes) in [("Schur W reuses", lent.w), ("then the factor reuses", lent.factor)] {
+                    if bytes != 0 {
+                        first.doc.push_str(&format!("; {what} {bytes} bytes starting here after assembly"));
+                    }
+                }
             }
-            if l.records_at + w_bytes > end {
-                v.push(Section::new("w_tail", end, l.records_at + w_bytes - end, 1, "bytes")
-                    .group("computed").doc("extra space for Schur W beyond the records"));
+            let tail = (l.records_at + lent.bytes()).saturating_sub(end);
+            if tail > 0 {
+                v.push(Section::new("lent_tail", end, tail, 1, "bytes")
+                    .group("computed").doc("extra space for Schur W or the factor beyond the records"));
             }
         }
         if let Some(split) = &self.kernels.split {
@@ -3350,6 +3535,12 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// A column of the block as a kernel argument.
     fn col(&self, name: &str) -> Arg<'_, D::Block> {
         Arg::Block(&self.block, self.offset[name])
+    }
+
+    /// An index column's word of the layout table, for a kernel that takes
+    /// its columns as arguments.
+    fn word(&self, name: &str) -> Arg<'_, D::Block> {
+        Arg::Bits(self.words[name])
     }
 
     fn run(&self, kernel: &D::Kernel, n: usize, args: &[Arg<'_, D::Block>]) -> Result<(), GpuError> {
@@ -3461,13 +3652,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                         let scratch = Arg::Block(&self.block, self.layout.bytes);
                         let (width, rows, stripes) = (Arg::U32(np as u32), Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
                         let rec = self.col(&format!("C{c}_REC"));
-                        let off = self.col(&format!("C{c}_OFF{i}"));
-                        let inst = self.col(&format!("C{c}_INST{i}"));
+                        let off = self.word(&format!("C{c}_OFF{i}"));
+                        let inst = self.word(&format!("C{c}_INST{i}"));
                         let entries = self.col(&format!("C{c}_ELIVE{i}"));
                         let idx = self.col(&format!("E{e}_IDX"));
-                        let tile = self.col(&format!("E{e}_TILE"));
-                        let first = [rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
-                        let last = [scratch, off, idx, tile, entries, h, g, width, slots, nlive, stripes];
+                        let [tile, tile_sw, tile_at] = TILE_COLUMNS.map(|t| self.word(&format!("E{e}_{t}")));
+                        let first = [b, rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
+                        let last = [b, scratch, off, idx, tile, tile_sw, tile_at, entries, h, g, width, slots, nlive, stripes];
                         self.run(&split.0, warps() * parts * WARP, &first)?;
                         self.run(&split.1, se * live * WARP, &last)?;
                     }
@@ -3489,15 +3680,15 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                         let (na, nb) = (Arg::U32(self.shape.entities[ea] as u32), Arg::U32(self.shape.entities[eb] as u32));
                         let (rows, stripes) = (Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
                         let rec = self.col(&format!("C{c}_REC"));
-                        let off = self.col(&format!("C{c}_XOFF{p}"));
-                        let inst = self.col(&format!("C{c}_XINST{p}"));
-                        let (slot_a, slot_b) = (self.col(&format!("C{c}_S{i}")), self.col(&format!("C{c}_S{j}")));
-                        let (idx_a, tile_a) = (self.col(&format!("E{ea}_IDX")), self.col(&format!("E{ea}_TILE")));
-                        let (idx_b, tile_b) = (self.col(&format!("E{eb}_IDX")), self.col(&format!("E{eb}_TILE")));
-                        let tile_x = self.col(&format!("X{x}_TILE"));
+                        let off = self.word(&format!("C{c}_XOFF{p}"));
+                        let inst = self.word(&format!("C{c}_XINST{p}"));
+                        let (slot_a, slot_b) = (self.word(&format!("C{c}_S{i}")), self.word(&format!("C{c}_S{j}")));
+                        let (idx_a, first_a) = (self.col(&format!("E{ea}_IDX")), self.word(&format!("E{ea}_TILE_AT")));
+                        let (idx_b, first_b) = (self.col(&format!("E{eb}_IDX")), self.word(&format!("E{eb}_TILE_AT")));
+                        let [tile, tile_sw, tile_at] = TILE_COLUMNS.map(|t| self.word(&format!("X{x}_{t}")));
                         let entries = self.col(&format!("C{c}_XLIVE{p}"));
-                        let first = [rec, off, inst, slot_a, slot_b, tile_a, tile_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
-                        let last = [scratch, off, inst, slot_a, slot_b, idx_a, tile_a, idx_b, tile_b, tile_x, entries, h, na, nb, slots, nlive, stripes];
+                        let first = [b, rec, off, inst, slot_a, slot_b, first_a, first_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
+                        let last = [b, scratch, off, inst, slot_a, slot_b, idx_a, first_a, idx_b, first_b, tile, tile_sw, tile_at, entries, h, na, nb, slots, nlive, stripes];
                         self.run(&split.0, warps() * parts * WARP, &first)?;
                         self.run(&split.1, sx * live * WARP, &last)?;
                     }
@@ -3628,6 +3819,16 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         SplitSums { sides: sides.len(), pairs: pairs.len(), parts: sides.iter().chain(&pairs).copied().max().unwrap_or(0) }
     }
 
+    /// The index columns the block holds by the rule they follow.
+    pub fn index_rules(&self) -> IndexRules {
+        let count = |is: &dyn Fn(usize, Form, usize) -> bool| self.layout.forms.iter().enumerate().filter(|&(k, &(form, of))| is(k, form, of)).count();
+        IndexRules {
+            lines: count(&|_, form, _| matches!(form, Form::Line { .. })),
+            steps: count(&|_, form, _| form == Form::Steps),
+            twins: count(&|k, _, of| of != k),
+        }
+    }
+
     /// Whether some side of the root sums by blocks on a device of
     /// [`HeavySums::Blocks`] (on some device, then, whatever this one takes).
     fn sums_by_blocks(&self) -> bool {
@@ -3733,7 +3934,7 @@ where
     // on some device, with each block size; the check is the worst of them
     let mut check: Option<DeviceCheck> = None;
     let chunk = |cross_chunk: usize| AssemblyForms { cross_chunk: Some(cross_chunk), ..AssemblyForms::default() };
-    let mut forms = vec![chunk(1), chunk(ENTRY_CHUNK as usize)];
+    let mut forms = vec![chunk(1), chunk(ENTRY_CHUNK as usize), AssemblyForms { index_rules: Some(false), ..chunk(1) }];
     let mut next = 0;
     while let Some(&form) = forms.get(next) {
         next += 1;
@@ -3767,8 +3968,9 @@ where
         };
         let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
         let chain = asm.counts.iter().copied().max().unwrap_or(0);
-        let split = asm.split_sums();
-        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks, split };
+        let (split, rules) = (asm.split_sums(), asm.index_rules());
+        assert!(form.index_rules.is_none() || rules == IndexRules::default(), "every index column as it is");
+        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks, split, rules };
         // how far a device cost is off the host's, a NaN farthest
         let off = |cost: f64| if cost.is_nan() { f64::INFINITY } else { (cost - host_cost).abs() };
         check = Some(match check {
@@ -4126,6 +4328,83 @@ mod tests {
         }
     }
 
+    /// The block holds no index column that follows a rule, one of equal
+    /// columns, and a side's sorted slots as steps; the copies take the rest
+    /// of the image there, and the table says where and in which form.
+    #[test]
+    fn a_packed_layout_leaves_out_what_follows_from_a_rule() {
+        use arael_gpu::bytemuck::{cast_slice, cast_slice_mut};
+        let n = 700;
+        let of = |f: &dyn Fn(u32) -> u32| (0..n as u32).map(f).collect::<Vec<u32>>();
+        let mixed = of(&|k| k * 37 % 701);
+        let columns: Vec<(&str, Vec<u32>)> = vec![
+            ("E0_IDX", of(&|k| k)),
+            ("E0_TILE", mixed.clone()),
+            ("E0_TILE_SW", of(&|_| 6 | TILE_STORE)),
+            ("E0_TILE_AT", of(&|k| 3 + 6 * k)),
+            ("C0_S0", mixed.clone()),
+            ("C0_S1", of(&|k| k / 4)),
+            ("C0_S2", of(&|_| 0)),
+            ("C0_INST0", of(&|k| n as u32 - 1 - k)),
+            ("C0_INST1", of(&|k| k)),
+            ("C0_XINST0", of(&|k| n as u32 - 1 - k)),
+            ("C0_RGEO", of(&|_| 5)),
+        ];
+        let structure = columns.len();
+        let mut all: Vec<Column> = columns.iter().map(|(name, v)| Column { name: name.to_string(), elem: 4, len: v.len() }).collect();
+        all.extend([("E0_FIXED", 8, 9), ("C0_REC", 8, 50), ("C0_PART", 8, 3)].map(|(name, elem, len)| Column { name: name.into(), elem, len }));
+        let whole = Layout::new((all, structure, structure + 1, structure + 1));
+        let mut words = vec![0u64; whole.structure_bytes / 8];
+        let image: &mut [u8] = cast_slice_mut(&mut words);
+        for ((_, v), &at) in columns.iter().zip(&whole.offsets) {
+            image[at..at + 4 * n].copy_from_slice(cast_slice(v));
+        }
+        let (layout, copies) = whole.packed(image, 2);
+        let k = |name: &str| layout.columns.iter().position(|c| c.name == name).unwrap();
+        let (own, line) = (|k| (Form::Stored, k), |k, start, step| (Form::Line { start, step }, k));
+        let want = [
+            own(0), // read by kernels that take no rule
+            own(1),
+            line(2, 6 | TILE_STORE, 0),
+            line(3, 3, 6),
+            own(1), // the values of E0_TILE
+            (Form::Steps, 5),
+            line(6, 0, 0),
+            own(7),
+            line(8, 0, 1),
+            own(7),
+            own(10), // no index column
+        ];
+        assert_eq!(layout.forms[..structure], want);
+        assert_eq!(layout.defines(), whole.defines());
+        // what is left: four columns and the steps, then the values
+        let column = (4 * n).next_multiple_of(256);
+        assert_eq!(layout.structure_bytes, 4 * column + Form::Steps.bytes(n).next_multiple_of(256));
+        assert_eq!(layout.offsets[k("E0_FIXED")], layout.structure_bytes);
+        assert_eq!(layout.bytes - layout.structure_bytes, whole.bytes - whole.structure_bytes);
+        assert_eq!(layout.table[k("C0_XINST0")], layout.offsets[k("C0_INST0")] as u64);
+        assert_eq!(layout.table[k("C0_S1")], Form::Steps.word(layout.offsets[k("C0_S1")]));
+        // the copies, in order and apart, hold each stored column
+        let mut block = vec![0u8; layout.structure_bytes];
+        for (range, at) in &copies {
+            block[*at..at + range.len()].copy_from_slice(&image[range.clone()]);
+        }
+        assert!(copies.windows(2).all(|w| w[0].0.end <= w[1].0.start && w[0].1 + w[0].0.len() <= w[1].1));
+        for (name, v) in &columns {
+            let at = layout.offsets[k(name)];
+            match layout.forms[k(name)].0 {
+                Form::Stored => assert_eq!(cast_slice::<u8, u32>(&block[at..at + 4 * n]), v, "{name}"),
+                Form::Steps => assert_eq!(cast_slice::<u8, u32>(&block[at..at + Form::Steps.bytes(n)]), index_form::steps(v, 1), "{name}"),
+                Form::Line { start, step } => assert!(v.iter().enumerate().all(|(k, &v)| v == start + step * k as u32), "{name}"),
+            }
+        }
+        // nothing to pack: one copy of the whole
+        let plain = Layout::new((vec![Column { name: "E0_IDX".into(), elem: 4, len: 9 }, Column { name: "C0_RGEO".into(), elem: 4, len: 9 }], 2, 2, 2));
+        let mut words = vec![0u64; plain.structure_bytes / 8];
+        let (same, copies) = plain.packed(cast_slice_mut(&mut words), 1);
+        assert_eq!((same, copies), (plain.clone(), vec![(0..256 + 36, 0)]));
+    }
+
     #[test]
     #[should_panic(expected = "device column ROOT exceeds the address space")]
     fn staging_columns_cannot_wrap_during_alignment() {
@@ -4134,7 +4413,7 @@ mod tests {
     }
 
     #[test]
-    fn schur_w_extends_only_the_record_area() {
+    fn a_reserve_extends_only_the_record_area() {
         let columns = vec![
             Column { name: "C0_REC".into(), elem: 4, len: 95 },
             Column { name: "C0_PART".into(), elem: 8, len: 5 },
@@ -4146,14 +4425,14 @@ mod tests {
         assert_eq!((original.records_at, original.bytes), (512, 1280));
         for (request, expected) in [(0, 1280), (32, 1280), (768, 1280), (769, 1536), (2048, 2560)] {
             let mut l = original.clone();
-            l.reserve_w(request).unwrap();
+            l.reserve(request).unwrap();
             assert_eq!(l.bytes, expected);
             assert_eq!(l.table, original.table);
             assert_eq!(l.records_at, l.offsets[0]);
         }
         let mut l = original;
-        assert!(l.reserve_w(usize::MAX).is_err());
-        assert!(l.reserve_w(usize::MAX - l.records_at).is_err());
+        assert!(l.reserve(usize::MAX).is_err());
+        assert!(l.reserve(usize::MAX - l.records_at).is_err());
     }
 
     /// A kernel dump lands at `<dir>/<root>.<target>.<wide>.cu`, the
@@ -4225,8 +4504,8 @@ mod tests {
 
     #[test]
     fn packing_copies_the_tail_of_a_large_column_and_preserves_padding() {
-        // The indices end one word past 1 MiB and the tiles three words
-        // past 3 MiB. Both have padding before the next aligned offset.
+        // The indices and each word of the tiles end one word past 1 MiB,
+        // with padding before the next aligned offset.
         let n = 256 * 1024 + 1;
         let shape = DeviceShape { entities: vec![1], references: Vec::new(), crosses: 0, constraints: Vec::new(), entity_data: vec![0], root_data: 0 };
         let st = DeviceStructure { idx: vec![(0..n as u32).collect()], ..Default::default() };
@@ -4235,8 +4514,14 @@ mod tests {
         let offset = layout.index();
         let mut image = vec![0xa5; layout.structure_bytes];
         write_structure(&mut image, &offset, &shape, &st, &[n], &t, (&[], &[], &[]), (4, PAR_MIN));
-        for (name, words, end) in [("E0_IDX", &st.idx[0], offset["E0_TILE"]), ("E0_TILE", &t.entity[0], image.len())] {
-            let bytes = arael_gpu::bytemuck::cast_slice::<u32, u8>(words);
+        let word = |w: usize| t.entity[0].iter().skip(w).step_by(TILE_WORDS).copied().collect::<Vec<u32>>();
+        for (name, words, end) in [
+            ("E0_IDX", st.idx[0].clone(), offset["E0_TILE"]),
+            ("E0_TILE", word(0), offset["E0_TILE_SW"]),
+            ("E0_TILE_SW", word(1), offset["E0_TILE_AT"]),
+            ("E0_TILE_AT", word(2), image.len()),
+        ] {
+            let bytes = arael_gpu::bytemuck::cast_slice::<u32, u8>(&words);
             let (copied, padding) = image[offset[name]..end].split_at(bytes.len());
             assert!(copied == bytes, "contents of {name}");
             assert!(padding.iter().all(|&b| b == 0xa5));

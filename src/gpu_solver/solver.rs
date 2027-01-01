@@ -148,15 +148,15 @@ fn on_device<V>(r: Result<V, GpuError>, operation: &'static str) -> Result<V, De
 }
 
 impl<T, D: Device> DeviceSolver<T, D> {
-    /// A solver by `method` on `dev`: a factor is built here, conjugate
-    /// gradients with the reduction. The reduction and the route built
+    /// A solver by `method` on `dev`: a factor is built here (its storage
+    /// chosen with the reduction), conjugate gradients with the reduction. The reduction and the route built
     /// after it work in `wide`, the route's image staged in `staging`, the
     /// reduction in f32 with `f32_reduction`.
     pub fn new(dev: &Arc<D>, method: Method<'_>, wide: Wide, staging: crate::device::Staging, f32_reduction: bool) -> Result<Self, GpuError> {
         let solve = match method {
             Method::Factor { precision, sn, asym, refine } => {
                 let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "factor"));
-                Solve::Factor { factor: GpuFactor::new(dev, precision, sn, asym, &Default::default(), wide)?, refine }
+                Solve::Factor { factor: GpuFactor::without_storage(dev, precision, sn, asym, &Default::default(), wide)?, refine }
             }
             Method::Cg(params) => Solve::Cg(params),
         };
@@ -363,6 +363,13 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             cg.stamp_runs(self.timed.then_some(CG));
             self.cg = Some(cg);
         }
+        // a device assembly lends the factor its records' space on every
+        // attempt; without one the factor keeps its own
+        if let Solve::Factor { factor, .. } = &mut self.solve
+            && !device_assembly
+        {
+            factor.own_storage()?;
+        }
         self.schur = Some(gs);
         Ok(())
     }
@@ -443,9 +450,13 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 }
             }
         }
-        let mut asm = DeviceAssembly::with_schur_w(
+        let factor = match &self.solve {
+            Solve::Factor { factor, .. } => factor.storage_bytes(),
+            Solve::Cg(_) => 0,
+        };
+        let mut asm = DeviceAssembly::with_lent_records(
             dev, root, hsym, threads, self.wide, self.staging, structure,
-            crate::device::AssemblyForms::default(), gs.external_w_bytes(),
+            crate::device::AssemblyForms::default(), crate::device::LentRecords { w: gs.external_w_bytes(), factor },
         )?;
         if let Some(layout) = &grouping {
             asm.restore_public_indices(layout);
@@ -622,8 +633,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         on_device(r.vec.set_lambda(lambda), "upload of the damping")?;
         let key = r.asm.generation();
         let (asm, vec) = (&r.asm, &r.vec);
-        // All record readers precede W on the same stream. A retry
-        // rebuilds W from the damped Hessian without reading records.
+        // All record readers precede W on the same stream, and all of W's
+        // readers the factor, which takes its place once S is formed. A
+        // retry rebuilds W from the damped Hessian without reading records,
+        // and the back-substitution reads neither.
         let reduce = || {
             {
                 let _scope = Scope::new(&**asm.device(), "damp");
@@ -644,7 +657,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             Solve::Factor { factor, refine } => {
                 let launches = || {
                     reduce()?;
-                    gs.launch_factored(factor, *refine)?;
+                    let (block, range) = asm.record_storage();
+                    gs.launch_factored_in(factor, block, range, *refine)?;
                     gs.launch_backsub()?;
                     trial()
                 };
@@ -850,6 +864,24 @@ mod tests {
         ] {
             solver.prepare_reduction(reduction, &h, 1, device_assembly).unwrap();
             assert_eq!(solver.schur.as_ref().unwrap().external_w_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-cpu")]
+    fn only_a_factor_without_device_assembly_has_a_storage_of_its_own() {
+        let dev = Arc::new(arael_gpu::cpu::CpuDevice::new(0).unwrap());
+        let part = vec![0, 3, 5];
+        let cells = [(0, 0), (0, 3), (3, 3)];
+        let h = SymbolicSparseBlockColMat::covering(part.clone(), part, cells.len(), |i| cells[i]);
+        let sym = schur_symbolic(&h, &[1]).unwrap();
+        let sn = arael_faer::supernodal::SupernodalSymbolic::new(&sym.s, None, &Default::default()).unwrap();
+        for (device_assembly, lent) in [(true, true), (false, false)] {
+            let method = Method::Factor { precision: GpuPrecision::F32, sn: &sn, asym: &sym.s, refine: None };
+            let mut solver = DeviceSolver::<f32, _>::new(&dev, method, Wide::F64, crate::device::Staging::Pageable, true).unwrap();
+            solver.prepare_reduction(Some(&sym), &h, 1, device_assembly).unwrap();
+            let Solve::Factor { factor, .. } = &solver.solve else { panic!("a factor") };
+            assert_eq!(factor.storage_bytes() > 0, lent);
         }
     }
 

@@ -1153,10 +1153,16 @@ would keep the launch waiting is formed in parts, a block each, and a
 second pass adds them (`GpuSchurParams::part_pairs`).
 
 When the GPU assembles and reduces a Schur system, the transformed
-coupling blocks (W) reuse the assembly's derivative records. The GPU
-reserves space for the larger of the two. Each damping retry computes
-W again from the Hessian. With host assembly the GPU allocates W in
-the reduction's own workspace.
+coupling blocks (W), and after them the factor of the reduced system,
+reuse the space of the assembly's derivative records. The GPU reserves
+space for the largest of the three. Each damping retry computes W again
+from the Hessian. With host assembly the GPU allocates W in the
+reduction's own workspace, and the factor in a block of its own.
+
+The assembly's index arrays that follow a rule take no or little GPU
+memory: 0, 1, 2, ..., one value throughout, equal steps, or a copy of
+another array. Observations sorted by point, or by camera, give more of
+them than shuffled ones.
 
 The host always does the analysis: the structure, the ordering and the
 symbolic factorization. `SolveOrdering::Auto` can order a reduced system

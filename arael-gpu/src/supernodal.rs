@@ -182,17 +182,24 @@ struct Level {
     n_bg: u32,
 }
 
-/// Byte offsets of the work block's sections, each on a 256-byte boundary.
+/// The offsets of sections of `bytes` bytes each, one after another on
+/// 256-byte boundaries, and where the last one ends.
+fn sections<const N: usize>(bytes: [usize; N]) -> ([usize; N], usize) {
+    let mut at = 0;
+    let offsets = bytes.map(|b| {
+        let start = at;
+        at = (at + b.max(1)).next_multiple_of(256);
+        start
+    });
+    (offsets, at)
+}
+
+/// Byte offsets in the factor's storage: what a factorization writes and
+/// its solves read.
 struct Sections {
     factor: usize,
     /// The solve's working vector, in the factor's scalar and ordering.
     xb: usize,
-    /// The pivot flag of [`GpuSupernodal::factorize`], a `u32`.
-    fail: usize,
-    /// The matrix's values from the host, `f32` or `f64` as given.
-    vals: usize,
-    /// The right-hand side and solution of [`GpuSupernodal::solve`], `f64`.
-    rhs: usize,
     /// The inverted diagonal tiles of the factor (`k_tile_inv`,
     /// [`plan::INV_TILE`] values each), in the factor's scalar.
     inv: usize,
@@ -200,17 +207,27 @@ struct Sections {
 }
 
 impl Sections {
-    fn new(factor: usize, xb: usize, vals: usize, rhs: usize, inv: usize) -> Self {
-        let mut at = 0;
-        let mut take = |bytes: usize| {
-            let start = at;
-            at = (at + bytes.max(1)).next_multiple_of(256);
-            start
-        };
-        let (factor, xb, fail, vals, rhs, inv) = (take(factor), take(xb), take(4), take(vals), take(rhs), take(inv));
-        Sections { factor, xb, fail, vals, rhs, inv, bytes: at }
+    fn new(factor: usize, xb: usize, inv: usize) -> Self {
+        let ([factor, xb, inv], bytes) = sections([factor, xb, inv]);
+        Sections { factor, xb, inv, bytes }
     }
 }
+
+/// What a system given on the host is uploaded to
+/// ([`GpuSupernodal::factorize`], [`GpuSupernodal::solve`]), with byte
+/// offsets in its block.
+struct HostInput<B> {
+    block: B,
+    /// The pivot flag of [`GpuSupernodal::factorize`], a `u32`.
+    fail: usize,
+    /// The matrix's values, `f32` or `f64` as given.
+    vals: usize,
+    /// The right-hand side and solution, in the wide scalar.
+    rhs: usize,
+}
+
+/// A block of the device and a byte offset in it.
+type Place<'a, D> = (&'a <D as Device>::Block, usize);
 
 /// The Cholesky factorization of one sparsity structure on a [`Device`]:
 /// build it once per structure from arael-faer's supernodal symbolic
@@ -270,8 +287,12 @@ pub struct GpuSupernodal<F: Scalar, D: Device> {
     /// The solve's steps: a level's kernels, or a chain of levels (forward
     /// in order, backward in reverse).
     solve_steps: Vec<Step>,
-    work: D::Block,
+    /// The factor's storage; `None` while the caller lends it
+    /// ([`without_storage`](Self::without_storage)).
+    own: Option<D::Block>,
     sec: Sections,
+    /// `None` for a factor of values that are on the device already.
+    host: Option<HostInput<D::Block>>,
     n: usize,
     nb: u32,
     nvals: usize,
@@ -309,6 +330,36 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// `diag_warps`, `lane_unroll` or `trsv_block` not one of the values
     /// its field doc allows.
     pub fn new(
+        dev: &Arc<D>,
+        sn: &SupernodalSymbolic,
+        asym: &SymbolicSparseBlockColMat<SparseIndex>,
+        params: &GpuSupernodalParams,
+        wide: Wide,
+    ) -> Result<Self, GpuError> {
+        let mut f = Self::without_storage(dev, sn, asym, params, wide)?;
+        f.own_storage()?;
+        let ([fail, vals, rhs], bytes) = sections([4, f.nvals * 8, f.n * 8]);
+        let block = dev.alloc(bytes)?;
+        let (nvals, n) = (f.nvals, f.n);
+        dev.describe(&block, "factor.host", &|| {
+            vec![
+                Section::u32s("fail", fail, 1).doc("the pivot flag of a host factorization"),
+                Section::new("vals", vals, nvals * 8, 8, "bytes").doc("the matrix's values from the host, f32 or f64 as given"),
+                Section::wide("rhs", rhs, n, wide).doc("the right-hand side and solution of a host solve"),
+            ]
+        });
+        f.host = Some(HostInput { block, fail, vals, rhs });
+        Ok(f)
+    }
+
+    /// [`new`](Self::new) for values that are on the device already (the
+    /// `*_device` methods), with no storage for the factor yet: a caller
+    /// with [`storage_bytes`](Self::storage_bytes) free from each
+    /// factorization to the last solve with it lends them
+    /// ([`GpuSchur::launch_factored_in`](crate::GpuSchur::launch_factored_in)),
+    /// or [`own_storage`](Self::own_storage) allocates them.
+    #[doc(hidden)]
+    pub fn without_storage(
         dev: &Arc<D>,
         sn: &SupernodalSymbolic,
         asym: &SymbolicSparseBlockColMat<SparseIndex>,
@@ -486,8 +537,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         let header = pk.words[..plan::HEADER].try_into().expect("the plan's header");
         let nvals = asym.val_count();
         let n_inv = plan.inv_tiles().len() / 2;
-        let sec = Sections::new(plan.factor_vals * fs, plan.n * fs, nvals * 8, plan.n * 8, n_inv * plan::INV_TILE * fs);
-        let work = dev.alloc(sec.bytes)?;
+        let sec = Sections::new(plan.factor_vals * fs, plan.n * fs, n_inv * plan::INV_TILE * fs);
         dev.describe(&ints, "factor.plan", &|| {
             let slots = [
                 (plan::H_SC_START, "sc_start", "per permuted block: its first permuted scalar"),
@@ -511,18 +561,6 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
                     .doc("per level: the update pieces and items, the supernode lists, the solve's gather rows and items; then the chains' records"),
             ]);
             v
-        });
-        dev.describe(&work, "factor.work", &|| {
-            let f = if fs == 4 { "f32" } else { "f64" };
-            let ff = |name: &str, at: usize, count: usize| Section::new(name, at, count * fs, fs, f).role("F");
-            vec![
-                ff("factor", sec.factor, plan.factor_vals).doc("the factor's values, panel by panel"),
-                ff("xb", sec.xb, plan.n).doc("the solve's working vector, in the factor's scalar and ordering"),
-                Section::u32s("fail", sec.fail, 1).doc("the pivot flag of a host factorization"),
-                Section::new("vals", sec.vals, nvals * 8, 8, "bytes").doc("the matrix's values from the host, f32 or f64 as given"),
-                Section::wide("rhs", sec.rhs, plan.n, wide).doc("the right-hand side and solution of a host solve"),
-                ff("inv", sec.inv, n_inv * plan::INV_TILE).doc("the inverted diagonal tiles of the factor"),
-            ]
         });
         // the seed's threads per stored tile: the device's lockstep width
         let seed_lanes = dev.arch().warp;
@@ -565,8 +603,9 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             levels,
             steps,
             solve_steps,
-            work,
+            own: None,
             sec,
+            host: None,
             n: plan.n,
             nb: plan.nb as u32,
             nvals,
@@ -577,6 +616,44 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             _f: PhantomData,
         })
+    }
+
+    /// Allocates the factor's storage, when it has none.
+    #[doc(hidden)]
+    pub fn own_storage(&mut self) -> Result<(), GpuError> {
+        if self.own.is_some() {
+            return Ok(());
+        }
+        let block = self.dev.alloc(self.sec.bytes)?;
+        let sec = &self.sec;
+        self.dev.describe(&block, "factor.work", &|| {
+            let fs = core::mem::size_of::<F>();
+            let f = if fs == 4 { "f32" } else { "f64" };
+            let ff = |name: &str, at: usize, count: usize| Section::new(name, at, count * fs, fs, f).role("F");
+            vec![
+                ff("factor", sec.factor, self.factor_vals).doc("the factor's values, panel by panel"),
+                ff("xb", sec.xb, self.n).doc("the solve's working vector, in the factor's scalar and ordering"),
+                ff("inv", sec.inv, self.n_inv as usize * plan::INV_TILE).doc("the inverted diagonal tiles of the factor"),
+            ]
+        });
+        self.own = Some(block);
+        Ok(())
+    }
+
+    /// The bytes a caller lends the factor for its storage, from a 256-byte
+    /// boundary; 0 when it has its own.
+    #[doc(hidden)]
+    pub fn storage_bytes(&self) -> usize {
+        if self.own.is_some() { 0 } else { self.sec.bytes }
+    }
+
+    /// The factor's own storage, or the one `lent`.
+    fn storage<'a>(&'a self, lent: Option<Place<'a, D>>) -> Result<Place<'a, D>, GpuError> {
+        self.own
+            .as_ref()
+            .map(|b| (b, 0))
+            .or(lent)
+            .ok_or_else(|| GpuError::Limit("the factor was built without storage and was lent none".into()))
     }
 
     /// The scalar dimension of the system.
@@ -616,27 +693,29 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// count.
     pub fn factorize<M: SchurReal + 'static>(&mut self, vals: &[M]) -> Result<(), FactorizeError> {
         assert_eq!(vals.len(), self.nvals, "the values of the structure the plan was built from");
-        let fail = self.sec.fail;
-        self.run(&self.k.zero_u32, 1, 32, 0, &[Arg::Block(&self.work, fail), Arg::U32(1)])?;
+        let host = self.host.as_mut().ok_or_else(no_host_input)?;
         let seed = match (&self.k.seed_f64, is_f64::<M>()) {
             (Some(seed_f64), true) => {
-                self.dev.write(&mut self.work, self.sec.vals, scalar_bytes(vals))?;
+                self.dev.write(&mut host.block, host.vals, scalar_bytes(vals))?;
                 seed_f64
             }
             // a device without f64 seeds from the values rounded here
             (None, true) => {
                 let rounded: Vec<f32> = bytemuck::cast_slice::<u8, f64>(scalar_bytes(vals)).iter().map(|&v| v as f32).collect();
-                self.dev.write(&mut self.work, self.sec.vals, bytemuck::cast_slice(&rounded))?;
+                self.dev.write(&mut host.block, host.vals, bytemuck::cast_slice(&rounded))?;
                 &self.k.seed_f32
             }
             (_, false) => {
-                self.dev.write(&mut self.work, self.sec.vals, scalar_bytes(vals))?;
+                self.dev.write(&mut host.block, host.vals, scalar_bytes(vals))?;
                 &self.k.seed_f32
             }
         };
-        self.factorize_with((&self.work, self.sec.vals), seed, (&self.work, fail))?;
+        let host = self.host.as_ref().expect("checked above");
+        let fail = (&host.block, host.fail);
+        self.run(&self.k.zero_u32, 1, 32, 0, &[Arg::Block(fail.0, fail.1), Arg::U32(1)])?;
+        self.factorize_with(self.storage(None)?, (&host.block, host.vals), seed, fail)?;
         let mut flag = [0u32];
-        self.dev.read(&self.work, fail, bytemuck::cast_slice_mut(&mut flag))?;
+        self.dev.read(fail.0, fail.1, bytemuck::cast_slice_mut(&mut flag))?;
         if flag[0] != 0 { Err(FactorizeError::NotPositiveDefinite) } else { Ok(()) }
     }
 
@@ -646,19 +725,27 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// pivot that is not positive sets the `u32` at `fail` nonzero (the
     /// caller zeroes it, and reads it with its result).
     pub fn factorize_device(&self, vals: (&D::Block, usize), fail: (&D::Block, usize)) -> Result<(), GpuError> {
-        self.factorize_with(vals, &self.k.seed_wide, fail)
+        self.factorize_at(None, vals, false, fail)
     }
 
     /// [`factorize_device`](Self::factorize_device) from f32 tile values (S
     /// formed by an f32 reduction).
     pub fn factorize_device_f32(&self, vals: (&D::Block, usize), fail: (&D::Block, usize)) -> Result<(), GpuError> {
-        self.factorize_with(vals, &self.k.seed_f32, fail)
+        self.factorize_at(None, vals, true, fail)
     }
 
-    fn factorize_with(&self, vals: (&D::Block, usize), seed: &D::Kernel, fail: (&D::Block, usize)) -> Result<(), GpuError> {
+    /// [`factorize_device`](Self::factorize_device) of values in the wide
+    /// scalar or, `f32_vals`, in f32, into the storage `lent` when the
+    /// factor has none of its own.
+    pub(crate) fn factorize_at(&self, lent: Option<Place<'_, D>>, vals: Place<'_, D>, f32_vals: bool, fail: Place<'_, D>) -> Result<(), GpuError> {
+        let seed = if f32_vals { &self.k.seed_f32 } else { &self.k.seed_wide };
+        self.factorize_with(self.storage(lent)?, vals, seed, fail)
+    }
+
+    fn factorize_with(&self, (work, base): Place<'_, D>, vals: Place<'_, D>, seed: &D::Kernel, fail: Place<'_, D>) -> Result<(), GpuError> {
         let (plan, hd) = (Arg::Block(&self.ints, 0), Arg::Bytes(bytemuck::cast_slice(&self.header)));
         let list = |at: usize| Arg::Block(&self.ints, at);
-        let factor = Arg::Block(&self.work, self.sec.factor);
+        let factor = Arg::Block(work, base + self.sec.factor);
         let fail = Arg::Block(fail.0, fail.1);
         let flen = self.factor_vals as u32;
         self.run(&self.k.zero, flen.div_ceil(4).div_ceil(THREADS).max(1), THREADS, 0, &[factor, Arg::U32(flen)])?;
@@ -753,7 +840,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
         }
         // the solve's inverted diagonal tiles
         if self.n_inv > 0 {
-            self.run(&self.k.tile_inv, self.n_inv, 32, 0, &[plan, hd, factor, Arg::Block(&self.work, self.sec.inv)])?;
+            self.run(&self.k.tile_inv, self.n_inv, 32, 0, &[plan, hd, factor, Arg::Block(work, base + self.sec.inv)])?;
         }
         Ok(())
     }
@@ -763,15 +850,16 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// as `x`. Panics when `rhs` is not [`dim`](Self::dim) values.
     pub fn solve<M: SchurReal + 'static>(&mut self, rhs: &mut [M]) -> Result<(), GpuError> {
         assert_eq!(rhs.len(), self.n);
-        let at = self.sec.rhs;
+        let host = self.host.as_mut().ok_or_else(no_host_input)?;
         for (dst, &v) in self.host_x.iter_mut().zip(rhs.iter()) {
             *dst = v.to_f64();
         }
         self.host_bytes.clear();
         self.wide.encode_into(&self.host_x, &mut self.host_bytes);
-        self.dev.write(&mut self.work, at, &self.host_bytes)?;
-        self.solve_with((&self.work, at), (&self.ints, self.on), false)?;
-        self.dev.read(&self.work, at, &mut self.host_bytes)?;
+        self.dev.write(&mut host.block, host.rhs, &self.host_bytes)?;
+        let host = self.host.as_ref().expect("checked above");
+        self.solve_at(None, (&host.block, host.rhs), None, false)?;
+        self.dev.read(&host.block, host.rhs, &mut self.host_bytes)?;
         self.wide.decode(&self.host_bytes, &mut self.host_x);
         for (dst, &v) in rhs.iter_mut().zip(&self.host_x) {
             *dst = M::from_f64(v);
@@ -783,31 +871,34 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     /// (block, byte offset), in the wide scalar given to [`new`](Self::new)
     /// and in the matrix's ordering, in place, without waiting.
     pub fn solve_device(&self, x: (&D::Block, usize)) -> Result<(), GpuError> {
-        self.solve_with(x, (&self.ints, self.on), false)
+        self.solve_at(None, x, None, false)
     }
 
     /// [`solve_device`](Self::solve_device) on a vector of f32 values (an
     /// f32 reduction's, [`GpuSchurParams::f32_reduction`](crate::GpuSchurParams::f32_reduction)).
     pub fn solve_device_f32(&self, x: (&D::Block, usize)) -> Result<(), GpuError> {
-        self.solve_with(x, (&self.ints, self.on), true)
+        self.solve_at(None, x, None, true)
     }
 
     /// [`solve_device`](Self::solve_device) when the `u32` at `gate` is
     /// nonzero, as the device finds it; otherwise its kernels do nothing.
     pub fn solve_device_if(&self, x: (&D::Block, usize), gate: (&D::Block, usize)) -> Result<(), GpuError> {
-        self.solve_with(x, gate, false)
+        self.solve_at(None, x, Some(gate), false)
     }
 
-    /// The solve of `x`, in the wide scalar or, `f32_x`, in f32, when the
-    /// `u32` at `gate` is nonzero.
-    fn solve_with(&self, x: (&D::Block, usize), gate: (&D::Block, usize), f32_x: bool) -> Result<(), GpuError> {
+    /// The solve of `x`, in the wide scalar or, `f32_x`, in f32, with the
+    /// factor in the storage `lent` when it has none of its own; with a
+    /// `gate`, when the `u32` there is nonzero.
+    pub(crate) fn solve_at(&self, lent: Option<Place<'_, D>>, x: Place<'_, D>, gate: Option<Place<'_, D>>, f32_x: bool) -> Result<(), GpuError> {
+        let (work, base) = self.storage(lent)?;
+        let gate = gate.unwrap_or((&self.ints, self.on));
         let (perm_in, perm_out) = if f32_x { (&self.k.perm_in_f32, &self.k.perm_out_f32) } else { (&self.k.perm_in, &self.k.perm_out) };
         let gate = Arg::Block(gate.0, gate.1);
         let (plan, hd) = (Arg::Block(&self.ints, 0), Arg::Bytes(bytemuck::cast_slice(&self.header)));
         let list = |at: usize| Arg::Block(&self.ints, at);
-        let factor = Arg::Block(&self.work, self.sec.factor);
-        let inv = Arg::Block(&self.work, self.sec.inv);
-        let xb = Arg::Block(&self.work, self.sec.xb);
+        let factor = Arg::Block(work, base + self.sec.factor);
+        let inv = Arg::Block(work, base + self.sec.inv);
+        let xb = Arg::Block(work, base + self.sec.xb);
         let x = Arg::Block(x.0, x.1);
         let blocks = self.nb.div_ceil(THREADS).max(1);
         self.run(perm_in, blocks, THREADS, 0, &[gate, plan, hd, x, xb, Arg::U32(self.nb)])?;
@@ -855,7 +946,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     #[doc(hidden)]
     pub fn factor_values(&self) -> Result<Vec<F>, GpuError> {
         let mut v = vec![F::zeroed(); self.factor_vals];
-        self.dev.read(&self.work, self.sec.factor, bytemuck::cast_slice_mut(&mut v))?;
+        self.dev.read(self.storage(None)?.0, self.sec.factor, bytemuck::cast_slice_mut(&mut v))?;
         Ok(v)
     }
 
@@ -863,7 +954,7 @@ impl<F: Scalar, D: Device> GpuSupernodal<F, D> {
     #[cfg(test)]
     fn inv_values(&self) -> Result<Vec<F>, GpuError> {
         let mut v = vec![F::zeroed(); self.n_inv as usize * plan::INV_TILE];
-        self.dev.read(&self.work, self.sec.inv, bytemuck::cast_slice_mut(&mut v))?;
+        self.dev.read(self.storage(None)?.0, self.sec.inv, bytemuck::cast_slice_mut(&mut v))?;
         Ok(v)
     }
 
@@ -942,6 +1033,56 @@ impl<D: Device> GpuFactor<D> {
             crate::GpuPrecision::F32 => GpuFactor::F32(GpuSupernodal::new(dev, sn, asym, params, wide)?),
             crate::GpuPrecision::F64 => GpuFactor::F64(GpuSupernodal::new(dev, sn, asym, params, wide)?),
         })
+    }
+
+    /// As [`GpuSupernodal::without_storage`], in `precision`.
+    #[doc(hidden)]
+    pub fn without_storage(
+        dev: &Arc<D>,
+        precision: crate::GpuPrecision,
+        sn: &SupernodalSymbolic,
+        asym: &SymbolicSparseBlockColMat<SparseIndex>,
+        params: &GpuSupernodalParams,
+        wide: Wide,
+    ) -> Result<Self, GpuError> {
+        Ok(match precision {
+            crate::GpuPrecision::F32 => GpuFactor::F32(GpuSupernodal::without_storage(dev, sn, asym, params, wide)?),
+            crate::GpuPrecision::F64 => GpuFactor::F64(GpuSupernodal::without_storage(dev, sn, asym, params, wide)?),
+        })
+    }
+
+    /// As [`GpuSupernodal::own_storage`].
+    #[doc(hidden)]
+    pub fn own_storage(&mut self) -> Result<(), GpuError> {
+        match self {
+            GpuFactor::F32(f) => f.own_storage(),
+            GpuFactor::F64(f) => f.own_storage(),
+        }
+    }
+
+    /// As [`GpuSupernodal::storage_bytes`].
+    #[doc(hidden)]
+    pub fn storage_bytes(&self) -> usize {
+        match self {
+            GpuFactor::F32(f) => f.storage_bytes(),
+            GpuFactor::F64(f) => f.storage_bytes(),
+        }
+    }
+
+    /// As [`GpuSupernodal::factorize_at`].
+    pub(crate) fn factorize_at(&self, lent: Option<Place<'_, D>>, vals: Place<'_, D>, f32_vals: bool, fail: Place<'_, D>) -> Result<(), GpuError> {
+        match self {
+            GpuFactor::F32(f) => f.factorize_at(lent, vals, f32_vals, fail),
+            GpuFactor::F64(f) => f.factorize_at(lent, vals, f32_vals, fail),
+        }
+    }
+
+    /// As [`GpuSupernodal::solve_at`].
+    pub(crate) fn solve_at(&self, lent: Option<Place<'_, D>>, x: Place<'_, D>, gate: Option<Place<'_, D>>, f32_x: bool) -> Result<(), GpuError> {
+        match self {
+            GpuFactor::F32(f) => f.solve_at(lent, x, gate, f32_x),
+            GpuFactor::F64(f) => f.solve_at(lent, x, gate, f32_x),
+        }
     }
 
     /// As [`GpuSupernodal::factorize`].
@@ -1047,6 +1188,12 @@ impl<D: Device> GpuFactor<D> {
             GpuFactor::F64(f) => f.big_update_targets(),
         }
     }
+}
+
+/// A host matrix or right-hand side given to a factor built for values on
+/// the device ([`GpuSupernodal::without_storage`]).
+fn no_host_input() -> GpuError {
+    GpuError::Limit("the factor was built for values on the device: no room for a host matrix".into())
 }
 
 /// The kernel sizes the device chooses ([`GpuSupernodalParams`]'s
