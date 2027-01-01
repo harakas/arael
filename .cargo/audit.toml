@@ -5,15 +5,17 @@
 
 [advisories]
 ignore = [
-    # zbus < 5.19.2 and zvariant < 5.15.2: a message can cut a program off
-    # from D-Bus, use up its memory or make it panic. Only arael-sketch on
+    # zbus < 5.19.3 and zvariant < 5.15.2: a message can cut a program off
+    # from D-Bus, use up its memory, make it panic or hang. Only arael-sketch on
     # Linux has them, through accesskit (screen reader support): a program
     # on the same machine could do this to the app over the accessibility
     # bus.
-    # The fixed versions are from 2026-12-29, too new to take in yet.
-    # REMOVE all three with `cargo update -p zbus -p zvariant`, once zbus
-    # 5.19.2 and zvariant 5.15.2 have been out for a few weeks.
+    # The fixed versions are from 2026-12-29 and 2026-12-31, too new to take
+    # in yet.
+    # REMOVE all four with `cargo update -p zbus -p zvariant`, once zbus
+    # 5.19.3 and zvariant 5.15.2 have been out for a few weeks.
     "RUSTSEC-2026-0724",
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
+    "RUSTSEC-2026-0752",
 ]
