@@ -932,11 +932,12 @@ pub trait Device: Send + Sync {
     fn mark_peak(&self);
 
     /// The most bytes of device memory the device may hold, in blocks in
-    /// use or free; `None` (the default) leaves it to the driver. An
-    /// [`alloc`](Self::alloc) that would pass it is refused as the driver
-    /// refuses one: [`GpuError::Memory`] once the free blocks have gone
-    /// back. When the device holds more already, its free blocks go back at
-    /// the next `alloc` and the blocks in use stay.
+    /// use or free; `None` (the default) leaves it to the driver. Metal
+    /// gives more than the Mac has, so there `None` is the working set the
+    /// system recommends. An [`alloc`](Self::alloc) past the limit is
+    /// refused as the driver refuses one: [`GpuError::Memory`] once the free
+    /// blocks have gone back. When the device holds more already, its free
+    /// blocks go back at the next `alloc` and the blocks in use stay.
     ///
     /// ```ignore
     /// dev.set_memory_limit(Some(4 << 30));

@@ -6012,9 +6012,10 @@ impl GpuDevice {
     }
 
     /// The GPU holding at most `bytes` of its memory for its solves, in use
-    /// or free; `None` (the default) leaves it to the driver. A solve whose
-    /// reduction would pass it eliminates the variables in batches, which
-    /// takes less memory and more time, as on a GPU whose memory runs out.
+    /// or free; `None` (the default) leaves it to the driver, and on Metal
+    /// is the working set the system recommends. A solve whose reduction
+    /// would pass it eliminates the variables in batches, which takes less
+    /// memory and more time, as on a GPU whose memory runs out.
     /// One that does not fit in batches either ends in an error.
     ///
     /// Clones and [`shared`](Self::shared) values hold one memory: the value

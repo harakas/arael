@@ -612,7 +612,7 @@ impl MetalDevice {
                 flushes_subnormals: true,
                 integrated: device.hasUnifiedMemory(),
             };
-            Ok(MetalDevice {
+            let dev = MetalDevice {
                 device,
                 arch,
                 streams: Mutex::new(streams),
@@ -622,8 +622,17 @@ impl MetalDevice {
                 pool: Arc::new(Pool::new()),
                 host_pool: Arc::new(Pool::pinned()),
                 stamps: Mutex::new(Default::default()),
-            })
+            };
+            dev.set_memory_limit(None);
+            Ok(dev)
         })
+    }
+
+    /// The most bytes the system recommends the GPU to hold
+    /// (recommendedMaxWorkingSetSize), the limit without one set: Metal
+    /// gives blocks past it, and past the Mac's memory, without an error.
+    fn working_set(&self) -> Option<usize> {
+        Some(self.device.recommendedMaxWorkingSetSize() as usize).filter(|&b| b > 0)
     }
 
     fn streams(&self) -> MutexGuard<'_, Streams> {
@@ -847,7 +856,7 @@ impl Device for MetalDevice {
     }
 
     fn set_memory_limit(&self, bytes: Option<usize>) {
-        self.pool.set_limit(bytes);
+        self.pool.set_limit(bytes.or_else(|| self.working_set()));
     }
 
     fn trim(&self) -> Result<(), GpuError> {
@@ -1194,6 +1203,36 @@ mod tests {
         // no L2 size, so Schur grouping applies whatever the problem's size
         assert_eq!(dev.l2_cache_bytes(), 0);
         assert!(matches!(MetalDevice::new(99), Err(GpuError::Unavailable(_))));
+    }
+
+    /// Without a limit set the device holds no more than the system
+    /// recommends, and says that the memory is out; a limit set takes its
+    /// place, and goes with `None`. The blocks are never written, so they
+    /// take no memory of the Mac.
+    #[test]
+    fn memory_past_the_recommended_working_set_is_refused() {
+        let dev = MetalDevice::new(0).unwrap();
+        let recommended = dev.device.recommendedMaxWorkingSetSize() as usize;
+        let block = recommended / 8;
+        let held = |most: usize| {
+            let mut blocks = Vec::new();
+            while blocks.len() < most {
+                match dev.alloc(block) {
+                    Ok(b) => blocks.push(b),
+                    Err(e) => {
+                        assert!(matches!(e, GpuError::Memory(_)), "{e}");
+                        break;
+                    }
+                }
+            }
+            (blocks.len(), dev.reserved_bytes())
+        };
+        let (n, reserved) = held(12);
+        assert!((6..=8).contains(&n) && reserved <= recommended, "{n} blocks, {reserved} bytes of {recommended}");
+        dev.set_memory_limit(Some(2 * recommended));
+        assert_eq!(held(10).0, 10);
+        dev.set_memory_limit(None);
+        assert!(held(12).0 <= 8);
     }
 
     /// A panic with a launch encoded and not yet committed unwinds: the

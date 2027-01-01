@@ -1182,7 +1182,8 @@ takes less memory and more time. `GpuReport::elimination` says which it
 was, and so does a log line with `verbose`.
 `GpuDevice::with_memory_limit` sets how much memory the GPU may hold, to
 leave the rest to other programs; a solve past the limit takes the
-batches too, or fails when they do not fit either. Memory that earlier
+batches too, or fails when they do not fit either. Without one, a GPU on
+Metal holds at most the working set macOS recommends. Memory that earlier
 solves left beyond the limit goes back to the driver; that of a solver or
 session that still exists counts towards it:
 

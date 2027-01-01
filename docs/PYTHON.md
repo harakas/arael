@@ -687,7 +687,7 @@ The GPU fields of `SparseOptions`:
 | `gpu_assembly` | `True` | the GPU also assembles and keeps the LM loop, when the model has a device form | off to have the host assemble, as to check a result against the host's assembly |
 | `gpu_wide` | `GpuWide.DEFAULT` | the wide scalar, which the GPU computes in where the host computes in f64: `F64`, `DF32` (two f32 whose sum is the value, about 48 bits of significand, in f32 arithmetic), or `DEFAULT`: `DF32` on Metal, else `F64` | `DF32` on a GPU whose f64 arithmetic is slow, as on most consumer cards |
 | `gpu_staging` | `GpuStaging.PINNED` | where the GPU assembly writes the model's data before copying it to the GPU: `PINNED` host memory, whose copies run while the host goes on, or `PAGEABLE` ordinary memory | `PAGEABLE` on a platform where copies from pinned memory are slow |
-| `gpu_memory_limit` | 0 | the most bytes of its memory the GPU holds for the solves, 0 for no limit; a Schur solve that would pass it eliminates the variables in batches, in less memory and more time | to leave GPU memory to other programs |
+| `gpu_memory_limit` | 0 | the most bytes of its memory the GPU holds for the solves, 0 for no limit (on Metal the working set macOS recommends); a Schur solve that would pass it eliminates the variables in batches, in less memory and more time | to leave GPU memory to other programs |
 | `mixed_precision` | `False` | an f32 factor, each damped solve refined against the system; on a GPU it also sets the precision of the system the GPU solves ([precision](SOLVERS.md#precision)) | to factor in f32 |
 
 ### Metal
