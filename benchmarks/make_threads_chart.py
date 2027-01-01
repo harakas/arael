@@ -5,8 +5,9 @@
 # Ladybug-372, both on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4090 --
 # each a group of bars per system: one complete iteration at 1, 2, 4 and 8
 # threads, light to dark, and a fifth bar, the GPU with 8 host threads
-# (arael's GPU route; Ceres's CUDA_SPARSE factorization). The number after the darkest bar and after the GPU bar is its
-# speedup over one thread. The Benchmarks text of README.md and src/lib.rs
+# (arael's GPU route; Ceres's CUDA_SPARSE factorization). cuNLS runs on the GPU
+# only and has that bar alone. The number after the darkest bar and after the GPU
+# bar is its speedup over one thread. The Benchmarks text of README.md and src/lib.rs
 # quotes the speedups at 8 threads and on the GPU: update it with the data.
 # Update the data after re-running the benchmarks (the commands are with each
 # panel), then run:
@@ -20,38 +21,43 @@ THREADS = [1, 2, 4, 8]
 # Per panel: (title, [(label, [full_iter_ms at each of THREADS], kind, gpu_ms)])
 # full-iter is one complete iteration: the second iteration of the full
 # solve, timed inside it, the median over the rounds (benchmarks/README.md).
+# An empty list is a system that runs on the GPU only.
 # kind: "arael" the blue ramp, "other" the neutral ramp. gpu_ms: the full
 # iteration on the GPU with 8 host threads, None for a system without one.
 #
 # Every run: ROUNDS=12 BENCH_NO_MEM=1 BENCH_THREADS=n CERES_BUILD=build-cuda,
 # pinned to n cores (the harness default) with idle library threads asleep.
 # The GPU runs add ARAEL_GPU=cuda and --features gpu-cuda at BENCH_THREADS=8,
-# with Ceres's cuda row (benchmarks/README.md, "Ceres with CUDA").
+# with Ceres's cuda row and cuNLS's (benchmarks/README.md, "Ceres with CUDA" and
+# "cuNLS").
 #
-# The data: 2026-12-31, arael 0.11.1-dev (b74d5b35), rustc 1.99.1 with the
+# The data: 2027-01-01, arael 0.11.2-dev (baf8b324), rustc 1.99.1 with the
 # repository's flags, Ceres master bda17cf3 (unreleased) with SuiteSparse
-# 7.6.1, OpenBLAS 0.3.26 and cuDSS 1.0.0, CUDA 12.9; one run of each.
-# full-iter's standard error is at most 0.5% in every cell but two of the
-# bundle adjustment: arael f32 at 8 threads and Ceres at 2 (1.1% each).
+# 7.6.1, OpenBLAS 0.3.26 and cuDSS 1.0.0, cuNLS 0.4.5 (43bb332), CUDA 12.9; one
+# run of each. full-iter's standard error is at most 0.6% in every cell but two
+# of the bundle adjustment: arael f32 at 8 threads (0.9%) and Ceres at 2 (1.6%).
 PANELS = [
     # benchmarks/slam: SLAM_TRAJECTORY=eight SLAM_POSES=1200
     # BENCH_SYSTEMS='arael LM f64$,arael LM f32$,ceres sparse_cholesky$', on the
-    # GPU 'arael LM f64$,arael LM f32$,ceres sparse_cholesky cuda$'.
-    # Ceres is sparse_cholesky, its best validated configuration on this scene.
+    # GPU 'arael LM f64$,arael LM f32$,ceres sparse_cholesky cuda$,cunls f32 schur cuda$'.
+    # Ceres is sparse_cholesky, its best validated configuration on this scene;
+    # cuNLS is schur, its faster one on both problems.
     ("Landmark SLAM -- 1200 poses, 21.6k params", [
-        ("arael (f64)", [264.40, 147.19, 86.93, 59.19], "arael", 17.24),
-        ("arael (f32)", [193.35, 106.56, 60.45, 41.25], "arael", 4.46),
-        ("Ceres (LM)", [956.84, 651.88, 491.02, 407.93], "other", 78.98),
+        ("arael (f64)", [262.31, 147.05, 86.24, 58.91], "arael", 17.26),
+        ("arael (f32)", [193.60, 106.27, 60.59, 41.02], "arael", 4.47),
+        ("Ceres (LM)", [958.53, 651.43, 491.21, 406.73], "other", 78.98),
+        ("cuNLS (f32)", [], "other", 6.90),
     ]),
     # benchmarks/bal: BAL_ONLY=372
     # BENCH_SYSTEMS='arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur$',
-    # on the GPU 'arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur cuda$'.
+    # on the GPU 'arael LM f64 schur$,arael LM f32 schur$,ceres sparse_schur cuda$,cunls f32 schur cuda$'.
     # arael is its Schur route, Ceres sparse_schur; the iterative rows are
     # inexact and have no full iteration to plot.
     ("Bundle adjustment -- Ladybug-372, 146k params", [
-        ("arael (f64)", [171.73, 98.82, 63.31, 44.22], "arael", 8.02),
-        ("arael (f32)", [116.43, 66.61, 40.47, 28.14], "arael", 2.41),
-        ("Ceres (LM)", [254.03, 164.56, 92.08, 60.88], "other", 92.89),
+        ("arael (f64)", [172.10, 99.06, 62.97, 44.07], "arael", 8.00),
+        ("arael (f32)", [116.61, 66.20, 40.77, 27.92], "arael", 2.42),
+        ("Ceres (LM)", [254.76, 158.19, 91.98, 60.91], "other", 92.76),
+        ("cuNLS (f32)", [], "other", 2.86),
     ]),
 ]
 
@@ -70,6 +76,8 @@ FOOT = [
      "rounds; n threads run on n cores."),
     ("Ceres: master bda17cf3 (unreleased). On the GPU it factors with cuDSS "
      "and does the rest on the host."),
+    ("cuNLS: NVIDIA's solver, 0.4.5. It runs on the GPU only, in f32, so it "
+     "has no thread bars."),
     ("Time excludes setup -- assembly, ordering and symbolic factorization -- "
      "which every system pays once, in its first iteration."),
     ("Every bar reaches its problem's common optimum, cross-validated "
@@ -123,7 +131,7 @@ MIN_BAR_W = 2.0     # a bar too short to see is drawn this wide
 
 def group_h(row):
     """Height of a system's group: a bar per thread count, one more for a GPU."""
-    return (len(THREADS) + (row[3] is not None)) * BAR_PITCH
+    return (len(row[1]) + (row[3] is not None)) * BAR_PITCH
 
 
 def plot_h(rows):
@@ -189,7 +197,7 @@ def render_panel(s, c, px, py, title, axis, rows):
             s.append(f'<path d="{bar_path(plot_x, y, w, BAR_H, 3)}" '
                      f'fill="{colour}"/>')
             value = ms(v)
-            if speedup:
+            if speedup and values:
                 value += f", {values[0] / v:.1f}x"
             vy = y + BAR_H / 2 + 3.2
             s.append(f'<text x="{plot_x + w + 6:.1f}" y="{vy:.1f}" '
