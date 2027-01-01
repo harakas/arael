@@ -15,16 +15,17 @@ static void fill(Fit& fit) {
     }
 }
 
-static SolveResult solve(GpuBackend gpu, bool assembly) {
+// `fit` holds the text of an error.
+static SolveResult solve(Fit& fit, GpuBackend gpu, bool assembly, uint64_t memory_limit = 0) {
     LmConfig cfg;
     cfg.max_iters = 50;
     cfg.gather_timing = true;
-    Fit fit;
     fill(fit);
     SparseOptions so;
     so.block_supernodal = BlockSupernodalMode::Always;
     so.gpu = gpu;
     so.gpu_assembly = assembly;
+    so.gpu_memory_limit = memory_limit;
     return fit.solve_sparse(cfg, so);
 }
 
@@ -60,9 +61,10 @@ static void timing(const char* tag, const LmResult& r) {
 }
 
 int main() {
-    SolveResult none = solve(GpuBackend::None, true);
-    SolveResult on = solve(GpuBackend::Cpu, true);
-    SolveResult off = solve(GpuBackend::Cpu, false);
+    Fit fit_none, fit_on, fit_off, fit_limited;
+    SolveResult none = solve(fit_none, GpuBackend::None, true);
+    SolveResult on = solve(fit_on, GpuBackend::Cpu, true);
+    SolveResult off = solve(fit_off, GpuBackend::Cpu, false);
     if (none.is_err() || on.is_err() || off.is_err()) {
         std::fprintf(stderr, "a solve failed: %s\n", on.is_err() ? on.error().message : "");
         return 1;
@@ -73,6 +75,10 @@ int main() {
     timing("on", on.value());
     std::printf("on_report %d\n", std::strstr(on->report(), "  gpu       cpu:0 ") ? 1 : 0);
     show("off", off.value());
+
+    // A memory limit no solve fits in, after solves that left more than that.
+    SolveResult limited = solve(fit_limited, GpuBackend::Cpu, true, 1000);
+    std::printf("limit_refused %d\n", (limited.is_err() && std::strstr(limited.error().message, "the limit set is 0.0 MB")) ? 1 : 0);
 
     // Conjugate gradients on the reduced system, on the device: with
     // items, which the reduction eliminates.

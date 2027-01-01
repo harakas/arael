@@ -33,13 +33,14 @@ def fill(f):
     vn.w = 1.3
 
 
-def solve(gpu, assembly):
+def solve(gpu, assembly, memory_limit=0):
     f = fit.Fit()
     fill(f)
     so = fit.SparseOptions()
     so.block_supernodal = fit.BlockSupernodalMode.ALWAYS
     so.gpu = gpu
     so.gpu_assembly = assembly
+    so.gpu_memory_limit = memory_limit
     cfg = fit.LmConfig()
     cfg.max_iters = 50
     cfg.gather_timing = True
@@ -92,6 +93,13 @@ show("on", r)
 timing("on", r)
 pi("on_report", 1 if "  gpu       cpu:0 " in r.report() else 0)
 show("off", solve(fit.GpuBackend.CPU, False))
+
+# A memory limit no solve fits in, after solves that left more than that.
+try:
+    solve(fit.GpuBackend.CPU, True, memory_limit=1000)
+    pi("limit_refused", 0)
+except fit.AraelError as e:
+    pi("limit_refused", 1 if "the limit set is 0.0 MB" in str(e) else 0)
 
 # Conjugate gradients on the reduced system, on the device.
 f = fit.Fit()

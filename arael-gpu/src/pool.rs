@@ -17,7 +17,8 @@
 //!
 //! When the driver refuses a fresh block, every free block goes back to
 //! it and the block is asked for once more. A limit set on the pool
-//! ([`Pool::set_limit`]) refuses a block as the driver does.
+//! ([`Pool::set_limit`]) refuses a block as the driver does, and while the
+//! pool holds more than the limit no free block is handed out again.
 //!
 //! The pool of pinned host memory ([`Pool::pinned`]) has size classes for
 //! every request and keeps its blocks: pinning a fresh block takes about
@@ -100,15 +101,22 @@ impl<R> Pool<R> {
     /// a fresh one from `make`, which is given the block's size.
     ///
     /// `release` gives blocks back to the driver, after the work queued on
-    /// them has run. It gets the free large blocks when no free block fits
-    /// a large request, and every free block when `make` fails, after
-    /// which `make` is called once more.
+    /// them has run. It gets every free block when the pool holds more than
+    /// its limit, the free large blocks when no free block fits a large
+    /// request, and every free block when `make` fails, after which `make`
+    /// is called once more.
     pub fn alloc(
         &self,
         bytes: usize,
         mut make: impl FnMut(usize) -> Result<R, GpuError>,
         mut release: impl FnMut(Vec<R>) -> Result<(), GpuError>,
     ) -> Result<Taken<R>, GpuError> {
+        if self.reserved_bytes() > self.limit.load(Ordering::Relaxed) {
+            let left = self.take_free();
+            if !left.is_empty() {
+                release(left)?;
+            }
+        }
         if let Some((cap, mem)) = self.take(bytes) {
             self.used(bytes);
             return Ok(Taken { cap, mem, fresh: false });
@@ -151,7 +159,8 @@ impl<R> Pool<R> {
     }
 
     /// The most bytes the pool may hold, in use or free; `None` for no
-    /// limit. What it holds already stays.
+    /// limit. When it holds more, its free blocks go at the next
+    /// [`alloc`](Self::alloc) and the blocks in use stay.
     pub fn set_limit(&self, bytes: Option<usize>) {
         self.limit.store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
     }
@@ -519,8 +528,9 @@ mod tests {
         assert_eq!((driver.refuse.get(), pool.reserved_bytes()), (0, 0));
     }
 
-    /// A limit refuses what would pass it, free blocks given back first, and
-    /// keeps what the pool holds; without one the driver decides.
+    /// A limit refuses what would pass it, free blocks given back first;
+    /// without one the driver decides. Set below what the pool holds, it
+    /// keeps the blocks in use and hands out no free one again.
     #[test]
     fn a_limit_refuses_what_passes_it() {
         let (pool, driver) = (Pool::<usize>::new(), Driver::default());
@@ -533,12 +543,24 @@ mod tests {
         let Err(GpuError::Memory(why)) = driver.alloc(&pool, 1) else { panic!("a block past the limit") };
         assert_eq!(why, "the limit set is 1073.7 MB: no block of 0.0 MB (0.0 MB asked), with 1073.7 MB in use and 1073.7 MB reserved");
         assert_eq!(driver.made.borrow().len(), 3, "the driver was not asked");
-        // below what is held: the blocks stay and serve again
-        pool.set_limit(Some(MIB));
+        // at what is held a free block serves again
         pool.give(t.cap, 512 * MIB, t.mem);
         let t = driver.alloc(&pool, 512 * MIB).unwrap();
         assert!(!t.fresh);
+        // below it the free block goes back, whatever is asked for next, and
+        // the one in use stays
+        pool.give(t.cap, 512 * MIB, t.mem);
+        pool.set_limit(Some(600 * MIB));
+        let small = driver.alloc(&pool, 64 * MIB).unwrap();
+        assert!(small.fresh);
+        assert_eq!((driver.released(), pool.reserved_bytes()), (vec![256 * MIB, 512 * MIB], 576 * MIB));
+        // within the limit again, free blocks serve as before
+        pool.give(small.cap, 64 * MIB, small.mem);
+        let small = driver.alloc(&pool, 64 * MIB).unwrap();
+        assert!(!small.fresh);
+        pool.give(small.cap, 64 * MIB, small.mem);
         pool.set_limit(None);
+        let t = driver.alloc(&pool, 512 * MIB).unwrap();
         assert!(driver.alloc(&pool, 4096 * MIB).unwrap().fresh);
         // the free blocks taken out leave those in use
         pool.give(t.cap, 512 * MIB, t.mem);

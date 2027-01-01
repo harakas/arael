@@ -1182,7 +1182,9 @@ takes less memory and more time. `GpuReport::elimination` says which it
 was, and so does a log line with `verbose`.
 `GpuDevice::with_memory_limit` sets how much memory the GPU may hold, to
 leave the rest to other programs; a solve past the limit takes the
-batches too, or fails when they do not fit either:
+batches too, or fails when they do not fit either. Memory that earlier
+solves left beyond the limit goes back to the driver; that of a solver or
+session that still exists counts towards it:
 
 ```rust,ignore
 .with_gpu(Some(GpuDevice::cuda(0).with_memory_limit(Some(6 << 30))))   // 6 GiB

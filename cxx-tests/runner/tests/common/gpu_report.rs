@@ -57,6 +57,7 @@ fn verify_report(text: &str) -> impl Fn(&str) -> f64 + '_ {
     assert_eq!(g("on_report"), 1.0, "the text report has the gpu block");
     // HostAssembly::Asked, which comes before the model's form is asked
     assert_eq!((g("off_host_assembly"), g("off_why")), (1.0, 0.0), "{text}");
+    assert_eq!(g("limit_refused"), 1.0, "a gpu_memory_limit below what earlier solves left\n{text}");
     // the timed solves' setup parts, within the analysis: the device's
     // plan among them on the device alone
     for (tag, on_device) in [("none", 0.0), ("on", 1.0)] {

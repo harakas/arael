@@ -6940,6 +6940,39 @@ fn a_solve_that_forms_its_couplings_in_batches_reaches_the_same_cost() {
     }
 }
 
+/// A limit below what an earlier solve of the same structure left in the
+/// GPU's memory holds from the next solve on: that memory goes back, and
+/// the solve takes a form that fits. Without the limit the solve after it
+/// is at once again.
+#[test]
+fn a_limit_lowered_between_solves_holds() {
+    use arael::simple_lm::{GpuElimination, LmConfig, SparseFaer};
+    let (cameras, points, observations) = consistent_scene_seen::<f32>(12, 800, |_| 12, 5);
+    let scene = SceneF { cameras, points, observations };
+    let cfg = LmConfig::<f32> { max_iters: 2, ..Default::default() };
+    for gpu in f32_devices() {
+        let solve = |limit: Option<usize>| {
+            let given = gpu.clone().with_memory_limit(limit);
+            let mut solver = SparseFaer::<f32>::from_options(&options(Some(&given), true));
+            let r = scene.clone().solve_with(&mut solver, &cfg).unwrap();
+            (r.end_cost as f64, r.gpu.unwrap())
+        };
+        let (cost, free) = solve(None);
+        assert_eq!(free.elimination, Some(GpuElimination::AtOnce), "{}", label(&gpu));
+        let limit = free.peak_bytes / 2;
+        for round in 0..2 {
+            let (got, tight) = solve(Some(limit));
+            let what = format!("{}, {limit} bytes of {}, solve {round}: {tight:?}", label(&gpu), free.peak_bytes);
+            assert_eq!(tight.elimination, Some(GpuElimination::HessianBatches), "{what}");
+            assert!(tight.reserved_bytes <= limit && tight.peak_bytes <= limit, "{what}");
+            assert!((got - cost).abs() <= 1e-3 * cost, "{what}: {got} against {cost}");
+        }
+        let (got, again) = solve(None);
+        assert_eq!(again.elimination, Some(GpuElimination::AtOnce), "{}", label(&gpu));
+        assert!((got - cost).abs() <= 1e-3 * cost, "{}: {got} against {cost}", label(&gpu));
+    }
+}
+
 /// Solves that form their couplings in batches, at a limit no other form
 /// fits, against the solves without a limit: a session whose data changes
 /// between its solves, with a factor and with conjugate gradients. The

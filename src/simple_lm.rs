@@ -6018,8 +6018,9 @@ impl GpuDevice {
     /// One that does not fit in batches either ends in an error.
     ///
     /// Clones and [`shared`](Self::shared) values hold one memory: the value
-    /// a solve was given sets the limit from that solve on. Memory held
-    /// already stays.
+    /// a solve was given sets the limit from that solve on. What earlier
+    /// solves left beyond it goes back to the driver; the memory of a solver
+    /// that still exists stays, and counts towards the limit.
     ///
     /// ```ignore
     /// // leave the rest of the GPU to others

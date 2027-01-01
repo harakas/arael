@@ -935,7 +935,8 @@ pub trait Device: Send + Sync {
     /// use or free; `None` (the default) leaves it to the driver. An
     /// [`alloc`](Self::alloc) that would pass it is refused as the driver
     /// refuses one: [`GpuError::Memory`] once the free blocks have gone
-    /// back. Blocks already held stay.
+    /// back. When the device holds more already, its free blocks go back at
+    /// the next `alloc` and the blocks in use stay.
     ///
     /// ```ignore
     /// dev.set_memory_limit(Some(4 << 30));
