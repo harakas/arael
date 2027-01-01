@@ -75,9 +75,8 @@ DEVICE u32 slot_at(IndexCol c, u32 k) {
     return c.p[b] + bits_set(c.p[b + 1] & ((2u << (k % 32u)) - 1u));
 }
 
-// The tiles of an entity or cross table in H's values: where a slot's
-// starts (base), its stride with TILE_STORE (sw), and an entity's first
-// live index or a cross block's flip (at).
+// The tiles of an entity table in H's values: where a slot's starts (base),
+// its stride with TILE_STORE (sw), and its entity's first live index (at).
 struct TileCols {
     IndexCol base, sw, at;
 };
@@ -1157,11 +1156,14 @@ DEVICE V cross_fma(V acc, GLOBAL const F* RESTRICT da, GLOBAL const F* RESTRICT 
 }
 
 // Puts the sum of the entry of global parameters (gi, gj) into its cross
-// slot's tile (base, sw and flip: the slot's of tile_x): an aliased
+// slot's tile (base and sw: the slot's of tile_x and tile_x_sw): an aliased
 // slot's into the entity's own tile, its upper triangle, added to; the
-// others as tile_put puts them.
-DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 start_a, u32 start_b, bool alias, u32 gi,
-                      u32 gj, V sum) {
+// others as tile_put puts them, the side of the lower first live index on
+// the tile's rows. The sides are those of the instance the sum starts from:
+// another constraint's, of the same slot, may have them the other way
+// round.
+DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 start_a, u32 start_b, bool alias, u32 gi, u32 gj,
+                      V sum) {
     const u32 stride = sw & ~TILE_STORE;
     if (alias) {
         const u32 lo = (gi < gj ? gi : gj) - start_a, hi = (gi < gj ? gj : gi) - start_a;
@@ -1169,7 +1171,7 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
     } else {
         const u32 ra = gi - start_a;
         const u32 cb = gj - start_b;
-        tile_put(h, flip == 0 ? base + cb * stride + ra : base + ra * stride + cb, sum, (sw & TILE_STORE) != 0);
+        tile_put(h, start_a < start_b ? base + cb * stride + ra : base + ra * stride + cb, sum, (sw & TILE_STORE) != 0);
     }
 }
 
@@ -1181,11 +1183,12 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 // own parameter is fixed skips its entry.
 // Entry (i, j): 2 dA_i dB_j summed over the rows of the slot's instances
 // inst[off[x]..off[x + 1]] (one pair of entities, sa and sb those of the
-// first, per slot), into the cross tile `tile_x` of the slot, between the
-// live parameters of the entities (global indices idx_a, idx_b; first live
-// ones in first_a, first_b). A's derivatives sit at roffa in each row of
-// rstride values, B's at roffb. An instance of the pair the other way round
-// (its A the first's B: two entities of one array, NA = NB) adds dA_j dB_i.
+// first, per slot), into the slot's cross tile (where it starts in tile_x,
+// its stride with TILE_STORE in tile_x_sw), between the live parameters of
+// the entities (global indices idx_a, idx_b; first live ones in first_a,
+// first_b). A's derivatives sit at roffa in each row of rstride values, B's
+// at roffb. An instance of the pair the other way round (its A the first's
+// B: two entities of one array, NA = NB) adds dA_j dB_i.
 // A slot whose two sides are one entity (aliased refs) sums into that
 // entity's own tile, the upper triangle: (i, j) and (j, i) land in one
 // cell, which the thread of i <= j sums, dA_i dB_j + dA_j dB_i (2 dA_i dB_i
@@ -1195,8 +1198,8 @@ DEVICE void cross_put(GLOBAL V* RESTRICT h, u32 base, u32 sw, u32 flip, u32 star
 template <u32 NA, u32 NB, u32 R, u32 C>
 DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst, IndexCol slot_a, IndexCol slot_b,
                          GLOBAL const u32* RESTRICT idx_a, IndexCol first_a, GLOBAL const u32* RESTRICT idx_b,
-                         IndexCol first_b, TileCols tile_x, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
-                         u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
+                         IndexCol first_b, IndexCol tile_x, IndexCol tile_x_sw, GLOBAL const u32* RESTRICT live,
+                         GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + C - 1) / C;
     if (t >= slots * chunks) return;
     const u32 x = t / chunks;
@@ -1225,7 +1228,7 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol in
         if (first + m < nlive && gi != FIXED && gj != FIXED && !(alias && ei[m] > ej[m])) keep |= 1u << m;
     }
     if (keep == 0) return;
-    const u32 base = index_at(tile_x.base, x), sw = index_at(tile_x.sw, x), flip = index_at(tile_x.at, x);
+    const u32 base = index_at(tile_x, x), sw = index_at(tile_x_sw, x);
     // an aliased slot's loop and the others', each with its products fixed
     if (alias) {
         for (u32 q = q0; q < q1; q++) {
@@ -1252,7 +1255,7 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol in
 #pragma unroll
     for (u32 m = 0; m < C; m++) {
         if ((keep >> m & 1u) == 0) continue;
-        cross_put(h, base, sw, flip, start_a, start_b, alias, idx_a[sa * NA + ei[m]], idx_b[sb * NB + ej[m]], acc[m] + acc[m]);
+        cross_put(h, base, sw, start_a, start_b, alias, idx_a[sa * NA + ei[m]], idx_b[sb * NB + ej[m]], acc[m] + acc[m]);
     }
 }
 
@@ -1267,9 +1270,9 @@ DEVICE void reduce_cross(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol in
 template <u32 NA, u32 NB, u32 R>
 DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, IndexCol off, IndexCol inst, IndexCol slot_a,
                               IndexCol slot_b, GLOBAL const u32* RESTRICT idx_a, IndexCol first_a,
-                              GLOBAL const u32* RESTRICT idx_b, IndexCol first_b, TileCols tile_x,
-                              GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb,
-                              u32 slots, u32 nlive, u32 t) {
+                              GLOBAL const u32* RESTRICT idx_b, IndexCol first_b, IndexCol tile_x,
+                              IndexCol tile_x_sw, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h, u32 rstride,
+                              u32 roffa, u32 roffb, u32 slots, u32 nlive, u32 t) {
     const u32 chunks = (nlive + ENTRY_CHUNK - 1) / ENTRY_CHUNK;
     const u32 w = t / WARP;
     const u32 lane = t % WARP;
@@ -1306,7 +1309,7 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, IndexCol off, IndexC
             for (u32 m = 0; m < ENTRY_CHUNK; m++) acc[m] = cross_fma(acc[m], da, db, ei[m], ej[m], alias, reversed);
         }
     }
-    const u32 base = index_at(tile_x.base, x), sw = index_at(tile_x.sw, x), flip = index_at(tile_x.at, x);
+    const u32 base = index_at(tile_x, x), sw = index_at(tile_x_sw, x);
 #pragma unroll
     for (u32 m = 0; m < ENTRY_CHUNK; m++) {
         const V sum = warp_sum(acc[m]);
@@ -1315,7 +1318,7 @@ DEVICE void reduce_cross_warp(GLOBAL const F* RESTRICT rec, IndexCol off, IndexC
         const u32 gj = idx_b[sb * NB + ej[m]];
         if (gi == FIXED || gj == FIXED) continue;
         if (alias && ei[m] > ej[m]) continue;
-        cross_put(h, base, sw, flip, start_a, start_b, alias, gi, gj, sum + sum);
+        cross_put(h, base, sw, start_a, start_b, alias, gi, gj, sum + sum);
     }
 }
 
@@ -1380,16 +1383,17 @@ KERNEL_THREADS_REGS(256) void k_cross_parts(GLOBAL const u8* B, GLOBAL const F* 
 KERNEL_THREADS(256) void k_cross_finish(GLOBAL const u8* B, GLOBAL const V* RESTRICT partial, u64 off_word,
                                         u64 inst_word, u64 slot_a_word, u64 slot_b_word,
                                         GLOBAL const u32* RESTRICT idx_a, u64 first_a_word,
-                                        GLOBAL const u32* RESTRICT idx_b, u64 first_b_word, u64 tile_x_base,
-                                        u64 tile_x_sw, u64 tile_x_at, GLOBAL const u32* RESTRICT live,
-                                        GLOBAL V* RESTRICT h, u32 na, u32 nb, u32 slots, u32 nlive, u32 parts) {
+                                        GLOBAL const u32* RESTRICT idx_b, u64 first_b_word, u64 tile_x_word,
+                                        u64 tile_x_sw_word, GLOBAL const u32* RESTRICT live, GLOBAL V* RESTRICT h,
+                                        u32 na, u32 nb, u32 slots, u32 nlive, u32 parts) {
     const IndexCol off = index_col(B, off_word);
     const IndexCol inst = index_col(B, inst_word);
     const IndexCol slot_a = index_col(B, slot_a_word);
     const IndexCol slot_b = index_col(B, slot_b_word);
     const IndexCol first_a = index_col(B, first_a_word);
     const IndexCol first_b = index_col(B, first_b_word);
-    const TileCols tile_x = tile_cols(B, tile_x_base, tile_x_sw, tile_x_at);
+    const IndexCol tile_x = index_col(B, tile_x_word);
+    const IndexCol tile_x_sw = index_col(B, tile_x_sw_word);
     const u32 w = global_x() / WARP, lane = global_x() % WARP;
     if (w >= slots * nlive) return;
     const u32 x = w / nlive;
@@ -1406,8 +1410,7 @@ KERNEL_THREADS(256) void k_cross_finish(GLOBAL const u8* B, GLOBAL const V* REST
     const u32 ei = entry & 0xffffu, ej = entry >> 16;
     const u32 gi = idx_a[sa * na + ei], gj = idx_b[sb * nb + ej];
     if (gi == FIXED || gj == FIXED || (alias && ei > ej)) return;
-    cross_put(h, index_at(tile_x.base, x), index_at(tile_x.sw, x), index_at(tile_x.at, x), start_a, start_b, alias, gi, gj,
-              sum + sum);
+    cross_put(h, index_at(tile_x, x), index_at(tile_x_sw, x), start_a, start_b, alias, gi, gj, sum + sum);
 }
 
 // The layout table: the byte offset of each of a model's ARAEL_COLS columns
@@ -1424,6 +1427,6 @@ struct ArgLayout {
 // this way.
 #define COL(base, T, k) ((GLOBAL const T*)((base) + L.w[ARAEL_COL_##k]))
 #define COL_MUT(base, T, k) ((GLOBAL T*)((base) + L.w[ARAEL_COL_##k]))
-// An index column (IndexCol) and a table's tiles (TileCols).
+// An index column (IndexCol) and an entity table's tiles (TileCols).
 #define COL_INDEX(base, k) index_col(base, L.w[ARAEL_COL_##k])
 #define COL_TILES(base, k) tile_cols(base, L.w[ARAEL_COL_##k], L.w[ARAEL_COL_##k##_SW], L.w[ARAEL_COL_##k##_AT])

@@ -1299,12 +1299,15 @@ fn word_names(k: &DeviceConstraint) -> impl Iterator<Item = String> {
     (0..k.sides.len()).map(|i| format!("S{i}"))
 }
 
-/// Words of a tile's record: its base in H's values, its stride (with
-/// [`TILE_STORE`]), and an entity's start or a cross block's flip
-/// ([`tiles`]).
-const TILE_WORDS: usize = TILE_COLUMNS.len();
-/// The image's column of each of them, after the table's name.
+/// The image's columns of an entity's tile, after the table's name: its
+/// base in H's values, its stride (with [`TILE_STORE`]) and the entity's
+/// first live index ([`tiles`]).
 const TILE_COLUMNS: [&str; 3] = ["TILE", "TILE_SW", "TILE_AT"];
+/// Those of a cross tile: its base and its stride.
+const CROSS_COLUMNS: [&str; 2] = ["TILE", "TILE_SW"];
+/// The words of their records on the host, one a column.
+const TILE_WORDS: usize = TILE_COLUMNS.len();
+const CROSS_WORDS: usize = CROSS_COLUMNS.len();
 
 /// A column's kind: its name without the table it is of and the numbers
 /// (`XINST` of `C0_XINST2`, `TILE_SW` of `E1_TILE_SW`).
@@ -1346,7 +1349,7 @@ fn columns(
         v.push(col(format!("R{r}_AT"), 4, slots[rf.entity]));
     }
     for (x, &s) in cross_slots.iter().enumerate() {
-        v.extend(TILE_COLUMNS.map(|t| col(format!("X{x}_{t}"), 4, s)));
+        v.extend(CROSS_COLUMNS.map(|t| col(format!("X{x}_{t}"), 4, s)));
     }
     for (c, k) in shape.constraints.iter().enumerate() {
         let n = counts[c];
@@ -2093,13 +2096,13 @@ fn all_tile_owners(t: &Tiles, nblocks: usize, par: (usize, usize)) -> Vec<Vec<u3
     let subtiles = t.whole.contains(&false);
     t.cross_block.iter().zip(&t.cross).map(|(blocks, records)| {
         let mut owners = tile_owners(blocks, &mut first, par);
-        if subtiles && records.chunks_exact(TILE_WORDS).zip(&owners)
-            .any(|(tile, &slot)| tile[0] != records[slot as usize * TILE_WORDS])
+        if subtiles && records.chunks_exact(CROSS_WORDS).zip(&owners)
+            .any(|(tile, &slot)| tile[0] != records[slot as usize * CROSS_WORDS])
         {
             // Distinct rectangles of one block can now belong to this
             // array. Equal bases identify exactly the same rectangle.
             let mut keys = Vec::with_capacity(owners.len());
-            for (i, tile) in records.chunks_exact(TILE_WORDS).enumerate() {
+            for (i, tile) in records.chunks_exact(CROSS_WORDS).enumerate() {
                 owners[i] = i as u32;
                 if tile[1] != 0 {
                     keys.push(((tile[0] as u64) << 32) | i as u64);
@@ -2567,20 +2570,18 @@ const TILE_BATCH: usize = 32;
 /// tiles, far apart in a large H, overlap.
 struct CrossTiles {
     n: usize,
-    /// Per tile the slot its record is written to, the keys of its row
-    /// side (the lower-numbered span) and its column side, and whether the
-    /// two swap.
+    /// Per tile the slot its record is written to and the keys of its row
+    /// side (the lower-numbered span) and its column side.
     at: [u32; TILE_BATCH],
     row: [Key; TILE_BATCH],
     col: [Key; TILE_BATCH],
-    flip: [bool; TILE_BATCH],
     /// The long column of the last search ([`Columns::window`]).
     last: usize,
 }
 
 impl CrossTiles {
     fn new() -> Self {
-        CrossTiles { n: 0, at: [0; TILE_BATCH], row: [[0; 2]; TILE_BATCH], col: [[0; 2]; TILE_BATCH], flip: [false; TILE_BATCH], last: 0 }
+        CrossTiles { n: 0, at: [0; TILE_BATCH], row: [[0; 2]; TILE_BATCH], col: [[0; 2]; TILE_BATCH], last: 0 }
     }
 
     /// Queue the tile of slot `at` between the pair's sides of keys `x`
@@ -2592,8 +2593,8 @@ impl CrossTiles {
         }
         let k = self.n;
         self.at[k] = at as u32;
-        self.flip[k] = (y[0], y[1] >> KEY_SHIFT) < (x[0], x[1] >> KEY_SHIFT);
-        (self.row[k], self.col[k]) = if self.flip[k] { (y, x) } else { (x, y) };
+        let lower = (y[0], y[1] >> KEY_SHIFT) < (x[0], x[1] >> KEY_SHIFT);
+        (self.row[k], self.col[k]) = if lower { (y, x) } else { (x, y) };
         self.n += 1;
         self.n == TILE_BATCH
     }
@@ -2620,7 +2621,7 @@ impl CrossTiles {
             let (bl, at) = (base[k], self.at[k] as usize);
             let (r, c) = (self.row[k][1], self.col[k][1]);
             let pos = sym.val_range(bl).start + (c >> KEY_SHIFT) as usize * (r & low) as usize + (r >> KEY_SHIFT) as usize;
-            rec[TILE_WORDS * at..TILE_WORDS * (at + 1)].copy_from_slice(&[device_word(pos), r & low, self.flip[k] as u32]);
+            rec[CROSS_WORDS * at..CROSS_WORDS * (at + 1)].copy_from_slice(&[device_word(pos), r & low]);
             blk[at] = bl as u32;
         }
     }
@@ -2629,9 +2630,9 @@ impl CrossTiles {
 /// The tiles of the structure `st` in the pattern `r` resolves, on up to
 /// `threads` threads of at least `min`'s work each ([`TilesMin`]): per
 /// entity table `(base, stride, start)` per slot,
-/// per cross array `(base, stride, flip)` per slot its instances name,
-/// `flip` 1 when the second side's span is the lower-numbered one and lies
-/// on the tile's rows. Zeros where a side is fixed throughout.
+/// per cross array `(base, stride)` per slot its instances name, the
+/// lower-numbered side's span on the tile's rows. Zeros where a side is
+/// fixed throughout.
 fn tiles(
     shape: &DeviceShape,
     st: &DeviceStructure,
@@ -2684,7 +2685,7 @@ fn tiles(
         entity.push(parts.iter().map(|p| &p.0[..]).collect::<Vec<_>>().concat());
         ekey.push(parts.iter().map(|p| &p.1[..]).collect::<Vec<_>>().concat());
     }
-    let mut cross: Vec<Vec<u32>> = cross_slots.iter().map(|&n| vec![0u32; 3 * n]).collect();
+    let mut cross: Vec<Vec<u32>> = cross_slots.iter().map(|&n| vec![0u32; CROSS_WORDS * n]).collect();
     let mut cross_block: Vec<Vec<u32>> = cross_slots.iter().map(|&n| filled(n, NO_BLOCK, (threads, min.cheap))).collect();
     let cols = Columns::new(sym);
     let mut done: Vec<Vec<bool>> = cross_slots.iter().map(|&n| vec![false; n]).collect();
@@ -2729,7 +2730,7 @@ fn tiles(
                 // preceding row names
                 let mut slot_cuts: Vec<usize> = row_cuts[..parts].iter().map(|&r0| if r0 == 0 { 0 } else { slot(r0 - 1) + 1 }).collect();
                 slot_cuts.push(ns);
-                let rec_cuts: Vec<usize> = slot_cuts.iter().map(|&s| 3 * s).collect();
+                let rec_cuts: Vec<usize> = slot_cuts.iter().map(|&s| CROSS_WORDS * s).collect();
                 type Task<'t> = (core::ops::Range<usize>, usize, &'t mut [u32], &'t mut [u32], &'t mut [bool]);
                 let mut tasks: Vec<Task<'_>> = arael_faer::cut_slices(&mut cross[x], &rec_cuts)
                     .into_iter()
@@ -2780,7 +2781,7 @@ fn tiles(
                 let parts = threads.min(ns / min.cross.max(1)).max(1);
                 let step = ns.div_ceil(parts).max(1);
                 let mut tasks: Vec<(usize, &mut [u32], &mut [u32], &mut [bool])> = cross[x]
-                    .chunks_mut(3 * step)
+                    .chunks_mut(CROSS_WORDS * step)
                     .zip(cross_block[x].chunks_mut(step))
                     .zip(done[x].chunks_mut(step))
                     .enumerate()
@@ -2813,7 +2814,8 @@ fn tiles(
 }
 
 /// The tiles of a structure in H ([`tiles`]): per entity table and per
-/// cross array the slots' records ([`TILE_WORDS`] each), and per entity
+/// cross array the slots' records ([`TILE_WORDS`] and [`CROSS_WORDS`] words
+/// each), and per entity
 /// table whether each of its tiles is all of its block of H: then a cross
 /// tile between two such tables is all of its block too, H's rows and
 /// columns being cut alike.
@@ -2941,7 +2943,7 @@ fn stores(shape: &DeviceShape, starts: &[Starts<'_>], t: &mut Tiles, nblocks: us
             continue;
         }
         let (whole, ptr) = (t.whole[ea] && t.whole[eb], starts[*c].pairs[*p]);
-        for (s, rec) in t.cross[x].chunks_exact_mut(TILE_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
+        for (s, rec) in t.cross[x].chunks_exact_mut(CROSS_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
             rec[1] |= TILE_STORE;
             covered += (whole && has(ptr, s)) as usize;
         }
@@ -3033,32 +3035,38 @@ fn write_structure(
     // Each range of records has one writer for all its slot columns.
     enum Fill<'a> {
         Copy(&'a [u8]),
-        /// One word of every tile record.
-        Tiles(&'a [u32], usize),
+        /// One word of every tile record, of so many words.
+        Tiles(&'a [u32], usize, usize),
         Slots(usize),
     }
     enum Work<'a> {
         Copy(&'a mut [u8], &'a [u8]),
-        Tiles(&'a mut [[u8; 4]], &'a [u32], usize),
+        Tiles(&'a mut [[u8; 4]], &'a [u32], usize, usize),
         Slots { rows: &'a [u32], width: usize, columns: Vec<&'a mut [[u8; 4]]> },
     }
     let mut tasks = Vec::new();
     type Jobs<'a> = Vec<(usize, usize, Fill<'a>)>;
-    fn tile_jobs<'a>(offset: &HashMap<String, usize>, table: String, records: &'a [u32], jobs: &mut Jobs<'a>) {
-        for (w, name) in TILE_COLUMNS.iter().enumerate() {
-            jobs.push((offset[&format!("{table}_{name}")], records.len() / TILE_WORDS * 4, Fill::Tiles(records, w)));
+    fn tile_jobs<'a>(offset: &HashMap<String, usize>, table: String, columns: &[&str], records: &'a [u32], jobs: &mut Jobs<'a>) {
+        let width = columns.len();
+        for (w, name) in columns.iter().enumerate() {
+            jobs.push((offset[&format!("{table}_{name}")], records.len() / width * 4, Fill::Tiles(records, w, width)));
+        }
+    }
+    fn pack_word<const N: usize>(dst: &mut [[u8; 4]], records: &[u32], w: usize) {
+        for (d, r) in dst.iter_mut().zip(records.as_chunks::<N>().0) {
+            *d = r[w].to_le_bytes();
         }
     }
     let mut jobs: Jobs<'_> = Vec::new();
     for (e, (idx, tile)) in st.idx.iter().zip(&t.entity).enumerate() {
         jobs.push((offset[&format!("E{e}_IDX")], idx.len() * 4, Fill::Copy(cast_slice(idx))));
-        tile_jobs(offset, format!("E{e}"), tile, &mut jobs);
+        tile_jobs(offset, format!("E{e}"), &TILE_COLUMNS, tile, &mut jobs);
     }
     for (r, at) in ats.iter().enumerate() {
         jobs.push((offset[&format!("R{r}_AT")], at.len() * 4, Fill::Copy(cast_slice(at))));
     }
     for (x, tile) in t.cross.iter().enumerate() {
-        tile_jobs(offset, format!("X{x}"), tile, &mut jobs);
+        tile_jobs(offset, format!("X{x}"), &CROSS_COLUMNS, tile, &mut jobs);
     }
     for (c, k) in shape.constraints.iter().enumerate() {
         let (w, rows) = (k.words(), &st.rows[c]);
@@ -3100,10 +3108,10 @@ fn write_structure(
                 const CHUNK: usize = 1024 * 1024;
                 tasks.extend(dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)).map(|(d, s)| Work::Copy(d, s)));
             }
-            Fill::Tiles(records, w) => {
+            Fill::Tiles(records, w, width) => {
                 const TILES: usize = 128 * 1024;
-                let tiles = dst.as_chunks_mut::<4>().0.chunks_mut(TILES).zip(records.chunks(TILES * TILE_WORDS));
-                tasks.extend(tiles.map(|(d, r)| Work::Tiles(d, r, w)));
+                let tiles = dst.as_chunks_mut::<4>().0.chunks_mut(TILES).zip(records.chunks(TILES * width));
+                tasks.extend(tiles.map(|(d, r)| Work::Tiles(d, r, w, width)));
             }
             Fill::Slots(id) => {
                 let Work::Slots { columns, .. } = &mut tasks[id] else { unreachable!() };
@@ -3116,16 +3124,13 @@ fn write_structure(
     }
     let weight = |t: &Work<'_>| match t {
         Work::Copy(_, bytes) => bytes.len(),
-        Work::Tiles(_, records, _) => std::mem::size_of_val(*records),
+        Work::Tiles(_, records, ..) => std::mem::size_of_val(*records),
         Work::Slots { rows, .. } => std::mem::size_of_val(*rows),
     };
     pack_columns(tasks, threads, weight, |_, task| match task {
         Work::Copy(dst, src) => dst.copy_from_slice(src),
-        Work::Tiles(dst, records, w) => {
-            for (d, r) in dst.iter_mut().zip(records.as_chunks::<TILE_WORDS>().0) {
-                *d = r[*w].to_le_bytes();
-            }
-        }
+        Work::Tiles(dst, records, w, TILE_WORDS) => pack_word::<TILE_WORDS>(dst, records, *w),
+        Work::Tiles(dst, records, w, _) => pack_word::<CROSS_WORDS>(dst, records, *w),
         Work::Slots { rows, width, columns } => pack_slots(rows, *width, columns),
     });
     ref_index
@@ -3460,7 +3465,6 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 (b'R', "VALW") => (w, "W", "per entity: the referenced field's composed values in the wide scalar"),
                 (b'R', "DER") => (number(&c.name).map_or(f, |r| self.shape.references[r].derivative_scalar(self.route).ty()), "", "per entity: the composed values' derivatives by the step"),
                 (b'X', "TILE") => ("u32", "", "per cross block: where its tile starts in H's values"),
-                (b'X', "TILE_AT") => ("u32", "", "per cross block: its flip, 1 when the second side's span lies on the tile's rows"),
                 (b'C', "S") => ("u32", "", "per instance: this side's entity slot"),
                 (b'C', "OFF") => ("u32", "", "per entity slot of this side: where its instances start in INST"),
                 (b'C', "INST") => ("u32", "", "the instances grouped by this side's entity"),
@@ -3698,10 +3702,10 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                         let (slot_a, slot_b) = (self.word(&format!("C{c}_S{i}")), self.word(&format!("C{c}_S{j}")));
                         let (idx_a, first_a) = (self.col(&format!("E{ea}_IDX")), self.word(&format!("E{ea}_TILE_AT")));
                         let (idx_b, first_b) = (self.col(&format!("E{eb}_IDX")), self.word(&format!("E{eb}_TILE_AT")));
-                        let [tile, tile_sw, tile_at] = TILE_COLUMNS.map(|t| self.word(&format!("X{x}_{t}")));
+                        let [tile, tile_sw] = CROSS_COLUMNS.map(|t| self.word(&format!("X{x}_{t}")));
                         let entries = self.col(&format!("C{c}_XLIVE{p}"));
                         let first = [b, rec, off, inst, slot_a, slot_b, first_a, first_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
-                        let last = [b, scratch, off, inst, slot_a, slot_b, idx_a, first_a, idx_b, first_b, tile, tile_sw, tile_at, entries, h, na, nb, slots, nlive, stripes];
+                        let last = [b, scratch, off, inst, slot_a, slot_b, idx_a, first_a, idx_b, first_b, tile, tile_sw, entries, h, na, nb, slots, nlive, stripes];
                         self.run(&split.0, warps() * parts * WARP, &first)?;
                         self.run(&split.1, sx * live * WARP, &last)?;
                     }
@@ -4486,7 +4490,7 @@ mod tests {
             // Slots 0 and 1 address disjoint rectangles in block 4.
             // Reversed references to the same rectangle still share it.
             cross_block: vec![vec![4, 4, NO_BLOCK, 4, 4, 2]],
-            cross: vec![[[10, 8, 0], [16, 8, 1], [0, 0, 0], [16, 8, 0], [10, 8, 1], [0, 3, 0]].concat()],
+            cross: vec![[[10, 8], [16, 8], [0, 0], [16, 8], [10, 8], [0, 3]].concat()],
         };
         for par in [(1, usize::MAX), (4, 1)] {
             assert_eq!(all_tile_owners(&t, 5, par), [vec![0, 1, 2, 1, 0, 5]]);
@@ -4644,14 +4648,14 @@ mod tests {
         assert_eq!(tiles(&shape, &st, &[s0, s1], &[nrows, nrows], &r, (4, 1)), one);
         let mut resolve = r.clone();
         for (k, &(p, c)) in obs.iter().enumerate() {
-            for (x, flip) in [(0, 0u32), (1, 1)] {
-                let rec = &one.cross[x][3 * k..3 * k + 3];
+            for x in 0..2 {
+                let rec = &one.cross[x][2 * k..2 * k + 2];
                 if (5..8).contains(&p) {
-                    assert_eq!((rec, one.cross_block[x][k]), (&[0u32, 0, 0][..], NO_BLOCK), "slot {k}: a point fixed throughout");
+                    assert_eq!((rec, one.cross_block[x][k]), (&[0u32, 0][..], NO_BLOCK), "slot {k}: a point fixed throughout");
                     continue;
                 }
                 let (base, stride, bl) = resolve.resolve_tile_block(p as usize, s0 + c as usize);
-                assert_eq!((rec, one.cross_block[x][k]), (&[base as u32, stride as u32, flip][..], bl as u32), "slot {k} of array {x}");
+                assert_eq!((rec, one.cross_block[x][k]), (&[base as u32, stride as u32][..], bl as u32), "slot {k} of array {x}");
             }
         }
     }
@@ -4692,9 +4696,8 @@ mod tests {
         for (k, &(a, b)) in pairs.iter().enumerate() {
             let (ra, rb) = (a_idx[2 * a as usize] as usize, b_idx[b as usize] as usize);
             let (base, stride, bl) = resolve.resolve_tile_block(ra.min(rb), ra.max(rb));
-            // the second side lower: on the tile's rows
-            for (x, flip) in [(0, rb < ra), (1, ra < rb)] {
-                assert_eq!((&t.cross[x][3 * k..3 * k + 3], t.cross_block[x][k]), (&[base as u32, stride as u32, flip as u32][..], bl as u32), "pair {a} {b}, array {x}");
+            for x in 0..2 {
+                assert_eq!((&t.cross[x][2 * k..2 * k + 2], t.cross_block[x][k]), (&[base as u32, stride as u32][..], bl as u32), "pair {a} {b}, array {x}");
             }
         }
     }
@@ -5088,13 +5091,13 @@ mod tests {
             let mut resolve = r.clone();
             for k in 0..nrows {
                 let (a, b) = (cols[0][k] as usize, cols[1][k] as usize);
-                let rec = &t.cross[0][3 * k..3 * k + 3];
+                let rec = &t.cross[0][2 * k..2 * k + 2];
                 if a == 7 || b == 11 {
-                    assert_eq!((rec, t.cross_block[0][k]), (&[0u32, 0, 0][..], NO_BLOCK), "slot {k}: a side fixed throughout");
+                    assert_eq!((rec, t.cross_block[0][k]), (&[0u32, 0][..], NO_BLOCK), "slot {k}: a side fixed throughout");
                     continue;
                 }
                 let (base, stride, bl) = resolve.resolve_tile_block(3 * a, 3 * s0 + 2 * b);
-                assert_eq!((rec, t.cross_block[0][k]), (&[base as u32, stride as u32, 0][..], bl as u32), "slot {k}");
+                assert_eq!((rec, t.cross_block[0][k]), (&[base as u32, stride as u32][..], bl as u32), "slot {k}");
             }
         };
         agrees(&one, &r);
@@ -5132,7 +5135,7 @@ mod tests {
         let st_runs = DeviceStructure { idx: st.idx.clone(), rows: vec![run_rows(&mut (0..nrows)), st.rows[1].clone()], keep: st.keep.clone(), ..Default::default() };
         let st_runs_rev = DeviceStructure { idx: st.idx.clone(), rows: vec![run_rows(&mut (0..nrows).rev()), st.rows[1].clone()], keep: st.keep.clone(), ..Default::default() };
         let runs = tiles(&shape, &st_runs, &[s0, s1], &[nrows / 3], &r, (1, usize::MAX));
-        assert_eq!(runs.cross[0][..], one.cross[0][..nrows], "slot k of the runs is slot k of the rows");
+        assert_eq!(runs.cross[0][..], one.cross[0][..CROSS_WORDS * (nrows / 3)], "slot k of the runs is slot k of the rows");
         assert_eq!(tiles(&shape, &st_runs, &[s0, s1], &[nrows / 3], &r, (7, 1)), runs);
         for par in [(1, usize::MAX), (7, 1)] {
             assert_eq!(tiles(&shape, &st_runs_rev, &[s0, s1], &[nrows / 3], &r, par), runs, "{par:?}");
@@ -5149,9 +5152,9 @@ mod tests {
         for (t, b) in one.cross.iter().zip(&one.cross_block) {
             for (s, &blk) in b.iter().enumerate() {
                 if blk == NO_BLOCK {
-                    assert_eq!(t[3 * s + 1], 0, "slot {s} has no tile");
+                    assert_eq!(t[2 * s + 1], 0, "slot {s} has no tile");
                 } else {
-                    assert!(pattern.val_range(blk as usize).contains(&(t[3 * s] as usize)), "slot {s}: its tile in its block");
+                    assert!(pattern.val_range(blk as usize).contains(&(t[2 * s] as usize)), "slot {s}: its tile in its block");
                 }
             }
         }
@@ -5545,8 +5548,8 @@ mod tests {
             let image: &mut [u8] = arael_gpu::bytemuck::cast_slice_mut(&mut words);
             groups(image, &layout, &shape, &st, &owners, (1, usize::MAX, usize::MAX));
             let zero = stores(&shape, &Starts::of(image, &layout, &shape), &mut t, pattern.nblocks());
-            let stored = |recs: &[u32]| recs.chunks(3).map(|r| r[1] & TILE_STORE != 0).collect::<Vec<bool>>();
-            (stored(&t.entity[0]), stored(&t.entity[1]), stored(&t.cross[0]), zero)
+            let stored = |recs: &[u32], words: usize| recs.chunks(words).map(|r| r[1] & TILE_STORE != 0).collect::<Vec<bool>>();
+            (stored(&t.entity[0], TILE_WORDS), stored(&t.entity[1], TILE_WORDS), stored(&t.cross[0], CROSS_WORDS), zero)
         };
         let all = |v: &[bool], want: bool| v.iter().all(|&b| b == want);
         let (e0, e1, x0, zero) = case(false, false, false, false);

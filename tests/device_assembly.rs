@@ -2056,8 +2056,8 @@ fn index_columns_follow_the_order_of_the_observations() {
         (0..n).for_each(|k| o[k] = from[k * 1009 % n].clone());
     });
     assert_eq!((by_point.steps, by_camera.steps, shuffled.steps), (1, 1, 0));
-    // the strides of the tiles are alike in any order
-    assert!(shuffled.lines >= 3, "{shuffled:?}");
+    // the points' strides and first parameters follow a rule in any order
+    assert!(shuffled.lines >= 2, "{shuffled:?}");
     assert!(by_point.lines > shuffled.lines && by_camera.lines > shuffled.lines, "{by_point:?}, {by_camera:?}, {shuffled:?}");
     assert!(one_camera.lines > by_point.lines, "{one_camera:?}, {by_point:?}");
 }
@@ -3302,6 +3302,56 @@ fn f32_guards_on_every_form_keep_on_the_device_what_they_keep_on_the_cpu() {
     assert_eq!(headed, guarded_graph(40, 3, true).poses.iter().filter(|p| p.th.value > 3.063).count());
     checks_f32(&mut guarded_graph_f32(40, 3, false), 1e-5, 1e-4, "f32 guards, the prior off");
     f32_twin_assembles_and_solves(|| guarded_graph(40, 3, true), || guarded_graph_f32(40, 3, true), whole_options, "f32 guards");
+}
+
+/// An edge with two constraints on one cross block, the second with a guard
+/// of its own, each row of other parameters of the two poses.
+#[arael::model]
+#[arael(constraint(hb, { [(b.pos.x - a.pos.x) * 0.5 + a.th * 0.3 - edgetwo.d, b.pos.y * 0.7 - a.th] }))]
+#[arael(constraint(hb, guard = self.on, { [a.pos.x * 0.4 + b.th * 0.9 - edgetwo.d, a.pos.y * b.pos.x * 0.1 - b.th * 0.2] }))]
+#[derive(Clone)]
+pub struct EdgeTwo<T: Float> {
+    #[arael(ref = root.poses)]
+    pub a: Ref<Pose2D<T>>,
+    #[arael(ref = root.poses)]
+    pub b: Ref<Pose2D<T>>,
+    pub d: T,
+    pub on: bool,
+    pub hb: CrossBlock<Pose2D<T>, Pose2D<T>, T>,
+}
+
+#[arael::model]
+#[arael(root)]
+#[derive(Clone)]
+pub struct GraphTwo {
+    pub poses: refs::Vec<Pose2D<f64>>,
+    pub edges: std::vec::Vec<EdgeTwo<f64>>,
+}
+
+/// Edges both ways between the same two poses share their cross tile. A
+/// constraint whose guard drops the first of them starts at one the other
+/// way round, and its sums go to the same entries.
+#[test]
+fn edges_both_ways_assemble_when_a_guard_drops_the_first() {
+    use arael::__gpu::Wide;
+    if !checks_f64("edges both ways") {
+        return;
+    }
+    let (poses, _, _) = pose_graph::<f64>(6, 3);
+    for on in [[true, true, true], [false, true, true], [true, false, true], [false, false, true]] {
+        let mut edges = std::vec::Vec::new();
+        for (a, b) in [(0, 1), (1, 2), (4, 3), (2, 5)] {
+            for (k, (a, b)) in [(a, b), (b, a), (a, b)].into_iter().enumerate() {
+                edges.push(EdgeTwo { a: poses.ref_at(a), b: poses.ref_at(b), d: 0.1 * k as f64, on: on[k], hb: CrossBlock::new() });
+            }
+        }
+        let mut s = GraphTwo { poses: poses.clone(), edges };
+        let mut x = Vec::new();
+        s.serialize(&mut x);
+        let x1 = perturbed(&x);
+        let chk = arael::__gpu::device_check(&mut s, &x, &x1, &device(), Wide::F64);
+        assert!(chk.grad_err < 1e-12 && chk.hess_err < 1e-12, "{on:?}: {chk:?}");
+    }
 }
 
 /// The 2D pose graph with a robust loss on every form: a Cauchy heading

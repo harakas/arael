@@ -149,10 +149,10 @@ fn striped_sums_preserve_empty_slots_fixed_entries_and_other_writers() {
 
 const CROSS_REFERENCE: &str = r#"
 KERNEL_THREADS(256) void k_cross_reference(GLOBAL const u8* B, GLOBAL const F* rec, u64 off, u64 inst, u64 sa, u64 sb,
-                                          GLOBAL const u32* idx, u64 first, u64 tile, u64 tile_sw, u64 tile_at,
+                                          GLOBAL const u32* idx, u64 first, u64 tile, u64 tile_sw,
                                           GLOBAL const u32* live, GLOBAL V* h, u32 slots, u32 nlive) {
     reduce_cross_warp<3, 3, 2>(rec, index_col(B, off), index_col(B, inst), index_col(B, sa), index_col(B, sb), idx,
-                               index_col(B, first), idx, index_col(B, first), tile_cols(B, tile, tile_sw, tile_at), live,
+                               index_col(B, first), idx, index_col(B, first), index_col(B, tile), index_col(B, tile_sw), live,
                                h, 7, 1, 4, slots, nlive, global_x());
 }
 "#;
@@ -171,7 +171,7 @@ fn striped_cross_sums_preserve_reversed_aliased_empty_and_fixed_slots() {
     // middle parameter fixed. Cross slot 0 joins entities 0 and 1, half its
     // instances the other way round, and stores its tile; slot 1 is empty;
     // slot 2 joins entity 2 to itself, into that entity's tile; slot 3
-    // joins entities 3 and 0 in one instance, transposed (flip), and adds
+    // joins entities 3 and 0 in one instance, transposed, and adds
     // to its tile.
     let (many, aliased) = (4099u32, 200u32);
     let n = many + aliased + 1;
@@ -187,9 +187,9 @@ fn striped_cross_sums_preserve_reversed_aliased_empty_and_fixed_slots() {
     let idx = words(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, FIXED, 10]);
     // of the entities' tiles only the first live parameter is read here
     let first = [0, 3, 6, 9];
-    let tile_x = [0, 3 | TILE_STORE, 0, 27, 3, 0, 9, 3, 0, 18, 3, 1];
-    let (block, [off, inst, sa, sb, first, base, sw, flip]) =
-        columns([&[0, many, many, many + aliased, n], &inst, &sa, &sb, &first, &word(&tile_x, 0), &word(&tile_x, 1), &word(&tile_x, 2)]);
+    let (base, sw) = ([0, 27, 9, 18], [3 | TILE_STORE, 3, 3, 3]);
+    let (block, [off, inst, sa, sb, first, base, sw]) =
+        columns([&[0, many, many, many + aliased, n], &inst, &sa, &sb, &first, &base, &sw]);
     let block = words(&block);
     let live: Vec<u32> = (0..3).flat_map(|i| (0..3).map(move |j| i | j << 16)).collect();
     let live = words(&live);
@@ -213,16 +213,16 @@ fn striped_cross_sums_preserve_reversed_aliased_empty_and_fixed_slots() {
                 use Arg::{Bits, Block, U32};
                 let (c, r, o, i, a, b) = (Block(&block, 0), Block(&rec, 0), Bits(off), Bits(inst), Bits(sa), Bits(sb));
                 let (x, f, l, p, hh) = (Block(&idx, 0), Bits(first), Block(&live, 0), Block(&scratch, 0), Block(&h, 0));
-                let (tx, ts, tf) = (Bits(base), Bits(sw), Bits(flip));
+                let (tx, ts) = (Bits(base), Bits(sw));
                 let warps = slots * count.div_ceil(ENTRY_CHUNK);
                 for _ in 0..2 {
                     if split {
                         let first = [c, r, o, i, a, b, f, f, l, p, U32(3), U32(3), U32(2), U32(7), U32(1), U32(4), U32(slots), U32(count), U32(parts)];
-                        let last = [c, p, o, i, a, b, x, f, x, f, tx, ts, tf, l, hh, U32(3), U32(3), U32(slots), U32(count), U32(parts)];
+                        let last = [c, p, o, i, a, b, x, f, x, f, tx, ts, l, hh, U32(3), U32(3), U32(slots), U32(count), U32(parts)];
                         dev.launch(&kernels[1], Launch::linear(32 * warps * parts, 256), &first).unwrap();
                         dev.launch(&kernels[2], Launch::linear(32 * slots * count, 256), &last).unwrap();
                     } else {
-                        dev.launch(&kernels[0], Launch::linear(32 * warps, 256), &[c, r, o, i, a, b, x, f, tx, ts, tf, l, hh, U32(slots), U32(count)]).unwrap();
+                        dev.launch(&kernels[0], Launch::linear(32 * warps, 256), &[c, r, o, i, a, b, x, f, tx, ts, l, hh, U32(slots), U32(count)]).unwrap();
                     }
                 }
                 let mut out = vec![0u8; 36 * v.bytes()];

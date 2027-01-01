@@ -1072,7 +1072,7 @@ fn cpp_kernels(
              KERNEL_THREADS(256) void __dk{cid}_x{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
              reduce_cross<{ni}u, {nj}u, {rows}u, CROSS_CHUNK>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_XOFF{p}), COL_INDEX(B, C{cid}_XINST{p}), \
              COL_INDEX(B, C{cid}_S{i}), COL_INDEX(B, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL_INDEX(B, C{cid}_TILE{i}_AT), \
-             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_TILES(B, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
+             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_INDEX(B, C{cid}_TILEX{p}), COL_INDEX(B, C{cid}_TILEX{p}_SW), COL(B, u32, C{cid}_XLIVE{p}), h, \
              rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
         reduce.push_str(&format!(
@@ -1080,7 +1080,7 @@ fn cpp_kernels(
              KERNEL_THREADS(256) void __dk{cid}_xw{p}(GLOBAL const u8* RESTRICT B, TABLE_PARAM(ArgLayout) L, GLOBAL V* RESTRICT h, u32 rstride, u32 roffa, u32 roffb, u32 slots, u32 nlive) {{\n\
              reduce_cross_warp<{ni}u, {nj}u, {rows}u>(COL(B, F, C{cid}_REC), COL_INDEX(B, C{cid}_XOFF{p}), COL_INDEX(B, C{cid}_XINST{p}), \
              COL_INDEX(B, C{cid}_S{i}), COL_INDEX(B, C{cid}_S{j}), COL(B, u32, C{cid}_IDX{i}), COL_INDEX(B, C{cid}_TILE{i}_AT), \
-             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_TILES(B, C{cid}_TILEX{p}), COL(B, u32, C{cid}_XLIVE{p}), h, \
+             COL(B, u32, C{cid}_IDX{j}), COL_INDEX(B, C{cid}_TILE{j}_AT), COL_INDEX(B, C{cid}_TILEX{p}), COL_INDEX(B, C{cid}_TILEX{p}_SW), COL(B, u32, C{cid}_XLIVE{p}), h, \
              rstride, roffa, roffb, slots, nlive, global_x());\n}}\n"
         ));
     }
@@ -1416,7 +1416,7 @@ pub(crate) fn device_root(
         }
     }
     if !crosses.is_empty() {
-        cpp.push_str("// Cross tile arrays, X<x>_TILE a cross block's Hessian tile (_SW its stride, _AT its flip):\n");
+        cpp.push_str("// Cross tile arrays, X<x>_TILE a cross block's Hessian tile (_SW its stride):\n");
         for (x, (holder, block)) in crosses.iter().enumerate() {
             cpp.push_str(&format!("//   X{x}: `{holder}.{block}`\n"));
         }
@@ -1459,7 +1459,7 @@ pub(crate) fn device_root(
             }
         }
         for (p, (_, _, x)) in id.pairs.iter().enumerate() {
-            for word in ["", "_SW", "_AT"] {
+            for word in ["", "_SW"] {
                 alias(&format!("TILEX{p}{word}"), format!("X{x}_TILE{word}"));
             }
         }
