@@ -403,7 +403,7 @@ impl BatchTiles {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "cuda", feature = "hip", feature = "cpu", all(feature = "metal", target_vendor = "apple"))))]
 mod tests {
     use super::super::tests::{device, err_max, factor, forms, setup, solve_settings, wides_and_forms};
     use super::*;
