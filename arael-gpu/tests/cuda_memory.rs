@@ -19,8 +19,9 @@ fn held() -> u64 {
 }
 
 /// A block the pool gives back is free on the card when the call that gave
-/// it back returns. Without that, the block asked for next does not fit on
-/// a card that is nearly full.
+/// it back returns: to make room for another size, or by a trim. Without
+/// that, the block asked for next does not fit on a card that is nearly
+/// full.
 #[test]
 fn a_block_given_back_is_free_on_the_card() {
     const MIB: usize = 1 << 20;
@@ -32,4 +33,7 @@ fn a_block_given_back_is_free_on_the_card() {
     assert_eq!(dev.reserved_bytes(), 512 * MIB);
     assert!(held() < 768 * MIB as u64, "{} MiB held after the larger block went back", held() >> 20);
     drop(block);
+    dev.trim().unwrap();
+    assert_eq!(dev.reserved_bytes(), 0);
+    assert!(held() < 256 * MIB as u64, "{} MiB held after a trim", held() >> 20);
 }

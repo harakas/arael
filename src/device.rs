@@ -3156,11 +3156,13 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
     ) -> Result<Self, GpuError> {
-        Self::with_lent_records(dev, root, pattern, threads, wide, staging, structure, forms, LentRecords::default())
+        Self::with_lent_records(dev, root, pattern, threads, wide, staging, structure, forms, LentRecords::default(), &mut || Ok(None))
     }
 
     /// [`new`](Self::new) with room in the records' place for what it is
     /// `lent` to after each assembly ([`record_storage`](Self::record_storage)).
+    /// When the device has no memory for the block, `less` may free some and
+    /// give a smaller room to try once more with.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_lent_records(
         dev: &Arc<D>,
@@ -3171,7 +3173,8 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         staging: Staging,
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
-        lent: LentRecords,
+        mut lent: LentRecords,
+        less: &mut dyn FnMut() -> Result<Option<LentRecords>, GpuError>,
     ) -> Result<Self, GpuError> {
         let ts = core::mem::size_of::<T>();
         assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
@@ -3304,13 +3307,23 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let zero_h = stores(&shape, &Starts::of(image, &whole, &shape), &mut t, pattern.nblocks());
         let pack = packing_threads(threads, whole.structure_bytes);
         let ref_index = write_structure(image, &whole.index(), &shape, &st, &slots, &t, (&elive, &xlive, &geometry), (pack, PAR_MIN));
-        let (mut layout, copies) = match forms.index_rules {
+        let (packed, copies) = match forms.index_rules {
             Some(false) => (whole.clone(), vec![(0..whole.structure_bytes, 0)]),
             _ => whole.packed(image, pack),
         };
-        layout.reserve(lent.bytes())?;
-        let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
-        let mut block = dev.alloc(bytes)?;
+        let place = |lent: LentRecords| {
+            let mut layout = packed.clone();
+            layout.reserve(lent.bytes())?;
+            let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
+            dev.alloc(bytes).map(|block| (layout, block))
+        };
+        let (layout, mut block) = match place(lent) {
+            Err(e @ GpuError::Memory(_)) => {
+                lent = less()?.ok_or(e)?;
+                place(lent)?
+            }
+            placed => placed?,
+        };
         for (range, at) in copies {
             host.upload(&**dev, &mut block, at, range)?;
         }

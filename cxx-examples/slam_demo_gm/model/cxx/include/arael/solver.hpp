@@ -459,6 +459,10 @@ struct SparseOptionsT {
     GpuWide gpu_wide;
     /// Where the GPU assembly writes the model's data; Pinned by default.
     GpuStaging gpu_staging;
+    /// The most bytes of its memory the GPU holds for the solves, in use or
+    /// free; 0, the default, for no limit. A solve that would pass it
+    /// eliminates the variables in batches, in less memory and more time.
+    uint64_t gpu_memory_limit;
     /// Try compatible pairs with forced Schur and automatic ordering.
     SchurGrouping schur_grouping;
     /// Maximum combined live width of a pair, eight by default.
@@ -930,4 +934,4 @@ struct CovError {
 
 } // namespace arael
 
-namespace arael { constexpr unsigned solver_abi_revision = 3; }
+namespace arael { constexpr unsigned solver_abi_revision = 4; }

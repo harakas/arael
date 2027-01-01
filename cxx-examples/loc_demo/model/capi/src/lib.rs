@@ -514,6 +514,9 @@ pub struct CSparseOptions {
     /// Where the GPU assembly writes the model's data (GpuStaging):
     /// 0 pinned host memory (the default), 1 ordinary host memory.
     pub gpu_staging: u32,
+    /// The most bytes of its memory the GPU holds for the solves
+    /// (GpuDevice::with_memory_limit); 0, the default, for no limit.
+    pub gpu_memory_limit: u64,
     /// Pairing of kept blocks. Zero is Off and one is Auto.
     pub schur_grouping: u32,
     pub schur_grouping_max_width: u32,
@@ -600,7 +603,7 @@ impl CSparseOptions {
                 0 => arael::simple_lm::GpuStaging::Pinned,
                 1 => arael::simple_lm::GpuStaging::Pageable,
                 t => panic!("unknown gpu_staging tag {t}"),
-            })))
+            }).with_memory_limit((self.gpu_memory_limit > 0).then_some(self.gpu_memory_limit as usize))))
             .with_gpu_assembly(self.gpu_assembly);
         let cg = arael::simple_lm::CgParams {
             tol: self.cg_tol,
@@ -687,6 +690,7 @@ pub unsafe extern "C" fn path_sparse_options(out: *mut CSparseOptions) {
             None | Some(arael::simple_lm::GpuStaging::Pinned) => 0,
             Some(arael::simple_lm::GpuStaging::Pageable) => 1,
         },
+        gpu_memory_limit: d.gpu.as_ref().and_then(|g| g.memory_limit()).unwrap_or(0) as u64,
         schur_grouping: match d.schur_grouping {
             arael::simple_lm::SchurGrouping::Off => 0,
             arael::simple_lm::SchurGrouping::Auto => 1,
@@ -1676,7 +1680,7 @@ pub extern "C" fn path_gpu_flush() {
 /// The solver ABI revision and model ID. Returns a static C string.
 #[no_mangle]
 pub extern "C" fn path_arael_abi() -> *const c_char {
-    c"3:98b15190e8795cc728d5db0705e6cfbe".as_ptr()
+    c"4:98b15190e8795cc728d5db0705e6cfbe".as_ptr()
 }
 
 /// The arael version the shim was built with; `pre` points at a static

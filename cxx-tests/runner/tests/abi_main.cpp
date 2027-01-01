@@ -6,8 +6,8 @@
 // Sizes at this revision on this target. Review the shared
 // revision before accepting a new layout, even when the model is unchanged.
 #if defined(__linux__) && defined(__x86_64__) && defined(__LP64__)
-static_assert(arael::solver_abi_revision == 3);
-static_assert(sizeof(cxx_fit::SparseOptions) == 136);
+static_assert(arael::solver_abi_revision == 4);
+static_assert(sizeof(cxx_fit::SparseOptions) == 144);
 static_assert(sizeof(cxx_fit::SolveFailure) == 72);
 static_assert(sizeof(cxx_fit::SchurPlan) == 128);
 static_assert(sizeof(cxx_fit::GpuReport) == 80);

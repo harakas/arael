@@ -343,6 +343,8 @@ pub fn verify(got: &std::collections::HashMap<String, f64>) {
         assert_eq!(g("so_gpu_assembly"), d.gpu_assembly as u8 as f64);
         // GpuWide::Default: the device's own
         assert_eq!(g("so_gpu_wide"), 2.0);
+        // no limit
+        assert_eq!(g("so_gpu_memory_limit"), 0.0);
         // the fixture's interface is built without a GPU runtime
         assert_eq!(g("gpu_kind"), 8.0);
         assert_eq!(g("gpu_kind_metal"), 8.0);

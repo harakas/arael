@@ -227,6 +227,11 @@ fn driver(e: impl core::fmt::Display) -> GpuError {
     GpuError::Driver(e.to_string())
 }
 
+/// The error of an allocation the driver refused.
+fn refusal(e: result::DriverError) -> GpuError {
+    if e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY { GpuError::Memory(e.to_string()) } else { driver(e) }
+}
+
 /// Panics unless parameter `index` of `function` takes `bytes` bytes, the
 /// size of the [`Arg::Bytes`] given for it: the driver copies the
 /// parameter's size from the argument, past it if the argument is smaller.
@@ -633,6 +638,18 @@ impl Device for CudaDevice {
         self.pool.mark();
     }
 
+    fn set_memory_limit(&self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn trim(&self) -> Result<(), GpuError> {
+        // queued work may still read a block the pool holds
+        self.sync()?;
+        drop(self.pool.take_free());
+        // and the driver's memory pool gives them back to the card
+        self.sync()
+    }
+
     fn host_allocations(&self) -> usize {
         self.host_pool.allocations()
     }
@@ -643,7 +660,7 @@ impl Device for CudaDevice {
         let taken = self.pool.alloc(
             bytes,
             // SAFETY: u8 has no invalid values; the bytes asked for are zeroed below.
-            |cap| unsafe { self.stream.alloc::<u8>(cap) }.map_err(driver),
+            |cap| unsafe { self.stream.alloc::<u8>(cap) }.map_err(refusal),
             |blocks| {
                 // queued work may still read a block the pool held
                 self.sync()?;

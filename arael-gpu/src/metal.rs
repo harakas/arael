@@ -688,7 +688,7 @@ impl MetalDevice {
         self.device
             .newBufferWithLength_options(bytes.max(1), BUFFER_OPTIONS)
             .map(Buf)
-            .ok_or_else(|| GpuError::Limit(format!("a Metal buffer of {bytes} bytes")))
+            .ok_or_else(|| GpuError::Memory(format!("a Metal buffer of {bytes} bytes")))
     }
 
     /// Builds a Metal library and its argument bindings on a cache miss.
@@ -844,6 +844,17 @@ impl Device for MetalDevice {
 
     fn mark_peak(&self) {
         self.pool.mark();
+    }
+
+    fn set_memory_limit(&self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn trim(&self) -> Result<(), GpuError> {
+        // queued work may still read a block the pool holds
+        self.sync()?;
+        drop(self.pool.take_free());
+        Ok(())
     }
 
     fn host_allocations(&self) -> usize {

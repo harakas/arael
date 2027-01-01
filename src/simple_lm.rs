@@ -5790,6 +5790,7 @@ pub struct GpuDevice {
     index: usize,
     wide: GpuWide,
     staging: GpuStaging,
+    memory_limit: Option<usize>,
     #[cfg(feature = "gpu-cuda")]
     cuda: DeviceSlot<arael_gpu::cuda::CudaDevice>,
     #[cfg(feature = "gpu-hip")]
@@ -5805,17 +5806,20 @@ pub struct GpuDevice {
 type DeviceSlot<D> = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<D>>>>;
 
 /// The device in `slot`, made by `make` on first use, which logs what the
-/// device could not find out ([`arael_gpu::Device::open_warnings`]).
+/// device could not find out ([`arael_gpu::Device::open_warnings`]), with
+/// its memory limited to `limit` from here on.
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-hip", feature = "gpu-cpu", gpu_metal))]
-fn device_in<D: arael_gpu::Device>(slot: &DeviceSlot<D>, make: impl FnOnce() -> Result<D, arael_gpu::GpuError>) -> Result<std::sync::Arc<D>, arael_gpu::GpuError> {
+fn device_in<D: arael_gpu::Device>(slot: &DeviceSlot<D>, limit: Option<usize>, make: impl FnOnce() -> Result<D, arael_gpu::GpuError>) -> Result<std::sync::Arc<D>, arael_gpu::GpuError> {
     let mut shared = slot.lock().unwrap();
     if let Some(d) = shared.as_ref() {
+        d.set_memory_limit(limit);
         return Ok(d.clone());
     }
     let d = std::sync::Arc::new(make()?);
     for w in d.open_warnings() {
         warn!("{w}");
     }
+    d.set_memory_limit(limit);
     *shared = Some(d.clone());
     Ok(d)
 }
@@ -5903,6 +5907,7 @@ impl GpuDevice {
             index,
             wide: if backend.has_f64() { GpuWide::F64 } else { GpuWide::Df32 },
             staging: GpuStaging::Pinned,
+            memory_limit: None,
             #[cfg(feature = "gpu-cuda")]
             cuda: Default::default(),
             #[cfg(feature = "gpu-hip")]
@@ -5993,6 +5998,31 @@ impl GpuDevice {
     /// Where the GPU assembly's data is staged ([`Self::with_staging`]).
     pub fn staging(&self) -> GpuStaging {
         self.staging
+    }
+
+    /// The GPU holding at most `bytes` of its memory for its solves, in use
+    /// or free; `None` (the default) leaves it to the driver. A solve whose
+    /// reduction would pass it eliminates the variables in batches, which
+    /// takes less memory and more time, as on a GPU whose memory runs out.
+    /// One that does not fit in batches either ends in an error.
+    ///
+    /// Clones and [`shared`](Self::shared) values hold one memory: the value
+    /// a solve was given sets the limit from that solve on. Memory held
+    /// already stays.
+    ///
+    /// ```ignore
+    /// // leave the rest of the GPU to others
+    /// let gpu = GpuDevice::cuda(0).with_memory_limit(Some(6 << 30));
+    /// ```
+    pub fn with_memory_limit(mut self, bytes: Option<usize>) -> Self {
+        self.memory_limit = bytes;
+        self
+    }
+
+    /// The most bytes of its memory the GPU holds
+    /// ([`Self::with_memory_limit`]).
+    pub fn memory_limit(&self) -> Option<usize> {
+        self.memory_limit
     }
 
     /// One value per GPU for the whole process: every call for `backend`
@@ -6143,22 +6173,22 @@ impl GpuDevice {
         #[cfg(feature = "gpu")]
         match self.backend {
             #[cfg(feature = "gpu-cuda")]
-            GpuBackend::Cuda => device_in(&self.cuda, || arael_gpu::cuda::CudaDevice::new(self.index))
+            GpuBackend::Cuda => device_in(&self.cuda, self.memory_limit, || arael_gpu::cuda::CudaDevice::new(self.index))
                 .map(OpenedDevice::Cuda).map_err(|e| gpu_setup_failed("setup of the CUDA device", e)),
             #[cfg(not(feature = "gpu-cuda"))]
             GpuBackend::Cuda => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CUDA runtime is not compiled in (feature gpu-cuda)" }.into()),
             #[cfg(feature = "gpu-hip")]
-            GpuBackend::Hip => device_in(&self.hip, || arael_gpu::hip::HipDevice::new(self.index))
+            GpuBackend::Hip => device_in(&self.hip, self.memory_limit, || arael_gpu::hip::HipDevice::new(self.index))
                 .map(OpenedDevice::Hip).map_err(|e| gpu_setup_failed("setup of the HIP device", e)),
             #[cfg(not(feature = "gpu-hip"))]
             GpuBackend::Hip => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the HIP runtime is not compiled in (feature gpu-hip)" }.into()),
             #[cfg(feature = "gpu-cpu")]
-            GpuBackend::Cpu => device_in(&self.cpu, || arael_gpu::cpu::CpuDevice::new(self.index))
+            GpuBackend::Cpu => device_in(&self.cpu, self.memory_limit, || arael_gpu::cpu::CpuDevice::new(self.index))
                 .map(OpenedDevice::Cpu).map_err(|e| gpu_setup_failed("setup of the CPU device", e)),
             #[cfg(not(feature = "gpu-cpu"))]
             GpuBackend::Cpu => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the CPU device is not compiled in (feature gpu-cpu)" }.into()),
             #[cfg(gpu_metal)]
-            GpuBackend::Metal => device_in(&self.metal, || arael_gpu::metal::MetalDevice::new(self.index))
+            GpuBackend::Metal => device_in(&self.metal, self.memory_limit, || arael_gpu::metal::MetalDevice::new(self.index))
                 .map(OpenedDevice::Metal).map_err(|e| gpu_setup_failed("setup of the Metal device", e)),
             #[cfg(not(gpu_metal))]
             GpuBackend::Metal => Err(SetupError::SolverUnavailable { solver: "gpu", reason: "the Metal runtime is not compiled in (feature gpu-metal, on an Apple target)" }.into()),
@@ -8467,7 +8497,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
                     let root = problem.device_root().expect("a device root");
                     let built = self.gpu.solver_mut().build_route(
                         root, &hsym, &self.bdiag_pos, ctx.threads(),
-                        self.device_structure.take(), self.grouping.clone(),
+                        self.device_structure.take(), self.grouping.clone(), self.schur.as_ref(),
                     );
                     report_kernel_cache();
                     built.map_err(|e| gpu_setup_failed("setup of the device assembly", e))?;
@@ -10409,7 +10439,15 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
             }
             self.log_device_factor();
         }
-        self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)
+        #[cfg(feature = "gpu")]
+        let planned = self.gpu.solver.as_ref().map_or(1, |g| g.batches());
+        let cost = self.first_fill(problem, params, grad, matrix, hsym, ctx, vb)?;
+        #[cfg(feature = "gpu")]
+        if vb && let Some(g) = self.gpu.solver.as_ref().filter(|g| g.batches() > 1) {
+            let when = if planned > 1 { "the reduction" } else { "the assembly beside it" };
+            info!("gpu: the variables are eliminated in {} batches: at once, {when} takes more memory than is left", g.batches());
+        }
+        Ok(cost)
     }
 
     fn extract_diagonal(&self, matrix: &FaerMatrix<T>, diagonal: &mut [T]) {
@@ -11472,11 +11510,11 @@ mod tests {
 
         let device = GpuDevice::cpu();
         let other = device.clone();
-        let first = device_in(&device.cpu, || Err(GpuError::Unavailable("first open".into())));
+        let first = device_in(&device.cpu, None, || Err(GpuError::Unavailable("first open".into())));
         assert!(matches!(first, Err(GpuError::Unavailable(reason)) if reason == "first open"));
         assert!(other.cpu.lock().unwrap().is_none());
         other.open().unwrap();
-        let cached = device_in(&device.cpu, || panic!("reopened the device")).unwrap();
+        let cached = device_in(&device.cpu, None, || panic!("reopened the device")).unwrap();
         assert!(Arc::ptr_eq(other.cpu.lock().unwrap().as_ref().unwrap(), &cached));
     }
 

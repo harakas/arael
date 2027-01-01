@@ -1171,6 +1171,18 @@ anything else. A pair takes 4 bytes when each of its two kept blocks has
 at most 65536 couplings, all of one size, and 8 to 12 bytes otherwise
 (`GpuSchurParams::short_pairs`).
 
+When a Schur solve asks for more memory than the GPU has left, the
+eliminated blocks (the points, in bundle adjustment) are taken in 16
+batches, one after another: the pairs and W then exist for one batch at a
+time. The solve takes less memory and more time; with `verbose` a log
+line says so. `GpuDevice::with_memory_limit` sets how much memory the GPU
+may hold, to leave the rest to other programs; a solve past the limit
+takes the batches too, or fails when they do not fit either:
+
+```rust,ignore
+.with_gpu(Some(GpuDevice::cuda(0).with_memory_limit(Some(6 << 30))))   // 6 GiB
+```
+
 The host always does the analysis: the structure, the ordering and the
 symbolic factorization. `SolveOrdering::Auto` can order a reduced system
 differently on a GPU than on the host, as fits a GPU's factorization;

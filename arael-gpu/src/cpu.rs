@@ -577,6 +577,17 @@ impl Device for CpuDevice {
         self.pool.mark();
     }
 
+    fn set_memory_limit(&self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn trim(&self) -> Result<(), GpuError> {
+        // queued work may still read a block the pool holds
+        self.sync()?;
+        drop(self.pool.take_free());
+        Ok(())
+    }
+
     fn host_allocations(&self) -> usize {
         self.host_pool.allocations()
     }

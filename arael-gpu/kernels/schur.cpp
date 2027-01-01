@@ -17,7 +17,11 @@
 // subtracts W_oa C_ob^T), ROW_LANES (1: tiles are summed by rows, sum_rows)
 // and for it KWX (the widest kept block), ROW_PAIRS (the pairs a step),
 // ROW_STRIDE (the values from one pair's rows in shared memory to the
-// next's) and UNIT_VALUES (a unit's values in shared memory);
+// next's) and UNIT_VALUES (a unit's values in shared memory), BATCHED (1:
+// the eliminated blocks are reduced in batches, one after another, each
+// with a plan of its own over the kept blocks and tiles of S it touches:
+// S and the reduced right-hand side start as H's kept part, k_schur_base
+// and k_gather_kept, and each batch subtracts from them);
 // the plan header's slots (SE, SO, ST_*, OBS_KEPT, SK_*, SB_*; SHEADER of
 // them), the words of
 // an eliminated block's record (SE_*, SE_REC of them, in the table at SE),
@@ -42,8 +46,9 @@ KERNEL_THREADS(PLANE) void k_zero_u32(GLOBAL u32* RESTRICT buf, u32 n) {
 // Stage 1, one thread per eliminated block: the factor of its damped
 // diagonal tile (upper-stored) into `dfac` (see ldlt_solve), from its
 // Cholesky factor, and z = D^-1 b. A pivot that is not positive sets
-// fail[0] to the block's slot plus one and continues with 1.
-KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL const V* RESTRICT rhs, GLOBAL R* RESTRICT dfac, GLOBAL R* RESTRICT z, GLOBAL u32* RESTRICT fail, u32 ne) {
+// fail[0] to the block's slot plus one (`first`: the slots of the batches
+// before) and continues with 1.
+KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL const V* RESTRICT rhs, GLOBAL R* RESTRICT dfac, GLOBAL R* RESTRICT z, GLOBAL u32* RESTRICT fail, u32 ne, u32 first) {
     u32 e = global_x();
     if (e >= ne) return;
     GLOBAL const u32* se = plan + H.w[SE] + SE_REC * e;
@@ -68,7 +73,7 @@ KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, 
 #pragma unroll
             for (u32 k = 0; k < j; k++) d -= a[j + k * EW] * a[j + k * EW];
             if (!(d > 0.0f)) {
-                fail[0] = e + 1;
+                fail[0] = first + e + 1;
                 d = 1.0f;
             }
             piv[j] = d;
@@ -405,8 +410,9 @@ DEVICE_INLINE bool tile_by_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u
 // offset of its coupling tile in h (with ROOT_W, of its W in w); ob's sizes
 // are the column's SK_PAIR_DIMS, or, when the column's observers differ in
 // sizes (PAIR_MIXED), in the record. Between two PAIR_SHORT blocks, the
-// observers' places instead of the offsets. Once per structure, a thread a
-// pair: its eliminated block found among the blocks' first pairs
+// observers' places instead of the offsets. Once per structure, or per
+// reduction of a batch, a thread a pair: its eliminated block found among
+// the blocks' first pairs
 // (SE_PAIR_PTR), within the block its k-th pair, by ob then oa: (oa, ob) =
 // (first + i, first + j) with k = j (j + 1) / 2 + i, i <= j (so kept(oa) <=
 // kept(ob)); the tile of row kept(oa) found in column kept(ob)'s tiles
@@ -471,6 +477,18 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
         rec[PX_C_OFF] = rb[COL_OFF];
         if (words > PX_DIMS) rec[PX_DIMS] = rb[SO_DIMS];
     }
+}
+
+// What the pairs of a tile of S are subtracted from, at entry `x` of the
+// tile: H's kept-kept tile at `copy` (or nothing); in a batch, the tile at
+// `val` as the batches before left it.
+DEVICE_INLINE R tile_base(GLOBAL const V* h, GLOBAL const R* s, u32 copy, u32 val, u32 x) {
+#if BATCHED
+    return s[val + x];
+#else
+    R zero = 0.0f;
+    return copy != NONE ? to_r(h[copy + x]) : zero;
+#endif
 }
 
 // Registers uncapped where, capped to fit more blocks, the accumulators of
@@ -617,8 +635,7 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
             if (l + GROUP_LANES * m < n) {
                 u32 i = ij[m] & 0xffffu;
                 u32 j = ij[m] >> 16;
-                R zero = 0.0f;
-                R v = (copy != NONE ? to_r(h[copy + i + j * wr]) : zero) - acc[m];
+                R v = tile_base(h, s, copy, val, i + j * wr) - acc[m];
                 s[val + i + j * wr] = v;
             }
         }
@@ -779,17 +796,46 @@ KERNEL_THREADS(PLANE) void k_schur_tile_finish(GLOBAL const u32* RESTRICT plan, 
         if (!diag || i <= j) {
             R sum = 0.0f;
             for (u32 p = 0; p < np; p++) sum += sums[first + p * n + x];
-            R zero = 0.0f;
-            v = (copy != NONE ? to_r(h[copy + x]) : zero) - sum;
+            v = tile_base(h, s, copy, val, x) - sum;
         }
         s[val + x] = v;
     }
 }
 
+// The start of S before the batches, a thread a tile: H's kept-kept tile, or
+// zeros where there is none. A diagonal tile keeps its upper entries.
+KERNEL_THREADS(THREADS) void k_schur_base(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL R* RESTRICT s, u32 nt) {
+    u32 t = global_x();
+    if (t >= nt) return;
+    u32 val = plan[H.w[ST_VAL_OFF] + t];
+    u32 wr = plan[H.w[ST_WR] + t];
+    u32 wc = plan[H.w[ST_WC] + t];
+    u32 copy = plan[H.w[ST_COPY_OFF] + t];
+    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
+    for (u32 j = 0; j < wc; j++) {
+        for (u32 i = 0; i < wr; i++) {
+            R v = 0.0f;
+            if (copy != NONE && (!diag || i <= j)) v = to_r(h[copy + i + j * wr]);
+            s[val + i + j * wr] = v;
+        }
+    }
+}
+
+// The start of the reduced right-hand side before the batches, a thread a
+// kept block: the gradient's kept part.
+KERNEL_THREADS(THREADS) void k_gather_kept(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT rhs, GLOBAL R* RESTRICT out, u32 nk) {
+    u32 k = global_x();
+    if (k >= nk) return;
+    u32 s_off = plan[H.w[SK_S_OFF] + k];
+    u32 orig = plan[H.w[SK_ORIG_OFF] + k];
+    u32 wk = plan[H.w[SK_W] + k];
+    for (u32 i = 0; i < wk; i++) out[s_off + i] = to_r(rhs[orig + i]);
+}
+
 // Each entry of the kept blocks' observer lists (SK_OBS) expanded for
 // k_schur_rhs (KO_REC words, in the list's order): the observer's sizes, its
 // coupling tile's value offset in h, its eliminated block's value offset in
-// z. Once per structure, a thread an entry.
+// z. Once per structure, or per reduction of a batch, a thread an entry.
 KERNEL_THREADS(THREADS) void k_schur_kobs(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL u32* RESTRICT ko, u32 n) {
     u32 q = global_x();
     if (q >= n) return;
@@ -866,7 +912,13 @@ DEVICE_INLINE void sub_coupling_transposed(THREAD R* t, GLOBAL const V* c, u32 t
 #endif
 
 // Stage 4, a block of threads per kept block k: rhs_kept = b_k - sum over
-// the block's observers of C_o z_e (each observer's expanded record).
+// the block's observers of C_o z_e (each observer's expanded record). In a
+// batch the sum is taken off what the batches before left.
+#if BATCHED
+#define RHS_BASE(at, orig) out[at]
+#else
+#define RHS_BASE(at, orig) to_r(rhs[orig])
+#endif
 #if KW <= PLANE
 // The lanes over the block's rows: RWARPS warps a block, each warp MGROUPS
 // groups of KW lanes (schur.h). A group takes every (RWARPS MGROUPS)-th of
@@ -918,7 +970,7 @@ KERNEL_THREADS(RWARPS * PLANE) void k_schur_rhs(GLOBAL const u32* RESTRICT plan,
         for (u32 w = 1; w < RWARPS; w++) acc += sh[w * KW + lane];
     }
 #endif
-    if (lane < wk) out[s_off + lane] = to_r(rhs[orig + lane]) - acc;
+    if (lane < wk) out[s_off + lane] = RHS_BASE(s_off + lane, orig + lane) - acc;
 }
 #else
 // Kept blocks wider than a plane has lanes: one warp a block, the lanes
@@ -957,7 +1009,7 @@ KERNEL_THREADS(PLANE) void k_schur_rhs(GLOBAL const u32* RESTRICT plan, TABLE_PA
     for (u32 i = 0; i < KW; i++) {
         if (i < wk) {
             R tot = warp_sum(acc[i]);
-            if (lane == 0) out[s_off + i] = to_r(rhs[orig + i]) - tot;
+            if (lane == 0) out[s_off + i] = RHS_BASE(s_off + i, orig + i) - tot;
         }
     }
 }

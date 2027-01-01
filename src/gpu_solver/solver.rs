@@ -41,6 +41,11 @@ pub(crate) struct DeviceSolver<T, D: Device> {
     linearized: bool,
 }
 
+/// The batches the eliminated blocks are reduced in
+/// (`GpuSchurParams::batches`) where the device has no memory for the
+/// reduction at once.
+const BATCHES: u32 = 16;
+
 /// What solves the system on the device ([`Method`]).
 enum Solve<D: Device> {
     /// The factor, its solves refined against S under `refine`
@@ -309,41 +314,25 @@ impl<T: crate::utils::Float, D: Device> DeviceSolver<T, D> {
     }
 }
 
-impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolver<T, D> {
-    fn solve(&self) -> GpuSolve {
-        match &self.solve {
-            Solve::Factor { factor, .. } => GpuSolve::Factor { f32: factor.precision() == GpuPrecision::F32 },
-            Solve::Cg(_) => GpuSolve::ConjugateGradients,
-        }
-    }
-
-    fn arch(&self) -> &arael_gpu::Arch {
-        self.dev.arch()
-    }
-
-    fn set_timing(&mut self, on: bool) {
-        self.timed = on;
-        self.times = Default::default();
-        self.linearized = false;
-        if let Some(gs) = self.schur.as_mut() {
-            gs.stamp_solves(on.then_some(ATTEMPT));
-        }
-        if let Some(cg) = self.cg.as_mut() {
-            cg.stamp_runs(on.then_some(CG));
-            cg.take_rounds();
-        }
-    }
-
-    fn timing(&self) -> Option<crate::simple_lm::GpuTiming> {
-        (self.timed && self.times.assembly_count + self.times.attempt_count > 0).then_some(self.times)
-    }
-
-    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError> {
-        // the old blocks go first, so the device holds one structure's at a time
-        self.drop_reduction();
+impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
+    /// [`prepare_reduction`](GpuSolver::prepare_reduction) with the
+    /// eliminated blocks in `batches` batches (1: at once).
+    fn reduction_in(
+        &mut self, batches: u32, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize,
+        device_assembly: bool,
+    ) -> Result<(), GpuError> {
+        // the old blocks go first, so the device holds one structure's at a
+        // time: a graph before the blocks it records
+        self.route = None;
+        self.cg = None;
+        self.schur = None;
         let dev = &self.dev;
+        if batches > 1 {
+            // memory is short: no small block in the place of a larger one
+            dev.trim()?;
+        }
         let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "reduction"));
-        let mut params = GpuSchurParams { f32_reduction: self.f32_reduction, threads, ..Default::default() };
+        let mut params = GpuSchurParams { f32_reduction: self.f32_reduction, threads, batches, ..Default::default() };
         let values = self.values();
         if let Some(s) = schur
             && values == Values::from(Wide::F64) && !params.f32_reduction
@@ -374,10 +363,60 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         Ok(())
     }
 
-    fn drop_reduction(&mut self) {
-        self.route = None;
-        self.cg = None;
-        self.schur = None;
+    /// Builds the reduction by `schur` again in batches, for more room on the
+    /// device; `false`, with nothing done, when it is in batches or nothing
+    /// is eliminated.
+    fn make_room(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize) -> Result<bool, GpuError> {
+        match schur {
+            Some(_) if self.batches() == 1 => self.reduction_in(BATCHES, schur, hsym, threads, true).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// What the reduction and the factor are lent of the assembly's records.
+    fn lent_records(&self) -> crate::device::LentRecords {
+        let factor = match &self.solve {
+            Solve::Factor { factor, .. } => factor.storage_bytes(),
+            Solve::Cg(_) => 0,
+        };
+        crate::device::LentRecords { w: self.schur.as_ref().map_or(0, |gs| gs.external_w_bytes()), factor }
+    }
+}
+
+impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolver<T, D> {
+    fn solve(&self) -> GpuSolve {
+        match &self.solve {
+            Solve::Factor { factor, .. } => GpuSolve::Factor { f32: factor.precision() == GpuPrecision::F32 },
+            Solve::Cg(_) => GpuSolve::ConjugateGradients,
+        }
+    }
+
+    fn arch(&self) -> &arael_gpu::Arch {
+        self.dev.arch()
+    }
+
+    fn set_timing(&mut self, on: bool) {
+        self.timed = on;
+        self.times = Default::default();
+        self.linearized = false;
+        if let Some(gs) = self.schur.as_mut() {
+            gs.stamp_solves(on.then_some(ATTEMPT));
+        }
+        if let Some(cg) = self.cg.as_mut() {
+            cg.stamp_runs(on.then_some(CG));
+            cg.take_rounds();
+        }
+    }
+
+    fn timing(&self) -> Option<crate::simple_lm::GpuTiming> {
+        (self.timed && self.times.assembly_count + self.times.attempt_count > 0).then_some(self.times)
+    }
+
+    fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError> {
+        match self.reduction_in(1, schur, hsym, threads, device_assembly) {
+            Err(GpuError::Memory(_)) if schur.is_some() => self.reduction_in(BATCHES, schur, hsym, threads, device_assembly),
+            built => built,
+        }
     }
 
     fn reduces(&self) -> bool {
@@ -434,14 +473,14 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
     fn build_route(
         &mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>,
         bdiag_pos: &[ValueIndex], threads: usize, mut structure: Option<crate::device::DeviceStructure>,
-        grouping: Option<Arc<GroupedLayout>>,
+        grouping: Option<Arc<GroupedLayout>>, schur: Option<&SchurSymbolic<SparseIndex>>,
     ) -> Result<(), GpuError> {
         self.route = None;
-        let Some(gs) = &self.schur else {
+        if self.schur.is_none() {
             return Ok(());
-        };
-        let dev = &self.dev;
-        let _scope = (Scope::new(&**dev, "setup"), Scope::new(&**dev, "route"));
+        }
+        let dev = self.dev.clone();
+        let _scope = (Scope::new(&*dev, "setup"), Scope::new(&*dev, "route"));
         if let Some(layout) = &grouping {
             let st = structure.get_or_insert_with(|| crate::device::structure_of(root, (threads, crate::device::WALK_MIN)));
             for i in st.idx.iter_mut().flatten() {
@@ -450,13 +489,15 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 }
             }
         }
-        let factor = match &self.solve {
-            Solve::Factor { factor, .. } => factor.storage_bytes(),
-            Solve::Cg(_) => 0,
+        let vectors = |s: &Self| LmVectors::new(&dev, bdiag_pos, s.values());
+        let vec = match vectors(self) {
+            Err(GpuError::Memory(_)) if self.make_room(schur, hsym, threads)? => vectors(self)?,
+            made => made?,
         };
+        let (wide, staging, lent) = (self.wide, self.staging, self.lent_records());
         let mut asm = DeviceAssembly::with_lent_records(
-            dev, root, hsym, threads, self.wide, self.staging, structure,
-            crate::device::AssemblyForms::default(), crate::device::LentRecords { w: gs.external_w_bytes(), factor },
+            &dev, root, hsym, threads, wide, staging, structure, crate::device::AssemblyForms::default(), lent,
+            &mut || Ok(self.make_room(schur, hsym, threads)?.then(|| self.lent_records())),
         )?;
         if let Some(layout) = &grouping {
             asm.restore_public_indices(layout);
@@ -467,7 +508,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             tail_graph: None,
             step_graph: None,
             asm,
-            vec: LmVectors::new(dev, bdiag_pos, self.values())?,
+            vec,
             diag_host: vec![T::zero(); bdiag_pos.len()],
             bytes: Vec::new(),
             host: Vec::new(),
@@ -478,6 +519,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             accept_due: false,
         });
         Ok(())
+    }
+
+    fn batches(&self) -> usize {
+        self.schur.as_ref().map_or(1, |s| s.batches())
     }
 
     fn has_route(&self) -> bool {

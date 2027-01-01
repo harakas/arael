@@ -8,8 +8,8 @@ import ctypes
 from .arael import math as _m
 from .arael import solver as _solver
 
-_ABI = b"3:717afd5064d245f6e67cb9dc9189ecd7"
-if getattr(_solver, "_ABI_REVISION", None) != 3:
+_ABI = b"4:717afd5064d245f6e67cb9dc9189ecd7"
+if getattr(_solver, "_ABI_REVISION", None) != 4:
     raise ImportError("Graph and arael/solver.py have different ABIs. Regenerate the bindings.")
 
 _T = _solver.lm_types(ctypes.c_double)

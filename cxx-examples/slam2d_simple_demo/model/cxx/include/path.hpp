@@ -20,7 +20,7 @@
 
 namespace slam2d_simple {
 
-static_assert(arael::solver_abi_revision == 3,
+static_assert(arael::solver_abi_revision == 4,
               "Path and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
@@ -310,8 +310,8 @@ int32_t path_session_assemble_covariance_with(PathSession*, Path*, uint32_t, uin
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = path_arael_abi();
-        if (!actual || std::strcmp(actual, "3:38e06436a9c5a882d83afef6ac374943") != 0)
-            throw std::runtime_error(std::string("Path ABI mismatch, expected 3:38e06436a9c5a882d83afef6ac374943, got ") +
+        if (!actual || std::strcmp(actual, "4:38e06436a9c5a882d83afef6ac374943") != 0)
+            throw std::runtime_error(std::string("Path ABI mismatch, expected 4:38e06436a9c5a882d83afef6ac374943, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;

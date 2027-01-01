@@ -20,7 +20,7 @@
 
 namespace bal_demo {
 
-static_assert(arael::solver_abi_revision == 3,
+static_assert(arael::solver_abi_revision == 4,
               "Scene and arael/solver.hpp have different ABIs. Regenerate the bindings.");
 
 /// The arael value vocabulary this interface uses, re-exported so a
@@ -283,8 +283,8 @@ int32_t scene_session_assemble_covariance_with(SceneSession*, Scene*, uint32_t, 
 inline void require_abi() {
     static const bool checked = [] {
         const char* actual = scene_arael_abi();
-        if (!actual || std::strcmp(actual, "3:2a11b2c8fa44509f5b9cc42622ca9bdc") != 0)
-            throw std::runtime_error(std::string("Scene ABI mismatch, expected 3:2a11b2c8fa44509f5b9cc42622ca9bdc, got ") +
+        if (!actual || std::strcmp(actual, "4:2a11b2c8fa44509f5b9cc42622ca9bdc") != 0)
+            throw std::runtime_error(std::string("Scene ABI mismatch, expected 4:2a11b2c8fa44509f5b9cc42622ca9bdc, got ") +
                                      (actual ? actual : "null") +
                                      ". Regenerate the bindings and rebuild the library and client.");
         return true;

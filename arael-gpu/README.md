@@ -139,6 +139,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `root_w` | whether S is formed from W alone, `W = C L^-T` for `D = L L^T`, rather than from `W = C D^-1` and H's coupling tiles C | on where tiles are summed by rows (`row_lanes`) and on AMD integrated |
 | `row_lanes` | whether a unit's lanes are rows when it sums a tile's pairs, many pairs a step, rather than entries of the tile; needs `root_w` and at least 3 pairs a step in f32, 4 in the wide scalar | on |
 | `kept_warps` | warps per kept block in the reduced right-hand side and the residual | by the structure |
+| `batches` | the batches the eliminated blocks are reduced in, one after another: W and the pairs take the memory of one batch, and every reduction writes the pairs again; 0 or 1 all at once | 1 |
 
 With `tile_groups` unset, `GpuSchur` estimates the number of products.
 For direct f64 solves on discrete CUDA devices, arael can request one

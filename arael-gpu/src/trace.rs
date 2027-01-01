@@ -488,6 +488,14 @@ impl<D: Device> Device for Traced<D> {
         self.inner.mark_peak();
     }
 
+    fn set_memory_limit(&self, bytes: Option<usize>) {
+        self.inner.set_memory_limit(bytes);
+    }
+
+    fn trim(&self) -> Result<(), GpuError> {
+        self.inner.trim()
+    }
+
     fn host_allocations(&self) -> usize {
         self.inner.host_allocations()
     }

@@ -49,7 +49,8 @@ fn check(l: &Libs, e: rt::hipError_t, what: &str) -> Result<(), GpuError> {
     }
     // SAFETY: the runtime returns a static string for any error code.
     let name = unsafe { CStr::from_ptr(l.rt.hipGetErrorName(e)) }.to_string_lossy();
-    Err(GpuError::Driver(format!("{what}: {name}")))
+    let why = format!("{what}: {name}");
+    Err(if e == rt::hipError_t_hipErrorOutOfMemory { GpuError::Memory(why) } else { GpuError::Driver(why) })
 }
 
 fn check_rtc(l: &Libs, e: rtc::hiprtcResult, entry: &str, what: &str) -> Result<(), GpuError> {
@@ -782,6 +783,17 @@ impl Device for HipDevice {
 
     fn mark_peak(&self) {
         self.pool.mark();
+    }
+
+    fn set_memory_limit(&self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn trim(&self) -> Result<(), GpuError> {
+        // queued work may still read a block the pool holds
+        self.sync()?;
+        drop(self.pool.take_free());
+        Ok(())
     }
 
     fn host_allocations(&self) -> usize {

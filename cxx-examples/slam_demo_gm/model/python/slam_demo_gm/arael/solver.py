@@ -447,6 +447,10 @@ class SparseOptions(ctypes.Structure):
         gpu_wide: GpuWide, the GPU's wide scalar; DEFAULT by default.
         gpu_staging: GpuStaging, where the GPU assembly writes the
             model's data; PINNED by default.
+        gpu_memory_limit: the most bytes of its memory the GPU holds for
+            the solves, in use or free; 0, the default, for no limit. A
+            solve that would pass it eliminates the variables in batches,
+            in less memory and more time.
     """
     _fields_ = [
         ("_schur", ctypes.c_uint32),
@@ -472,6 +476,7 @@ class SparseOptions(ctypes.Structure):
         ("gpu_assembly", ctypes.c_bool),
         ("_gpu_wide", ctypes.c_uint32),
         ("_gpu_staging", ctypes.c_uint32),
+        ("gpu_memory_limit", ctypes.c_uint64),
         ("_schur_grouping", ctypes.c_uint32),
         ("schur_grouping_max_width", ctypes.c_uint32),
         ("schur_grouping_l2_factor", ctypes.c_double),
@@ -1270,4 +1275,4 @@ def __getattr__(name):
     warnings.warn(f"{name} is renamed to {new}", DeprecationWarning, stacklevel=2)
     return globals()[new]
 
-_ABI_REVISION = 3
+_ABI_REVISION = 4

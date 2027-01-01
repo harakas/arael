@@ -16,7 +16,8 @@
 //! large bundle adjustment come to 6 GB and more.
 //!
 //! When the driver refuses a fresh block, every free block goes back to
-//! it and the block is asked for once more.
+//! it and the block is asked for once more. A limit set on the pool
+//! ([`Pool::set_limit`]) refuses a block as the driver does.
 //!
 //! The pool of pinned host memory ([`Pool::pinned`]) has size classes for
 //! every request and keeps its blocks: pinning a fresh block takes about
@@ -50,6 +51,8 @@ pub(crate) struct Pool<R> {
     live: AtomicUsize,
     /// The most bytes in use at once since the last mark.
     peak: AtomicUsize,
+    /// The most bytes `reserved` may come to; `usize::MAX` for no limit.
+    limit: AtomicUsize,
     /// The bytes from which a request is large; `usize::MAX` in a pool
     /// without large requests.
     large: usize,
@@ -88,6 +91,7 @@ impl<R> Pool<R> {
             allocations: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            limit: AtomicUsize::new(usize::MAX),
             large,
         }
     }
@@ -116,10 +120,17 @@ impl<R> Pool<R> {
                 release(left)?;
             }
         }
+        let mut make = |cap: usize| {
+            let limit = self.limit.load(Ordering::Relaxed);
+            if self.reserved_bytes().saturating_add(cap) > limit {
+                return Err(GpuError::Memory(format!("the limit set is {:.1} MB", limit as f64 / 1e6)));
+            }
+            make(cap)
+        };
         let mem = match make(cap) {
             Ok(mem) => mem,
             Err(refused) => {
-                let unused = if self.large == usize::MAX { Vec::new() } else { self.drain(|_| true) };
+                let unused = if self.large == usize::MAX { Vec::new() } else { self.take_free() };
                 if unused.is_empty() {
                     return Err(self.refused(refused, bytes, cap));
                 }
@@ -137,6 +148,17 @@ impl<R> Pool<R> {
     pub fn give(&self, cap: usize, bytes: usize, mem: R) {
         self.live.fetch_sub(bytes, Ordering::Relaxed);
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push((cap, mem));
+    }
+
+    /// The most bytes the pool may hold, in use or free; `None` for no
+    /// limit. What it holds already stays.
+    pub fn set_limit(&self, bytes: Option<usize>) {
+        self.limit.store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
+    /// Every free block, taken out of the pool for good.
+    pub fn take_free(&self) -> Vec<R> {
+        self.drain(|_| true)
     }
 
     /// Blocks made over the pool's life.
@@ -219,8 +241,8 @@ impl<R> Pool<R> {
         self.peak.fetch_max(now, Ordering::Relaxed);
     }
 
-    /// The driver's refusal of a block of `cap` bytes for a request of
-    /// `bytes`, with what the pool holds.
+    /// The refusal of a block of `cap` bytes for a request of `bytes`, by
+    /// the driver or the limit, with what the pool holds.
     fn refused(&self, e: GpuError, bytes: usize, cap: usize) -> GpuError {
         let mb = |b: usize| b as f64 / 1e6;
         let held = format!(
@@ -233,6 +255,7 @@ impl<R> Pool<R> {
         match e {
             GpuError::Driver(why) => GpuError::Driver(format!("{why}: {held}")),
             GpuError::Limit(why) => GpuError::Limit(format!("{why}: {held}")),
+            GpuError::Memory(why) => GpuError::Memory(format!("{why}: {held}")),
             e => e,
         }
     }
@@ -494,6 +517,33 @@ mod tests {
         driver.refuse.set(2);
         assert!(driver.alloc(&pool, 4096 * MIB).is_err());
         assert_eq!((driver.refuse.get(), pool.reserved_bytes()), (0, 0));
+    }
+
+    /// A limit refuses what would pass it, free blocks given back first, and
+    /// keeps what the pool holds; without one the driver decides.
+    #[test]
+    fn a_limit_refuses_what_passes_it() {
+        let (pool, driver) = (Pool::<usize>::new(), Driver::default());
+        pool.set_limit(Some(1024 * MIB));
+        let held = driver.alloc(&pool, 512 * MIB).unwrap();
+        driver.cycle(&pool, 256 * MIB);
+        // a free block makes room
+        let t = driver.alloc(&pool, 512 * MIB).unwrap();
+        assert_eq!((driver.released(), pool.reserved_bytes()), (vec![256 * MIB], 1024 * MIB));
+        let Err(GpuError::Memory(why)) = driver.alloc(&pool, 1) else { panic!("a block past the limit") };
+        assert_eq!(why, "the limit set is 1073.7 MB: no block of 0.0 MB (0.0 MB asked), with 1073.7 MB in use and 1073.7 MB reserved");
+        assert_eq!(driver.made.borrow().len(), 3, "the driver was not asked");
+        // below what is held: the blocks stay and serve again
+        pool.set_limit(Some(MIB));
+        pool.give(t.cap, 512 * MIB, t.mem);
+        let t = driver.alloc(&pool, 512 * MIB).unwrap();
+        assert!(!t.fresh);
+        pool.set_limit(None);
+        assert!(driver.alloc(&pool, 4096 * MIB).unwrap().fresh);
+        // the free blocks taken out leave those in use
+        pool.give(t.cap, 512 * MIB, t.mem);
+        assert_eq!((pool.take_free(), pool.reserved_bytes()), (vec![512 * MIB], (512 + 4096) * MIB));
+        pool.give(held.cap, 512 * MIB, held.mem);
     }
 
     #[test]

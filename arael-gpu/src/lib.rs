@@ -520,6 +520,9 @@ pub enum GpuError {
     /// The problem needs more of a resource than the device has, e.g. shared
     /// memory for a supernode's columns.
     Limit(String),
+    /// The device has no memory left for a block, or the limit set on it
+    /// ([`Device::set_memory_limit`]) leaves none.
+    Memory(String),
     /// An operation a graph capture cannot hold: anything but a launch, a
     /// fork or a join while a capture is open on the device, a capture
     /// inside another, a capture that ends with a fork not joined, or (on
@@ -536,6 +539,7 @@ impl core::fmt::Display for GpuError {
             GpuError::Driver(why) => write!(f, "GPU driver call failed: {why}"),
             GpuError::Compile { entry, log } => write!(f, "kernel `{entry}` did not compile:\n{log}"),
             GpuError::Limit(why) => write!(f, "beyond the GPU's limits: {why}"),
+            GpuError::Memory(why) => write!(f, "out of GPU memory: {why}"),
             GpuError::Capture(why) => write!(f, "not allowed in a graph capture: {why}"),
             GpuError::Dump(why) => write!(f, "kernel dump not written: {why}"),
         }
@@ -926,6 +930,24 @@ pub trait Device: Send + Sync {
     /// println!("{} bytes of device memory at the most", dev.peak_bytes());
     /// ```
     fn mark_peak(&self);
+
+    /// The most bytes of device memory the device may hold, in blocks in
+    /// use or free; `None` (the default) leaves it to the driver. An
+    /// [`alloc`](Self::alloc) that would pass it is refused as the driver
+    /// refuses one: [`GpuError::Memory`] once the free blocks have gone
+    /// back. Blocks already held stay.
+    ///
+    /// ```ignore
+    /// dev.set_memory_limit(Some(4 << 30));
+    /// assert!(matches!(dev.alloc(5 << 30), Err(GpuError::Memory(_))));
+    /// ```
+    fn set_memory_limit(&self, bytes: Option<usize>);
+
+    /// Gives every free block back to the driver, after everything queued
+    /// has run. [`alloc`](Self::alloc) does so itself when it is refused;
+    /// this is for a caller about to ask for blocks of other sizes, which a
+    /// larger free block would serve too.
+    fn trim(&self) -> Result<(), GpuError>;
 
     /// Pinned host blocks the device has allocated from the driver over its
     /// life; a dropped one is handed out again, as device blocks are.

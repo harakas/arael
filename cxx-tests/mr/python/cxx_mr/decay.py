@@ -10,7 +10,7 @@ import struct
 import threading as _threading
 
 from . import _decay_ffi as _f
-if getattr(_f, "_ABI", None) != b"3:f3689cff014856ea6b5454a22887c0f9":
+if getattr(_f, "_ABI", None) != b"4:f3689cff014856ea6b5454a22887c0f9":
     raise ImportError("Decay and _decay_ffi.py have different ABIs. Regenerate the bindings.")
 
 from .arael import columns as _cols

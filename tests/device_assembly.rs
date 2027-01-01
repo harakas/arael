@@ -207,6 +207,12 @@ fn consistent_scene<T: Float>() -> Parts<T> {
 
 /// [`consistent_scene`] with `nc` cameras and `np` points, from `seed`.
 fn consistent_scene_of<T: Float>(nc: usize, np: usize, seed: u64) -> Parts<T> {
+    consistent_scene_seen(nc, np, |pi| 3 + pi % 2, seed)
+}
+
+/// [`consistent_scene_of`] with point `p` seen by `seen(p)` cameras, every
+/// second one in turn (`nc` odd for more than half of them).
+fn consistent_scene_seen<T: Float>(nc: usize, np: usize, seen: impl Fn(usize) -> usize, seed: u64) -> Parts<T> {
     let mut rng = Lcg(seed);
     let c = |v: f64| T::from(v).unwrap();
     let mut cams = Vec::new();
@@ -234,7 +240,7 @@ fn consistent_scene_of<T: Float>(nc: usize, np: usize, seed: u64) -> Parts<T> {
     }
     let mut observations = std::vec::Vec::new();
     for (pi, p) in pts.iter().enumerate() {
-        for j in 0..(3 + pi % 2) {
+        for j in 0..seen(pi) {
             let ci = (pi + 2 * j) % nc;
             let (ea, t, f, k1, k2) = cams[ci];
             let pc = arael::matrix::matrix3d::rotation_from_euler_angles(ea) * *p + t;
@@ -6780,6 +6786,67 @@ fn an_image_staged_in_pageable_memory_solves_as_a_pinned_one() {
             s.observations[5].xy.x += 3.0;
         }
     }
+}
+
+/// Under a memory limit below what the solve takes without one, the points
+/// are eliminated in batches: the solve keeps to the limit and reaches the
+/// same cost. A limit too small for the batches too is an error that names
+/// the memory, and without the limit the same device solves at once again.
+#[test]
+fn a_solve_past_the_memory_limit_eliminates_in_batches() {
+    let (solve, tight, limit, cost) = past_the_memory_limit(true, false);
+    let small = f32_devices().remove(0).with_memory_limit(Some(limit / 20));
+    let why = format!("{:?}", solve(&small).unwrap_err());
+    assert!(why.contains("out of GPU memory") && why.contains("the limit set"), "{why}");
+    // the limit is the value's the solve was given
+    let got = solve(&tight).unwrap();
+    assert!((got - cost).abs() < 1e-3 * cost && tight.peak_bytes() > limit, "{got} against {cost}");
+}
+
+/// [`a_solve_past_the_memory_limit_eliminates_in_batches`] with the
+/// assembly on the host: the damped solves alone on the device.
+#[test]
+fn a_host_assembled_solve_past_the_memory_limit_eliminates_in_batches() {
+    let _ = past_the_memory_limit(false, false);
+}
+
+/// [`a_solve_past_the_memory_limit_eliminates_in_batches`] with conjugate
+/// gradients: no factor in the place of a batch's couplings.
+#[test]
+fn conjugate_gradients_past_the_memory_limit_eliminate_in_batches() {
+    let _ = past_the_memory_limit(true, true);
+}
+
+/// A scene solved without a limit and, on a device of its own, within 95%
+/// of the memory that took, `assembly` on the device or on the host, with
+/// conjugate gradients (`cg`) or a factor. Returns the solve, the second
+/// device without its limit, the limit and the cost.
+fn past_the_memory_limit(assembly: bool, cg: bool) -> (impl Fn(&GpuDevice) -> Result<f64, arael::simple_lm::SolveFailure<f32>>, GpuDevice, usize, f64) {
+    use arael::simple_lm::{CgParams, SchurMethod, SparseFaer};
+    // every camera sees every point: the pairs are most of the memory
+    let (cameras, points, observations) = consistent_scene_seen::<f32>(121, 600, |_| 121, 5);
+    let scene = SceneF { cameras, points, observations };
+    let cfg = arael::simple_lm::LmConfig::<f32> { max_iters: 2, ..Default::default() };
+    let solve = move |gpu: &GpuDevice| {
+        let mut opts = options(Some(gpu), assembly);
+        if cg {
+            opts = opts.with_schur_solve(SchurMethod::Iterative(CgParams { tol: 1e-10, ..Default::default() }));
+        }
+        let mut solver = SparseFaer::<f32>::from_options(&opts);
+        let end = scene.clone().solve_with(&mut solver, &cfg)?.end_cost as f64;
+        assert_eq!(looped(solver.gpu_report()), assembly);
+        Ok(end)
+    };
+    let (free, tight) = (f32_devices().remove(0), f32_devices().remove(0));
+    let what = label(&free);
+    let cost = solve(&free).unwrap();
+    let limit = free.peak_bytes() * 19 / 20;
+    let limited = tight.clone().with_memory_limit(Some(limit));
+    assert_eq!((limited.memory_limit(), tight.memory_limit()), (Some(limit), None));
+    let got = solve(&limited).unwrap_or_else(|e| panic!("{what}, {limit} bytes: {e:?}"));
+    assert!((got - cost).abs() < 1e-3 * cost, "{what}: {got} against {cost}");
+    assert!(tight.reserved_bytes() <= limit, "{what}: {} bytes held of {limit}", tight.reserved_bytes());
+    (solve, tight, limit, cost)
 }
 
 /// The f32 twin: on every device, a session's solves through pageable
