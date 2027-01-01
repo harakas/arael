@@ -619,6 +619,28 @@ class GpuSolve(enum.IntEnum):
     OTHER = 4
 
 
+class GpuElimination(enum.IntEnum):
+    """How a GPU eliminated the variables of a Schur solve
+    (GpuReport.elimination). The solver takes the first of these that the
+    GPU has the memory for (SparseOptions.gpu_memory_limit); each takes
+    less memory and more time than the one before.
+
+    NONE: no variables were eliminated, or the solve did not use the GPU.
+    AT_ONCE: all of them at once.
+    BATCHES: in batches, one after another.
+    HESSIAN_BATCHES: in batches, and the Hessian's tiles between the
+        eliminated and the kept variables are formed for one batch at a
+        time, again in each attempt. Only where the GPU assembles
+        (GpuWork.LOOP).
+    OTHER: a value newer than this interface.
+    """
+    NONE = 0
+    AT_ONCE = 1
+    BATCHES = 2
+    HESSIAN_BATCHES = 3
+    OTHER = 4
+
+
 class GpuWork(enum.IntEnum):
     """How much of a solve ran on its GPU (GpuReport.work).
 
@@ -663,6 +685,7 @@ class GpuReportRaw(ctypes.Structure):
         ("integrated", ctypes.c_bool),
         ("wide", ctypes.c_uint32),
         ("solve", ctypes.c_uint32),
+        ("elimination", ctypes.c_uint32),
         ("f32_system", ctypes.c_bool),
         ("work", ctypes.c_uint32),
         ("host_assembly", ctypes.c_uint32),
@@ -688,6 +711,9 @@ class GpuReport:
             UNUSED.
         wide: GpuWide, the wide scalar: F64 or DF32.
         solve: GpuSolve, how the GPU solved the system.
+        elimination: GpuElimination, how the GPU eliminated the variables
+            of a Schur solve: at once, or in batches where its memory was
+            short.
         f32_system: whether the system the GPU formed and solved is
             f32; otherwise it is in the wide scalar
             (docs/SOLVERS.md#precision).
@@ -705,7 +731,7 @@ class GpuReport:
     """
 
     __slots__ = ("backend", "index", "name", "target", "integrated", "wide",
-                 "solve", "f32_system", "work", "host_assembly",
+                 "solve", "elimination", "f32_system", "work", "host_assembly",
                  "no_device_form", "reserved_bytes", "buffers_created",
                  "peak_bytes")
 
@@ -717,6 +743,7 @@ class GpuReport:
         self.integrated = raw.integrated
         self.wide = GpuWide(raw.wide)
         self.solve = GpuSolve(raw.solve)
+        self.elimination = GpuElimination(raw.elimination)
         self.f32_system = raw.f32_system
         self.work = GpuWork(raw.work)
         self.host_assembly = HostAssembly(raw.host_assembly)

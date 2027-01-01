@@ -1178,10 +1178,11 @@ time. When that is still too much and the assembly is on the GPU, the
 Hessian's tiles between the eliminated and the kept blocks exist for one
 batch at a time too: each attempt computes them again, once for the
 reduction and once for the eliminated blocks' step. Either way the solve
-takes less memory and more time, and with `verbose` a log line says which
-it is. `GpuDevice::with_memory_limit` sets how much memory the GPU may
-hold, to leave the rest to other programs; a solve past the limit takes
-the batches too, or fails when they do not fit either:
+takes less memory and more time. `GpuReport::elimination` says which it
+was, and so does a log line with `verbose`.
+`GpuDevice::with_memory_limit` sets how much memory the GPU may hold, to
+leave the rest to other programs; a solve past the limit takes the
+batches too, or fails when they do not fit either:
 
 ```rust,ignore
 .with_gpu(Some(GpuDevice::cuda(0).with_memory_limit(Some(6 << 30))))   // 6 GiB
@@ -1234,6 +1235,7 @@ if let Some(gpu) = &r.gpu {
 | `integrated` | the GPU shares the host's memory: an integrated GPU, or the CPU device. False when the GPU was not used |
 | `wide` | the wide scalar, f64 or df32 (see [Precision](#precision)) |
 | `solve` | `Some(GpuSolve::Factor { f32 })` with whether the factor is f32, `Some(GpuSolve::ConjugateGradients)`, or `None` when the GPU was not used |
+| `elimination` | how the GPU eliminated the variables of a Schur solve (`GpuElimination`, below); `None` when none were eliminated or the GPU was not used |
 | `f32_system` | the system the GPU formed and solved is f32 (see the table under [Precision](#precision)); otherwise it is in the wide scalar |
 | `work` | how much of the solve ran on the GPU (`GpuWork`, below) |
 | `peak_bytes` | peak live bytes in the shared device pool, including buffers held at solve entry |
@@ -1249,6 +1251,18 @@ if let Some(gpu) = &r.gpu {
   f64 root on a GPU without f64).
 - `Unused`: the solve took a route that runs on the host (see
   [What runs on the GPU](#what-runs-on-the-gpu)); `SchurPlan` says which.
+
+`GpuElimination` is one of these, the first the GPU has the memory for
+([What runs on the GPU](#what-runs-on-the-gpu)):
+
+- `AtOnce`: all the variables together.
+- `Batches`: in batches, one after another.
+- `HessianBatches`: in batches, with the Hessian's tiles between the
+  eliminated and the kept blocks formed for one batch at a time.
+
+The last two add to the printed line, after the factor: `variables
+eliminated in batches`, or `variables eliminated in batches with their
+Hessian tiles`.
 
 A solve also logs what it did: a warning when a GPU was given and not
 used, with the route that ran instead, and under `verbose` the GPU and

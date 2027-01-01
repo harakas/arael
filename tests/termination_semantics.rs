@@ -1021,7 +1021,7 @@ fn report_is_ascii_and_has_no_escapes() {
 /// stayed on the CPU when it did, and a device that was given and not used.
 #[test]
 fn the_report_says_what_ran_on_the_gpu() {
-    use arael::simple_lm::{HostAssembly, GpuBackend, GpuReport, GpuSolve, GpuWide, GpuWork};
+    use arael::simple_lm::{HostAssembly, GpuBackend, GpuElimination, GpuReport, GpuSolve, GpuWide, GpuWork};
     let gpu = GpuReport {
         backend: GpuBackend::Cuda,
         index: 1,
@@ -1030,6 +1030,7 @@ fn the_report_says_what_ran_on_the_gpu() {
         integrated: false,
         wide: GpuWide::Df32,
         solve: Some(GpuSolve::Factor { f32: true }),
+        elimination: Some(GpuElimination::AtOnce),
         f32_system: false,
         work: GpuWork::Loop,
         peak_bytes: 301_200_000,
@@ -1054,6 +1055,18 @@ fn the_report_says_what_ran_on_the_gpu() {
         ),
         "{s}"
     );
+    // variables eliminated in batches are named, in the line too
+    for (elimination, words) in [
+        (GpuElimination::Batches, "variables eliminated in batches"),
+        (GpuElimination::HessianBatches, "variables eliminated in batches with their Hessian tiles"),
+    ] {
+        let gpu = GpuReport { elimination: Some(elimination), ..gpu.clone() };
+        assert!(gpu.to_string().ends_with(&format!("on the device, f32 factor, {words}")), "{gpu}");
+        r.gpu = Some(gpu);
+        let s = r.report();
+        assert!(s.contains(&format!("f32 factor, system in df32, {words}, device pool peak 301.2 MB live")), "{s}");
+    }
+    assert!(!gpu.to_string().contains("eliminated"), "{gpu}");
     r.gpu = Some(GpuReport {
         backend: GpuBackend::Hip,
         integrated: true,

@@ -10,7 +10,7 @@ static_assert(arael::solver_abi_revision == 4);
 static_assert(sizeof(cxx_fit::SparseOptions) == 144);
 static_assert(sizeof(cxx_fit::SolveFailure) == 72);
 static_assert(sizeof(cxx_fit::SchurPlan) == 128);
-static_assert(sizeof(cxx_fit::GpuReport) == 80);
+static_assert(sizeof(cxx_fit::GpuReport) == 88);
 #endif
 
 namespace cxx_fit::ffi {

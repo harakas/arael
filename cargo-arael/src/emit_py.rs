@@ -1449,7 +1449,7 @@ from .arael import transform as _tf
 from .arael.solver import (AraelError, BlockSupernodalMode, CovMode,
                            CovOrdering, CovPlan, DiagonalFault, EnvelopeMode,
                            HostAssembly, SolveOrdering, GpuBackend, GpuInfo, GpuInfoRaw,
-                           GpuReport, GpuReportRaw,
+                           GpuElimination, GpuReport, GpuReportRaw,
                            GpuSolve, GpuStaging, GpuTiming, GpuWide, GpuWork, LmPreset, LmStatus, LmStep,
                            LmTiming, LogLevel, ReducedOrdering, SchurPlan,
                            SchurPolicy, SchurMethod, SchurGrouping, SchurGroupingStatus,

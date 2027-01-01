@@ -28,11 +28,13 @@ static SolveResult solve(GpuBackend gpu, bool assembly) {
     return fit.solve_sparse(cfg, so);
 }
 
-static void show(const char* tag, const GpuReport& g) {
+static void show(const char* tag, const LmResult& r) {
+    GpuReport g = r.gpu().value();
     std::printf("%s_backend %u\n%s_index %u\n%s_named %d\n%s_wide %u\n", tag, unsigned(g.backend), tag, g.index,
         tag, (std::strlen(g.name) > 0 && std::strlen(g.target) > 0) ? 1 : 0, tag, unsigned(g.wide));
     std::printf("%s_solve %u\n%s_f32_system %d\n%s_work %u\n%s_host_assembly %u\n%s_why %zu\n", tag, unsigned(g.solve),
         tag, g.f32_system ? 1 : 0, tag, unsigned(g.work), tag, unsigned(g.host_assembly), tag, std::strlen(g.no_device_form));
+    std::printf("%s_reduced %d\n%s_elimination %u\n", tag, r.plan().value().reduced ? 1 : 0, tag, unsigned(g.elimination));
     std::printf("%s_reserved %d\n%s_buffers %d\n", tag, g.reserved_bytes > 0 ? 1 : 0, tag, g.buffers_created > 0 ? 1 : 0);
     // in use at the peak: some of what is reserved
     std::printf("%s_peak %d\n", tag, (g.peak_bytes > 0 && g.peak_bytes <= g.reserved_bytes) ? 1 : 0);
@@ -67,10 +69,10 @@ int main() {
     }
     std::printf("none %d\n", none->gpu() ? 0 : 1);
     timing("none", none.value());
-    show("on", on->gpu().value());
+    show("on", on.value());
     timing("on", on.value());
     std::printf("on_report %d\n", std::strstr(on->report(), "  gpu       cpu:0 ") ? 1 : 0);
-    show("off", off->gpu().value());
+    show("off", off.value());
 
     // Conjugate gradients on the reduced system, on the device: with
     // items, which the reduction eliminates.
@@ -100,6 +102,7 @@ int main() {
     SchurPlan p = cg->plan().value();
     std::printf("cg_solve %u\ncg_is_cg %d\ncg_work %u\ncg_iters %d\n", unsigned(g.solve), g.solve == GpuSolve::ConjugateGradients ? 1 : 0,
         unsigned(g.work), (p.cg_iterations && *p.cg_iterations > 0) ? 1 : 0);
+    std::printf("cg_elimination %u\n", unsigned(g.elimination));
     timing("cg", cg.value());
 
     // The machine's GPUs and the one detected, the first of them. (The

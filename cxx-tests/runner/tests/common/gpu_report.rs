@@ -43,6 +43,8 @@ fn verify_report(text: &str) -> impl Fn(&str) -> f64 + '_ {
         // by an f64 factor (GpuSolve::Factor)
         assert_eq!((v("backend"), v("index"), v("named"), v("wide")), (3.0, 0.0, 1.0, 0.0), "{tag}:\n{text}");
         assert_eq!((v("solve"), v("f32_system")), (1.0, 0.0), "{tag}:\n{text}");
+        // GpuElimination::AtOnce where the plan reduces the system, else None
+        assert_eq!(v("elimination"), v("reduced"), "{tag}:\n{text}");
         assert_eq!((v("reserved"), v("buffers"), v("peak")), (1.0, 1.0, 1.0), "{tag}:\n{text}");
         // GpuWork::Solves: the fixture has no device form (its `Rig` reads
         // a cache computed from data), so the damped solves alone run on
@@ -71,6 +73,7 @@ fn verify_report(text: &str) -> impl Fn(&str) -> f64 + '_ {
     // conjugate gradients on the reduced system: GpuSolve::ConjugateGradients,
     // the damped solves on the device (GpuWork::Solves), iterations counted
     assert_eq!((g("cg_solve"), g("cg_is_cg"), g("cg_work"), g("cg_iters")), (3.0, 1.0, 1.0, 1.0), "{text}");
+    assert_eq!(g("cg_elimination"), 1.0, "GpuElimination::AtOnce\n{text}");
     // GpuInfo's C layout: two u32, a bool, the name's 128 chars
     assert_eq!((g("gpu_info_size"), g("gpu_info_name_at")), (140.0, 9.0), "{text}");
     move |n: &str| *got.get(n).unwrap_or_else(|| panic!("no `{n}` in\n{text}"))

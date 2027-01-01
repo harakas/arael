@@ -11,7 +11,7 @@ use arael_gpu::GpuError;
 use arael_gpu::{GpuCgStats, GpuPrecision, RefineStats};
 
 use crate::device::DeviceRoot;
-use crate::simple_lm::{DeviceFailure, GpuSolve, LmProblemInternals, ResidentAttempt};
+use crate::simple_lm::{DeviceFailure, GpuElimination, GpuSolve, LmProblemInternals, ResidentAttempt};
 
 pub(crate) mod solver;
 
@@ -129,9 +129,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// The batches the eliminated blocks are reduced in
     /// (`GpuSchur::batches`): 1 when they are reduced at once.
     fn batches(&self) -> usize;
-    /// Whether H's couplings are formed for one batch at a time
-    /// (`GpuSchur::with_formed_couplings`).
-    fn forms_couplings(&self) -> bool;
+    /// How the blocks are eliminated (`GpuReport::elimination`); `None`
+    /// where none are.
+    fn elimination(&self) -> Option<GpuElimination>;
     /// Whether the route is built.
     fn has_route(&self) -> bool;
     /// The route's constraint sides and pairs that sum in parts

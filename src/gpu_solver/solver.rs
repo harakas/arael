@@ -13,7 +13,7 @@ use arael_gpu::{Arch, Device, GpuCg, GpuCgParams, GpuError, GpuFactor, GpuPrecis
 use super::{GpuSolver, Method, SolveStats, narrow, resident_attempt};
 use crate::device::DeviceRoot;
 use crate::device::DeviceAssembly;
-use crate::simple_lm::{DeviceFailure, DiagonalFault, GpuSolve, LmProblemInternals, ResidentAttempt};
+use crate::simple_lm::{DeviceFailure, DiagonalFault, GpuElimination, GpuSolve, LmProblemInternals, ResidentAttempt};
 
 /// What solves the system, the reduction and the route on one [`Device`].
 /// In the order they are dropped: a graph before the blocks it records (the
@@ -25,9 +25,10 @@ pub(crate) struct DeviceSolver<T, D: Device> {
     /// ([`Solve::Cg`]).
     cg: Option<GpuCg<D>>,
     schur: Option<GpuSchur<D>>,
-    /// The form `schur` was last built in, or tried to be, and where H's
-    /// values are with a [`Reduction::Formed`].
-    how: Reduction,
+    /// How `schur` eliminates its blocks, or was last tried to; `None` where
+    /// it eliminates none.
+    elimination: Option<GpuElimination>,
+    /// Where H's values are with [`GpuElimination::HessianBatches`].
     split: Option<SplitH>,
     solve: Solve<D>,
     dev: Arc<D>,
@@ -50,26 +51,13 @@ pub(crate) struct DeviceSolver<T, D: Device> {
 /// reduction at once.
 const BATCHES: u32 = 16;
 
-/// How the blocks are eliminated, each taking less of the device's memory
-/// and more time than the one before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reduction {
-    /// All together.
-    AtOnce,
-    /// In [`BATCHES`], the whole of H on the device.
-    Batches,
-    /// In [`BATCHES`], a batch's couplings in H formed when it is eliminated
-    /// (`GpuSchur::with_formed_couplings`, [`DeviceAssembly::in_batches`]).
-    Formed,
-}
-
-impl Reduction {
+impl GpuElimination {
     /// The next one that takes less memory. Only the device assembly forms
     /// H's couplings.
-    fn smaller(self, device_assembly: bool) -> Option<Reduction> {
+    fn smaller(self, device_assembly: bool) -> Option<GpuElimination> {
         match self {
-            Reduction::AtOnce => Some(Reduction::Batches),
-            Reduction::Batches if device_assembly => Some(Reduction::Formed),
+            GpuElimination::AtOnce => Some(GpuElimination::Batches),
+            GpuElimination::Batches if device_assembly => Some(GpuElimination::HessianBatches),
             _ => None,
         }
     }
@@ -204,7 +192,7 @@ impl<T, D: Device> DeviceSolver<T, D> {
             }
             Method::Cg(params) => Solve::Cg(params),
         };
-        Ok(DeviceSolver { route: None, cg: None, schur: None, how: Reduction::AtOnce, split: None, solve, dev: dev.clone(), wide, staging, f32_reduction, timed: false, times: Default::default(), linearized: false })
+        Ok(DeviceSolver { route: None, cg: None, schur: None, elimination: None, split: None, solve, dev: dev.clone(), wide, staging, f32_reduction, timed: false, times: Default::default(), linearized: false })
     }
 
     /// The scalar of the vectors, H and the gradient: the root's, as the
@@ -354,9 +342,10 @@ impl<T: crate::utils::Float, D: Device> DeviceSolver<T, D> {
 }
 
 impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
-    /// [`prepare_reduction`](GpuSolver::prepare_reduction) in the form `how`.
+    /// [`prepare_reduction`](GpuSolver::prepare_reduction), the blocks
+    /// eliminated as `how` says.
     fn reduction_in(
-        &mut self, how: Reduction, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize,
+        &mut self, how: GpuElimination, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize,
         device_assembly: bool,
     ) -> Result<(), GpuError> {
         // the old blocks go first, so the device holds one structure's at a
@@ -365,9 +354,9 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
         self.cg = None;
         self.schur = None;
         self.split = None;
-        self.how = how;
+        self.elimination = schur.map(|_| how);
         let dev = &self.dev;
-        let batches = if how == Reduction::AtOnce { 1 } else { BATCHES };
+        let batches = if how == GpuElimination::AtOnce { 1 } else { BATCHES };
         if batches > 1 {
             // memory is short: no small block in the place of a larger one
             dev.trim()?;
@@ -383,7 +372,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
             params.tile_groups = Some(1);
         }
         let mut gs = match schur {
-            Some(s) if how == Reduction::Formed => {
+            Some(s) if how == GpuElimination::HessianBatches => {
                 let (gs, split) = GpuSchur::with_formed_couplings(dev, s, hsym, values, &params)?;
                 self.split = Some(split);
                 gs
@@ -414,7 +403,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
     /// when there is none or nothing is eliminated.
     fn make_room(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<bool, GpuError> {
         let mut built = Ok(false);
-        while let Some(how) = self.how.smaller(device_assembly).filter(|_| schur.is_some()) {
+        while let Some(how) = self.elimination.and_then(|e| e.smaller(device_assembly)) {
             built = self.reduction_in(how, schur, hsym, threads, device_assembly).map(|()| true);
             if !matches!(built, Err(GpuError::Memory(_))) {
                 break;
@@ -439,8 +428,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
         let vec = LmVectors::new(&dev, bdiag_pos, self.values())?;
         // the same assembly serves a reduction in batches, which takes a
         // smaller place of it
-        let less = &mut || match self.how {
-            Reduction::AtOnce if schur.is_some() => self.reduction_in(Reduction::Batches, schur, hsym, threads, true).map(|()| Some(self.lent_records())),
+        let less = &mut || match self.elimination {
+            Some(GpuElimination::AtOnce) => self.reduction_in(GpuElimination::Batches, schur, hsym, threads, true).map(|()| Some(self.lent_records())),
             _ => Ok(None),
         };
         let asm = DeviceAssembly::with_lent_records(&dev, root, hsym, threads, wide, staging, structure, forms, lent, less)?;
@@ -487,7 +476,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
     }
 
     fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError> {
-        match self.reduction_in(Reduction::AtOnce, schur, hsym, threads, device_assembly) {
+        match self.reduction_in(GpuElimination::AtOnce, schur, hsym, threads, device_assembly) {
             Err(e @ GpuError::Memory(_)) => if self.make_room(schur, hsym, threads, device_assembly)? { Ok(()) } else { Err(e) },
             built => built,
         }
@@ -596,8 +585,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         self.schur.as_ref().map_or(1, |s| s.batches())
     }
 
-    fn forms_couplings(&self) -> bool {
-        self.split.is_some()
+    fn elimination(&self) -> Option<GpuElimination> {
+        self.elimination
     }
 
     fn has_route(&self) -> bool {

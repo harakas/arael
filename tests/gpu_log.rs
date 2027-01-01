@@ -175,7 +175,9 @@ fn a_solve_logs_what_its_gpu_does() {
     assert!(in_batches(&log).is_empty(), "{log:?}");
     let limited = GpuDevice::cpu().with_memory_limit(Some(gpu.peak_bytes() * 5 / 8));
     let (log, r) = solve_of(4000, supernodal().with_gpu(Some(limited)), true);
-    assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Loop);
+    let g = r.gpu.unwrap();
+    assert_eq!((g.work, g.elimination), (arael::simple_lm::GpuWork::Loop, Some(arael::simple_lm::GpuElimination::HessianBatches)));
+    assert!(log.iter().any(|(_, m)| m.starts_with("gpu: cpu:0 ") && m.ends_with(", variables eliminated in batches with their Hessian tiles")), "{log:?}");
     let lines = in_batches(&log);
     assert!(lines.len() == 1 && lines[0].contains("in 16 batches, and the Hessian's tiles between them and the others formed for one batch at a time: at once, "), "{lines:?}");
 
@@ -188,7 +190,8 @@ fn a_solve_logs_what_its_gpu_does() {
     ];
     for (opts, route) in cases {
         let (log, r) = solve(opts.with_gpu(Some(GpuDevice::cpu())), false);
-        assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Unused, "{route}");
+        let g = r.gpu.unwrap();
+        assert_eq!((g.work, g.elimination), (arael::simple_lm::GpuWork::Unused, None), "{route}");
         let warnings = unused(&log);
         assert_eq!(warnings.len(), 1, "{route}: {log:?}");
         assert!(warnings[0].starts_with("gpu: cpu:0 was given and is not used -- ") && warnings[0].contains(&format!("{route}, on the host.")), "{route}: {}", warnings[0]);

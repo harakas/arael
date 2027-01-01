@@ -708,6 +708,25 @@ enum class GpuSolve : uint32_t {
     Other = 4,
 };
 
+/// How a GPU eliminated the variables of a Schur solve
+/// (GpuReport::elimination). The solver takes the first of these that the
+/// GPU has the memory for (SparseOptions::gpu_memory_limit); each takes
+/// less memory and more time than the one before.
+enum class GpuElimination : uint32_t {
+    /// No variables were eliminated, or the solve did not use the GPU.
+    None = 0,
+    /// All of them at once.
+    AtOnce = 1,
+    /// In batches, one after another.
+    Batches = 2,
+    /// In batches, and the Hessian's tiles between the eliminated and the
+    /// kept variables are formed for one batch at a time, again in each
+    /// attempt. Only where the GPU assembles (GpuWork::Loop).
+    HessianBatches = 3,
+    /// A value newer than this interface.
+    Other = 4,
+};
+
 /// How much of a solve ran on its GPU (GpuReport::work).
 enum class GpuWork : uint32_t {
     /// Nothing. The solve took a route that runs on the host (the
@@ -770,6 +789,9 @@ struct GpuReport {
     GpuWide wide;
     /// How the GPU solved the system.
     GpuSolve solve;
+    /// How the GPU eliminated the variables of a Schur solve: at once, or
+    /// in batches where its memory was short.
+    GpuElimination elimination;
     /// Whether the system the GPU formed and solved is f32; otherwise it
     /// is in the wide scalar (docs/SOLVERS.md#precision).
     bool f32_system;

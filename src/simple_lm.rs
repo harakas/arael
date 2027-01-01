@@ -2213,6 +2213,16 @@ fn gpu_work(work: &GpuWork) -> Option<String> {
     }
 }
 
+/// The report's words for an elimination in batches; `None` for one at once,
+/// the usual case.
+fn gpu_batches(elimination: Option<GpuElimination>) -> Option<&'static str> {
+    match elimination? {
+        GpuElimination::AtOnce => None,
+        GpuElimination::Batches => Some("variables eliminated in batches"),
+        GpuElimination::HessianBatches => Some("variables eliminated in batches with their Hessian tiles"),
+    }
+}
+
 /// Log what a solve's GPU does, once its first compute has chosen the
 /// route: a warning when the GPU was given and the route does not run on
 /// it, and under `verbose` the device and its share of the work.
@@ -2279,17 +2289,18 @@ fn render_gpu(g: &GpuReport, style: Style) -> String {
         Some(GpuSolve::ConjugateGradients) => "conjugate gradients",
         None => "no solve",
     };
-    let notes = [
+    let mut notes = vec![
         work,
         solve.to_string(),
         format!("system in {}", if g.f32_system { "f32" } else { wide }),
-        format!(
-            "device pool peak {:.1} MB live, {:.1} MB reserved, {} buffers created",
-            g.peak_bytes as f64 / 1e6,
-            g.reserved_bytes as f64 / 1e6,
-            g.buffers_created
-        ),
     ];
+    notes.extend(gpu_batches(g.elimination).map(String::from));
+    notes.push(format!(
+        "device pool peak {:.1} MB live, {:.1} MB reserved, {} buffers created",
+        g.peak_bytes as f64 / 1e6,
+        g.reserved_bytes as f64 / 1e6,
+        g.buffers_created
+    ));
     out.push_str(&format!("            {}\n", style.paint("2", &notes.join(", "))));
     out
 }
@@ -6419,6 +6430,10 @@ pub struct GpuReport {
     /// How the GPU solved the system. `None` when the solve did not use
     /// the GPU.
     pub solve: Option<GpuSolve>,
+    /// How the GPU eliminated the variables of a Schur solve: at once, or
+    /// in batches where its memory was short. `None` when no variables
+    /// were eliminated, and when the solve did not use the GPU.
+    pub elimination: Option<GpuElimination>,
     /// Whether the system the GPU formed and solved (the reduced one, or
     /// the whole one) is `f32`; otherwise it is in the wide scalar. It is
     /// `f32` for an f32 solve without [`MixedPrecision`], and with
@@ -6450,6 +6465,7 @@ pub struct GpuReport {
 ///     integrated: false,
 ///     wide: GpuWide::F64,
 ///     solve: Some(GpuSolve::Factor { f32: false }),
+///     elimination: None,
 ///     f32_system: false,
 ///     work: GpuWork::Loop,
 ///     peak_bytes: 0,
@@ -6485,8 +6501,38 @@ impl fmt::Display for GpuReport {
             self.name,
             self.target,
             if self.integrated { ", integrated" } else { "" }
-        )
+        )?;
+        match gpu_batches(self.elimination) {
+            Some(batches) => write!(f, ", {batches}"),
+            None => Ok(()),
+        }
     }
+}
+
+/// How a GPU eliminated the variables of a Schur solve
+/// ([`GpuReport::elimination`]). The solver takes the first of these that
+/// the GPU has the memory for ([`GpuDevice::with_memory_limit`]); each
+/// takes less memory and more time than the one before.
+///
+/// ```ignore
+/// let gpu = GpuDevice::cuda(0).with_memory_limit(Some(6 << 30));
+/// let opts = SparseFaerOptions::default().with_policy(SchurPolicy::Force).with_gpu(Some(gpu));
+/// let r = model.solve_with(&mut SparseFaer::from_options(&opts), &cfg)?;
+/// if r.gpu.unwrap().elimination != Some(GpuElimination::AtOnce) {
+///     println!("6 GiB is less than the fastest solve takes");
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GpuElimination {
+    /// All of them at once.
+    AtOnce,
+    /// In batches, one after another.
+    Batches,
+    /// In batches, and the Hessian's tiles between the eliminated and the
+    /// kept variables are formed for one batch at a time, again in each
+    /// attempt. Only where the GPU assembles ([`GpuWork::Loop`]).
+    HessianBatches,
 }
 
 /// How a GPU solve solves its system on the device, the reduced one or the
@@ -8168,6 +8214,7 @@ impl<T> SparseFaer<T> {
             integrated: false,
             wide: gpu.wide(),
             solve: None,
+            elimination: None,
             f32_system: false,
             work: GpuWork::Unused,
             peak_bytes: gpu.peak_bytes(),
@@ -8181,6 +8228,7 @@ impl<T> SparseFaer<T> {
             report.target = arch.target.clone();
             report.integrated = arch.integrated;
             report.solve = Some(g.solve());
+            report.elimination = g.elimination();
             report.f32_system = g.f32_reduction();
             report.work = match &self.host_assembly {
                 Some(why) => GpuWork::Solves(why.clone()),
@@ -10445,7 +10493,7 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         #[cfg(feature = "gpu")]
         if vb && let Some(g) = self.gpu.solver.as_ref().filter(|g| g.batches() > 1) {
             let when = if planned > 1 { "the reduction" } else { "the assembly beside it" };
-            let formed = if g.forms_couplings() { ", and the Hessian's tiles between them and the others formed for one batch at a time" } else { "" };
+            let formed = if g.elimination() == Some(GpuElimination::HessianBatches) { ", and the Hessian's tiles between them and the others formed for one batch at a time" } else { "" };
             info!("gpu: the variables are eliminated in {} batches{formed}: at once, {when} takes more memory than is left", g.batches());
         }
         Ok(cost)

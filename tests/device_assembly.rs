@@ -3114,7 +3114,7 @@ fn an_f32_whole_system_solve_reports_its_systems_scalar() {
             let mut solver = arael::simple_lm::SparseFaer::<f32>::from_options(&opts);
             arael::simple_lm::lm_solve(&x, &mut solver, &mut s, &to_the_optimum()).unwrap();
             let report = solver.gpu_report().unwrap();
-            assert!(report.work == GpuWork::Loop && !solver.plan().unwrap().reduced, "{}", label(&d));
+            assert!(report.work == GpuWork::Loop && !solver.plan().unwrap().reduced && report.elimination.is_none(), "{}", label(&d));
             assert_eq!(report.f32_system, !wide, "{}, wide {wide}", label(&d));
         }
     }
@@ -6844,12 +6844,14 @@ fn an_image_staged_in_pageable_memory_solves_as_a_pinned_one() {
 /// the memory, and without the limit the same device solves at once again.
 #[test]
 fn a_solve_past_the_memory_limit_eliminates_in_batches() {
+    use arael::simple_lm::GpuElimination;
     let (solve, tight, limit, cost) = past_the_memory_limit(true, false);
     let small = f32_devices().remove(0).with_memory_limit(Some(limit / 20));
     let why = format!("{:?}", solve(&small).unwrap_err());
     assert!(why.contains("out of GPU memory") && why.contains("the limit set"), "{why}");
     // the limit is the value's the solve was given
-    let got = solve(&tight).unwrap();
+    let (got, elimination) = solve(&tight).unwrap();
+    assert_eq!(elimination, Some(GpuElimination::AtOnce));
     assert!((got - cost).abs() < 1e-3 * cost && tight.peak_bytes() > limit, "{got} against {cost}");
 }
 
@@ -6870,38 +6872,45 @@ fn conjugate_gradients_past_the_memory_limit_eliminate_in_batches() {
 /// Solves `make`'s model by `opts` without a memory limit and then under
 /// lower and lower ones, down to where the device has no memory for it: a
 /// solve within its limit ends where the one without does, to `tol`, and
-/// the first that does not is an error that names the memory. Returns the
-/// peak without a limit and the lowest limit that served.
+/// the first that does not is an error that names the memory. The report
+/// names a form that takes less memory as the limit falls, the smallest at
+/// the lowest. Returns the peak without a limit and the lowest limit that
+/// served.
 fn down_to_no_memory<T: Float, P: LmProblemInternals<T> + RootProblem<T> + arael::model::Model>(
     device: impl Fn() -> GpuDevice, make: impl Fn() -> P, opts: impl Fn(Option<&GpuDevice>) -> arael::simple_lm::SparseFaerOptions, tol: f64, what: &str,
 ) -> (usize, usize)
 where
     arael::simple_lm::SparseFaer<T>: arael::simple_lm::LmSolver<T>,
 {
-    use arael::simple_lm::SparseFaer;
+    use arael::simple_lm::{GpuElimination, SparseFaer};
     let cfg = arael::simple_lm::LmConfig::<T> { max_iters: 2, ..Default::default() };
     let solve = |gpu: &GpuDevice| {
         let mut solver = SparseFaer::<T>::from_options(&opts(Some(gpu)));
         let r = make().solve_with(&mut solver, &cfg)?;
         assert!(looped(solver.gpu_report()), "{what}");
-        Ok::<f64, arael::simple_lm::SolveFailure<T>>(r.end_cost.to_f64().unwrap())
+        let form = solver.gpu_report().unwrap().elimination.unwrap();
+        Ok::<_, arael::simple_lm::SolveFailure<T>>((r.end_cost.to_f64().unwrap(), form))
     };
     let free = device();
-    let (cost, peak) = (solve(&free).unwrap(), free.peak_bytes());
+    let ((cost, mut form), peak) = (solve(&free).unwrap(), free.peak_bytes());
+    assert_eq!(form, GpuElimination::AtOnce, "{what}");
     let (mut limit, mut served) = (peak, peak);
     loop {
         limit = limit * 7 / 8;
         // a device of its own: none of the memory another solve left
         let gpu = device().with_memory_limit(Some(limit));
         match solve(&gpu) {
-            Ok(got) => {
+            Ok((got, took)) => {
                 assert!((got - cost).abs() <= tol * cost.abs(), "{what}, {limit} bytes of {peak}: {got} against {cost}");
+                assert!(took as u8 >= form as u8, "{what}, {limit} bytes of {peak}: {took:?} after {form:?}");
+                form = took;
                 assert!(gpu.reserved_bytes() <= limit, "{what}: {} bytes held of {limit}", gpu.reserved_bytes());
                 served = limit;
             }
             Err(e) => {
                 let why = format!("{e:?}");
                 assert!(why.contains("out of GPU memory"), "{what}, {limit} bytes: {why}");
+                assert_eq!(form, GpuElimination::HessianBatches, "{what}");
                 return (peak, served);
             }
         }
@@ -6976,8 +6985,8 @@ fn rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
 /// of the memory that took, `assembly` on the device or on the host, with
 /// conjugate gradients (`cg`) or a factor. Returns the solve, the second
 /// device without its limit, the limit and the cost.
-fn past_the_memory_limit(assembly: bool, cg: bool) -> (impl Fn(&GpuDevice) -> Result<f64, arael::simple_lm::SolveFailure<f32>>, GpuDevice, usize, f64) {
-    use arael::simple_lm::{CgParams, SchurMethod, SparseFaer};
+fn past_the_memory_limit(assembly: bool, cg: bool) -> (impl Fn(&GpuDevice) -> Result<(f64, Option<arael::simple_lm::GpuElimination>), arael::simple_lm::SolveFailure<f32>>, GpuDevice, usize, f64) {
+    use arael::simple_lm::{CgParams, GpuElimination, SchurMethod, SparseFaer};
     // every camera sees every point: the pairs are most of the memory
     let (cameras, points, observations) = consistent_scene_seen::<f32>(121, 600, |_| 121, 5);
     let scene = SceneF { cameras, points, observations };
@@ -6989,16 +6998,19 @@ fn past_the_memory_limit(assembly: bool, cg: bool) -> (impl Fn(&GpuDevice) -> Re
         }
         let mut solver = SparseFaer::<f32>::from_options(&opts);
         let end = scene.clone().solve_with(&mut solver, &cfg)?.end_cost as f64;
+        let elimination = solver.gpu_report().unwrap().elimination;
         assert_eq!(looped(solver.gpu_report()), assembly);
-        Ok(end)
+        Ok((end, elimination))
     };
     let (free, tight) = (f32_devices().remove(0), f32_devices().remove(0));
     let what = label(&free);
-    let cost = solve(&free).unwrap();
+    let (cost, elimination) = solve(&free).unwrap();
+    assert_eq!(elimination, Some(GpuElimination::AtOnce), "{what}");
     let limit = free.peak_bytes() * 19 / 20;
     let limited = tight.clone().with_memory_limit(Some(limit));
     assert_eq!((limited.memory_limit(), tight.memory_limit()), (Some(limit), None));
-    let got = solve(&limited).unwrap_or_else(|e| panic!("{what}, {limit} bytes: {e:?}"));
+    let (got, elimination) = solve(&limited).unwrap_or_else(|e| panic!("{what}, {limit} bytes: {e:?}"));
+    assert_eq!(elimination, Some(GpuElimination::Batches), "{what}");
     assert!((got - cost).abs() < 1e-3 * cost, "{what}: {got} against {cost}");
     assert!(tight.reserved_bytes() <= limit, "{what}: {} bytes held of {limit}", tight.reserved_bytes());
     (solve, tight, limit, cost)

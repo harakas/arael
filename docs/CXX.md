@@ -623,7 +623,9 @@ stay intact.
 as a `gpu` block. Its `work` says how much ran there: `Loop`, the
 assembly, the damped solves and the LM loop; `Solves`, the damped
 solves, while the host assembled (`host_assembly` says why); `Unused`,
-nothing.
+nothing. Its `elimination` says how a Schur solve eliminated the
+variables: `AtOnce`, or in batches where the GPU's memory was short
+(`Batches`, `HessianBatches`), which takes more time.
 
 The GPU runs the block supernodal Cholesky, of the reduced system or
 of the whole one, and conjugate gradients on the formed reduced system

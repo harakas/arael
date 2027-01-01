@@ -1126,6 +1126,10 @@ pub struct CGpuReport {
     /// GpuSolve, how the GPU solved the system: 0 not at all (work 0),
     /// 1 an f64 factor, 2 an f32 factor, 3 conjugate gradients.
     pub solve: u32,
+    /// GpuElimination, how the GPU eliminated the variables of a Schur
+    /// solve: 0 none were, 1 at once, 2 in batches, 3 in batches with
+    /// their Hessian tiles.
+    pub elimination: u32,
     pub f32_system: bool,
     /// GpuWork: 0 unused, 1 the damped solves, 2 the assembly, the damped
     /// solves and the LM loop.
@@ -1409,7 +1413,7 @@ pub unsafe extern "C" fn decay_result_plan(d: *const ResultDetail, out: *mut CSc
 /// with `out` untouched for a solve without a GPU.
 #[no_mangle]
 pub unsafe extern "C" fn decay_result_gpu(d: *const ResultDetail, out: *mut CGpuReport) -> bool {
-    use arael::simple_lm::{HostAssembly, GpuBackend, GpuSolve, GpuWide, GpuWork};
+    use arael::simple_lm::{HostAssembly, GpuBackend, GpuElimination, GpuSolve, GpuWide, GpuWork};
     let dd = &*d;
     let Some(g) = &dd.result.gpu else { return false };
     // `_` arms: a value newer than this interface, its tag Other.
@@ -1435,6 +1439,13 @@ pub unsafe extern "C" fn decay_result_gpu(d: *const ResultDetail, out: *mut CGpu
             Some(GpuSolve::Factor { f32: false }) => 1,
             Some(GpuSolve::Factor { f32: true }) => 2,
             Some(GpuSolve::ConjugateGradients) => 3,
+            Some(_) => 4,
+        },
+        elimination: match g.elimination {
+            None => 0,
+            Some(GpuElimination::AtOnce) => 1,
+            Some(GpuElimination::Batches) => 2,
+            Some(GpuElimination::HessianBatches) => 3,
             Some(_) => 4,
         },
         f32_system: g.f32_system,
@@ -6086,6 +6097,10 @@ pub struct CGpuReport {
     /// GpuSolve, how the GPU solved the system: 0 not at all (work 0),
     /// 1 an f64 factor, 2 an f32 factor, 3 conjugate gradients.
     pub solve: u32,
+    /// GpuElimination, how the GPU eliminated the variables of a Schur
+    /// solve: 0 none were, 1 at once, 2 in batches, 3 in batches with
+    /// their Hessian tiles.
+    pub elimination: u32,
     pub f32_system: bool,
     /// GpuWork: 0 unused, 1 the damped solves, 2 the assembly, the damped
     /// solves and the LM loop.
@@ -6369,7 +6384,7 @@ pub unsafe extern "C" fn line_result_plan(d: *const ResultDetail, out: *mut CSch
 /// with `out` untouched for a solve without a GPU.
 #[no_mangle]
 pub unsafe extern "C" fn line_result_gpu(d: *const ResultDetail, out: *mut CGpuReport) -> bool {
-    use arael::simple_lm::{HostAssembly, GpuBackend, GpuSolve, GpuWide, GpuWork};
+    use arael::simple_lm::{HostAssembly, GpuBackend, GpuElimination, GpuSolve, GpuWide, GpuWork};
     let dd = &*d;
     let Some(g) = &dd.result.gpu else { return false };
     // `_` arms: a value newer than this interface, its tag Other.
@@ -6395,6 +6410,13 @@ pub unsafe extern "C" fn line_result_gpu(d: *const ResultDetail, out: *mut CGpuR
             Some(GpuSolve::Factor { f32: false }) => 1,
             Some(GpuSolve::Factor { f32: true }) => 2,
             Some(GpuSolve::ConjugateGradients) => 3,
+            Some(_) => 4,
+        },
+        elimination: match g.elimination {
+            None => 0,
+            Some(GpuElimination::AtOnce) => 1,
+            Some(GpuElimination::Batches) => 2,
+            Some(GpuElimination::HessianBatches) => 3,
             Some(_) => 4,
         },
         f32_system: g.f32_system,

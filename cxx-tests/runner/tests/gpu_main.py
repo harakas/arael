@@ -46,13 +46,16 @@ def solve(gpu, assembly):
     return f.solve_sparse(cfg, so)
 
 
-def show(tag, g):
+def show(tag, r):
+    g = r.gpu
     pi(tag + "_backend", int(g.backend))
     pi(tag + "_index", g.index)
     pi(tag + "_named", 1 if g.name and g.target else 0)
     pi(tag + "_integrated", 1 if g.integrated else 0)
     pi(tag + "_wide", int(g.wide))
     pi(tag + "_solve", int(g.solve))
+    pi(tag + "_reduced", 1 if r.plan.reduced else 0)
+    pi(tag + "_elimination", int(g.elimination))
     pi(tag + "_f32_system", 1 if g.f32_system else 0)
     pi(tag + "_work", int(g.work))
     pi(tag + "_host_assembly", int(g.host_assembly))
@@ -85,10 +88,10 @@ none = solve(fit.GpuBackend.NONE, True)
 pi("none", 1 if none.gpu is None else 0)
 timing("none", none)
 r = solve(fit.GpuBackend.CPU, True)
-show("on", r.gpu)
+show("on", r)
 timing("on", r)
 pi("on_report", 1 if "  gpu       cpu:0 " in r.report() else 0)
-show("off", solve(fit.GpuBackend.CPU, False).gpu)
+show("off", solve(fit.GpuBackend.CPU, False))
 
 # Conjugate gradients on the reduced system, on the device.
 f = fit.Fit()
@@ -104,6 +107,7 @@ r = f.solve_sparse(cfg, so)
 timing("cg", r)
 pi("cg_solve", int(r.gpu.solve))
 pi("cg_is_cg", 1 if r.gpu.solve == fit.GpuSolve.CONJUGATE_GRADIENTS else 0)
+pi("cg_elimination", int(r.gpu.elimination))
 pi("cg_work", int(r.gpu.work))
 pi("cg_iters", 1 if (r.plan.cg_iterations or 0) > 0 else 0)
 
