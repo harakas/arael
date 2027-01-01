@@ -23,7 +23,7 @@
 // an eliminated block's record (SE_*, SE_REC of them, in the table at SE),
 // of an observer's (SO_*, SO_REC, at SO) and of the expanded records of a
 // pair, of a kept block's observer
-// and of a kept block's tile entry (PX_*, PX_REC, KO_*, KO_REC, KT_*,
+// and of a kept block's tile entry (PX_*, KO_*, KO_REC, KT_*,
 // KT_REC, in a block of their own), of a part of a cut tile and of a cut
 // tile (PT_*, PT_REC, PC_*, PC_REC, tables of their own), the refinement
 // state's words (R_*) and flags (F_*) come from schur.rs as
@@ -269,6 +269,47 @@ DEVICE_INLINE void tile_products(THREAD R* acc, THREAD const u32* ij, u32 n, u32
 #define SIDE_AT(unit, g) (((unit) * TILE_GROUPS + (g)) * KW * EW)
 #endif
 
+// Words of a pair's record in a tile whose row block has the sizes word
+// `ca` and whose column block `cb` (SK_PAIR_DIMS).
+#define PAIR_WORDS(ca, cb) (((ca) & (cb) & PAIR_SHORT) ? 1u : ((cb) & PAIR_MIXED) ? PX_DIMS + 1u : PX_C_OFF + 1u)
+
+// A tile's pairs in the expanded records (k_schur_pairs), `words` each from
+// word `at` on. Two words: the value offsets of W_oa and of C_ob (PX_W_OFF,
+// PX_C_OFF). Three: and ob's sizes (PX_DIMS). One: the places of oa (low
+// half) and ob (high half) among their kept blocks' observers, whose W lie
+// one after another from `wa` (`wb`) on, `na` (`nb`) values each.
+struct TilePairs {
+    u32 at, words, wa, na, wb, nb;
+};
+DEVICE_INLINE TilePairs tile_pairs(u32 at, u32 ca, u32 cb, u32 wa, u32 wb) {
+    TilePairs s;
+    s.at = at;
+    s.words = PAIR_WORDS(ca, cb);
+    s.wa = wa;
+    s.na = DIMS_WO(ca) * DIMS_WE(ca);
+    s.wb = wb;
+    s.nb = DIMS_WO(cb) * DIMS_WE(cb);
+    return s;
+}
+
+// The value offsets of a tile's pair p: W_oa's in w, C_ob's in its array.
+struct PairOffs {
+    u32 a, b;
+};
+DEVICE_INLINE PairOffs pair_offs(GLOBAL const u32* px, TilePairs s, u32 p) {
+    PairOffs o;
+    if (s.words == 1u) {
+        const u32 x = px[s.at + p];
+        o.a = s.wa + (x & 0xffffu) * s.na;
+        o.b = s.wb + (x >> 16) * s.nb;
+    } else {
+        GLOBAL const u32* rec = px + s.at + s.words * p;
+        o.a = rec[PX_W_OFF];
+        o.b = rec[PX_C_OFF];
+    }
+    return o;
+}
+
 #if ROW_LANES
 // A row of W: EWX consecutive values, one load.
 struct Row {
@@ -286,7 +327,7 @@ struct Row {
 // K: KWX where the tile is KWX x KWX, the loops without conditions; 0 for
 // any other.
 template <u32 K>
-DEVICE_INLINE void sum_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 wc, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
+DEVICE_INLINE void sum_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 wc, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* px, TilePairs pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
     u32 rg = lane / KWX;
     u32 i = lane - rg * KWX;
     bool row_a = rg < ROW_PAIRS && (K != 0 || i < wr);
@@ -302,12 +343,10 @@ DEVICE_INLINE void sum_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n
         // the previous step's reads are done
         UNIT_BARRIER();
         if (p < p1 && (row_a || row_b)) {
-            GLOBAL const u32* rec = pairs + PX_REC * p;
-            u32 wa = rec[PX_W_OFF] + i * EWX;
-            u32 wb = rec[PX_C_OFF] + i * EWX;
-            if (row_a) ra = *(GLOBAL const Row*)(w + wa);
+            PairOffs o = pair_offs(px, pairs, p);
+            if (row_a) ra = *(GLOBAL const Row*)(w + o.a + i * EWX);
             if (row_b) {
-                Row rb = *(GLOBAL const Row*)(w + wb);
+                Row rb = *(GLOBAL const Row*)(w + o.b + i * EWX);
 #pragma unroll
                 for (u32 k = 0; k < EWX; k++) b[i * EWX + k] = rb.v[k];
             }
@@ -350,22 +389,23 @@ DEVICE_INLINE void sum_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n
 
 // Sums the pairs [p0, p1) of a tile of column word `cd` by sum_rows where
 // it has pairs and they are all EWX wide: whether it did.
-DEVICE_INLINE bool tile_by_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 cd, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
+DEVICE_INLINE bool tile_by_rows(THREAD R* acc, THREAD const u32* ij, u32 lane, u32 n, u32 wr, u32 cd, u32 p0, u32 p1, u32 first, u32 step, GLOBAL const u32* px, TilePairs pairs, GLOBAL const R* w, SHARED_PTR R* sh) {
     if (p0 >= p1 || (cd & PAIR_MIXED) || DIMS_WE(cd) != EWX) return false;
     u32 wc = DIMS_WO(cd);
-    if (wr == KWX && wc == KWX) sum_rows<KWX>(acc, ij, lane, n, wr, wc, p0, p1, first, step, pairs, w, sh);
-    else sum_rows<0>(acc, ij, lane, n, wr, wc, p0, p1, first, step, pairs, w, sh);
+    if (wr == KWX && wc == KWX) sum_rows<KWX>(acc, ij, lane, n, wr, wc, p0, p1, first, step, px, pairs, w, sh);
+    else sum_rows<0>(acc, ij, lane, n, wr, wc, p0, p1, first, step, px, pairs, w, sh);
     return true;
 }
 #endif
 
-// Each pair's expanded record (PX_REC words) for k_schur_tiles, grouped by
-// tile of S from the tile's first pair (ST_PAIR_PTR): of its observer of
-// the tile's row block (oa) the value offset of W in w, of its observer of
-// the column block (ob) the value offset of its coupling tile in h (with
-// ROOT_W, of its W in w); ob's sizes are the column's SK_PAIR_DIMS, or,
-// when the column's observers differ in sizes (PAIR_MIXED), written at
-// PAIR_SIDE_AT plus the pair's place. Once per structure, a thread a
+// Each pair's expanded record (PAIR_WORDS, as TilePairs reads it) for
+// k_schur_tiles, grouped by tile of S from the tile's first word
+// (ST_PAIR_PTR): of its observer of the tile's row block (oa) the value
+// offset of W in w, of its observer of the column block (ob) the value
+// offset of its coupling tile in h (with ROOT_W, of its W in w); ob's sizes
+// are the column's SK_PAIR_DIMS, or, when the column's observers differ in
+// sizes (PAIR_MIXED), in the record. Between two PAIR_SHORT blocks, the
+// observers' places instead of the offsets. Once per structure, a thread a
 // pair: its eliminated block found among the blocks' first pairs
 // (SE_PAIR_PTR), within the block its k-th pair, by ob then oa: (oa, ob) =
 // (first + i, first + j) with k = j (j + 1) / 2 + i, i <= j (so kept(oa) <=
@@ -417,10 +457,20 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
         }
     }
     GLOBAL const u32* rb = plan + H.w[SO] + SO_REC * ob;
-    u32 at = plan[H.w[ST_PAIR_PTR] + lo] + atomic_add(cnt + lo, 1u);
-    px[PX_REC * at + PX_W_OFF] = plan[H.w[SO] + SO_REC * oa + SO_W_OFF];
-    px[PX_REC * at + PX_C_OFF] = rb[COL_OFF];
-    if (plan[H.w[SK_PAIR_DIMS] + b] & PAIR_MIXED) px[H.w[PAIR_SIDE_AT] + at] = rb[SO_DIMS];
+    u32 wa = plan[H.w[SO] + SO_REC * oa + SO_W_OFF];
+    u32 ca = plan[H.w[SK_PAIR_DIMS] + a];
+    u32 cb = plan[H.w[SK_PAIR_DIMS] + b];
+    u32 words = PAIR_WORDS(ca, cb);
+    GLOBAL u32* rec = px + plan[H.w[ST_PAIR_PTR] + lo] + words * atomic_add(cnt + lo, 1u);
+    if (words == 1u) {
+        u32 pa = (wa - plan[H.w[SK_W_OFF] + a]) / (DIMS_WO(ca) * DIMS_WE(ca));
+        u32 pb = (rb[SO_W_OFF] - plan[H.w[SK_W_OFF] + b]) / (DIMS_WO(cb) * DIMS_WE(cb));
+        rec[0] = pa | pb << 16;
+    } else {
+        rec[PX_W_OFF] = wa;
+        rec[PX_C_OFF] = rb[COL_OFF];
+        if (words > PX_DIMS) rec[PX_DIMS] = rb[SO_DIMS];
+    }
 }
 
 // Registers uncapped where, capped to fit more blocks, the accumulators of
@@ -431,7 +481,7 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
 #else
 #define TILES_ENTRY KERNEL_THREADS(TILE_LANES * TILE_WARPS)
 #endif
-TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT pairs, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT s) {
+TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT px, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT s) {
     DYNAMIC_SHARED(R, ws_all);
     SHARED_PTR R* cs_all = ws_all + CS_AT;
     SHARED_PTR R* red = ws_all + RED_AT;
@@ -456,13 +506,15 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
     u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
     u32 copy = plan[H.w[ST_COPY_OFF] + t];
-    u32 p0 = plan[H.w[ST_PAIR_PTR] + t];
-    u32 p1 = plan[H.w[ST_PAIR_PTR] + t + 1];
     // the column block's word (SK_PAIR_DIMS): its width, the tile's
     // columns, and the sizes of the pairs' observers of it, or PAIR_MIXED
     // (a word per pair, k_schur_pairs)
     u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
     u32 wc = DIMS_WO(cd);
+    u32 at = plan[H.w[ST_PAIR_PTR] + t];
+    TilePairs pairs = tile_pairs(at, plan[H.w[SK_PAIR_DIMS] + a], cd, plan[H.w[SK_W_OFF] + a], plan[H.w[SK_W_OFF] + b]);
+    u32 p0 = 0u;
+    u32 p1 = (plan[H.w[ST_PAIR_PTR] + t + 1] - at) / pairs.words;
     bool diag = a == b;
     // the entries computed: a diagonal tile's upper ones, column by column
     u32 n = diag ? wr * (wr + 1) / 2 : wr * wc;
@@ -489,7 +541,7 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
         ij[m] = i | (j << 16);
     }
 #if ROW_LANES
-    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, split ? unit : 0u, split ? TILE_WARPS : 1u, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
+    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, split ? unit : 0u, split ? TILE_WARPS : 1u, px, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
 #endif
     // a unit's steps, every TILE_WARPS-th of a split tile
     u32 stride = (split ? TILE_WARPS : 1u) * TILE_GROUPS;
@@ -505,10 +557,10 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
         if (p < p1) {
             // the pair's expanded record (k_schur_pairs): W_oa's place and
             // C_ob's; ob's sizes (both observe the pair's eliminated block)
-            u32 pr = PX_REC * p;
-            woff = pairs[pr + PX_W_OFF];
-            cb = pairs[pr + PX_C_OFF];
-            u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
+            PairOffs o = pair_offs(px, pairs, p);
+            woff = o.a;
+            cb = o.b;
+            u32 db = (cd & PAIR_MIXED) ? px[pairs.at + pairs.words * p + PX_DIMS] : cd;
             we = DIMS_WE(db);
             tb = COL_TRANS(db);
             wb = wc;
@@ -584,14 +636,14 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
 // (schur.rs, tile_parts: the tile of two cameras with shared intrinsics
 // has a pair a point): the tile's pairs are cut into parts, and a block of
 // this kernel, shaped as k_schur_tiles', sums one part (`parts`, PT_REC
-// words a block: the tile, the part's pairs [PT_Q0, PT_Q1), the value
+// words a block: the tile, the part's pairs [PT_Q0, PT_Q1) of it, the value
 // offset of its sums). Its units take every TILE_WARPS-th step of the
 // part, as the units of a heavy tile there, and the first unit writes the
 // sum of W_oa C_ob^T over the part's pairs to `sums`, the entry (i, j) at
 // PT_OUT + i + j wr (a diagonal tile's upper entries only): neither H's
 // tile nor S is touched. k_schur_tile_finish adds a tile's parts. The
 // steps are k_schur_tiles': change both together.
-TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT parts, GLOBAL const u32* RESTRICT pairs, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT sums) {
+TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const u32* RESTRICT parts, GLOBAL const u32* RESTRICT px, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT w, GLOBAL R* RESTRICT sums) {
     DYNAMIC_SHARED(R, ws_all);
     SHARED_PTR R* cs_all = ws_all + CS_AT;
 #if TILE_WARPS > 1
@@ -606,11 +658,13 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
     SHARED_PTR R* ws = ws_all + SIDE_AT(unit, g);
     SHARED_PTR R* cs = cs_all + SIDE_AT(unit, g);
     u32 wr = plan[H.w[ST_WR] + t];
+    u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
-    bool diag = plan[H.w[ST_A] + t] == b;
-    // the column block's word, as in k_schur_tiles
+    bool diag = a == b;
+    // the column block's word and the tile's pairs, as in k_schur_tiles
     u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
     u32 wc = DIMS_WO(cd);
+    TilePairs pairs = tile_pairs(plan[H.w[ST_PAIR_PTR] + t], plan[H.w[SK_PAIR_DIMS] + a], cd, plan[H.w[SK_W_OFF] + a], plan[H.w[SK_W_OFF] + b]);
     u32 p0 = part[PT_Q0];
     u32 p1 = part[PT_Q1];
     u32 out = part[PT_OUT];
@@ -635,7 +689,7 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
         ij[m] = i | (j << 16);
     }
 #if ROW_LANES
-    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, unit, TILE_WARPS, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
+    if (tile_by_rows(acc, ij, lane, n, wr, cd, p0, p1, unit, TILE_WARPS, px, pairs, w, ws_all + SIDE_AT(unit, 0u))) p0 = p1;
 #endif
     u32 stride = TILE_WARPS * TILE_GROUPS;
     for (u32 q = p0 + unit * TILE_GROUPS; q < p1; q += stride) {
@@ -646,10 +700,10 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
         u32 tb = 0u;
         u32 wb = 0u;
         if (p < p1) {
-            u32 pr = PX_REC * p;
-            woff = pairs[pr + PX_W_OFF];
-            cb = pairs[pr + PX_C_OFF];
-            u32 db = (cd & PAIR_MIXED) ? pairs[H.w[PAIR_SIDE_AT] + p] : cd;
+            PairOffs o = pair_offs(px, pairs, p);
+            woff = o.a;
+            cb = o.b;
+            u32 db = (cd & PAIR_MIXED) ? px[pairs.at + pairs.words * p + PX_DIMS] : cd;
             we = DIMS_WE(db);
             tb = COL_TRANS(db);
             wb = wc;

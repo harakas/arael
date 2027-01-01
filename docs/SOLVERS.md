@@ -1164,6 +1164,13 @@ memory: 0, 1, 2, ..., one value throughout, equal steps, or a copy of
 another array. Observations sorted by point, or by camera, give more of
 them than shuffled ones.
 
+The reduced system is formed from a list of pairs: two kept blocks
+coupled to the same eliminated block, in bundle adjustment two images
+that see a point. In a large problem the list takes more GPU memory than
+anything else. A pair takes 4 bytes when each of its two kept blocks has
+at most 65536 couplings, all of one size, and 8 to 12 bytes otherwise
+(`GpuSchurParams::short_pairs`).
+
 The host always does the analysis: the structure, the ordering and the
 symbolic factorization. `SolveOrdering::Auto` can order a reduced system
 differently on a GPU than on the host, as fits a GPU's factorization;

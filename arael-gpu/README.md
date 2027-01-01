@@ -132,6 +132,7 @@ discrete GPU and integrated an integrated GPU or the CPU device.
 | `split_pairs` | a tile of more pairs takes a whole block | 128 |
 | `part_pairs` | a tile of more pairs is formed in parts, a block each, beside the other tiles; 0 never | 4096 |
 | `min_part_pairs` | the fewest pairs a part takes: a small reduction, one that does not fill the device, cuts its tiles at half again its balanced share of time, down to this | 128 |
+| `short_pairs` | pairs of two kept blocks of at most this many observers each, all of one size, take 4 bytes instead of 8 (with `root_w`); 0 none | 65536 |
 | `tile_order` | the order the blocks take the tiles in: `TileOrder::Pairs`, by pair count, or `TileOrder::Columns`, by the columns of S in a numbering of the kept blocks where neighbours share the most eliminated blocks | `Columns` discrete and Apple, `Pairs` other integrated |
 | `tile_groups` | lane groups per unit: 1, 2, 4 or 8 | 1 or 2, by the tiles; 1 on Apple where all are summed by rows (`row_lanes`) |
 | `f32_reduction` | whether the reduction computes in f32 | off |

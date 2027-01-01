@@ -64,9 +64,10 @@ pub(crate) const ST_WC: usize = 4;
 pub(crate) const ST_A: usize = 5;
 pub(crate) const ST_B: usize = 6;
 pub(crate) const ST_COPY_OFF: usize = 7;
-/// Per tile of S: its first pair (two observers of one eliminated block:
-/// a term of the tile), the next tile's the end; the pairs themselves are
-/// written on the device (`k_schur_pairs`).
+/// Per tile of S: where its pairs start (two observers of one eliminated
+/// block: a term of the tile), the next tile's the end. In a [`SchurPlan`]
+/// counted in pairs, on the device in words of the pairs' records
+/// ([`pair_places`]), which the device writes (`k_schur_pairs`).
 pub(crate) const ST_PAIR_PTR: usize = 8;
 /// Per observer: its kept block.
 pub(crate) const OBS_KEPT: usize = 9;
@@ -87,13 +88,16 @@ pub(crate) const SE_PAIR_PTR: usize = 17;
 /// when they differ, the block's width with [`PAIR_MIXED`]; for a block
 /// without observers, its width. The width is in the low byte in every
 /// case: the tile kernels take a tile's columns from it.
+/// [`PAIR_SHORT`] is added on the device ([`pair_places`]).
 pub(crate) const SK_PAIR_DIMS: usize = 18;
-/// Not an array's offset, a value: pair p of a column of [`PAIR_MIXED`]
-/// has its sizes at word p plus this of the pairs' block.
-pub(crate) const PAIR_SIDE_AT: usize = 19;
+/// Per kept block: the value offset in w of its first observer's W, the
+/// others' follow in the order of [`SK_OBS`].
+pub(crate) const SK_W_OFF: usize = 19;
 pub(crate) const SHEADER: usize = 32;
 /// In [`SK_PAIR_DIMS`]: the block's observers differ in sizes.
 pub(crate) const PAIR_MIXED: u32 = 1 << 31;
+/// In [`SK_PAIR_DIMS`]: 16 bits name one of the block's observers.
+pub(crate) const PAIR_SHORT: u32 = 1 << 30;
 
 // The words of a pair's expanded record, what `k_schur_tiles` needs of the
 // pair's observers (oa of the tile's row block, ob of its column block),
@@ -102,14 +106,19 @@ pub(crate) const PAIR_MIXED: u32 = 1 << 31;
 // records) into a block of their own, so the tile kernel reads a pair in
 // one step and the host neither builds nor uploads the pairs. ob's sizes
 // are its column block's (SK_PAIR_DIMS), or, when the block's observers
-// differ in sizes, a word per pair after the records (PAIR_SIDE_AT): a
-// word for each pair from the first such column's to the last one's end.
+// differ in sizes, the record's third word. Between two blocks of
+// PAIR_SHORT a record is one word: the places of oa (low half) and ob
+// (high half) among their blocks' observers, which SK_W_OFF and the
+// blocks' sizes turn into offsets.
 /// The value offset of W_oa in w.
 pub(crate) const PX_W_OFF: usize = 0;
 /// The value offset of ob's coupling tile in h, or of W_ob in w
 /// ([`GpuSchurParams::root_w`]).
 pub(crate) const PX_C_OFF: usize = 1;
-pub(crate) const PX_REC: usize = 2;
+/// ob's sizes ([`so_dims`]), in a column of [`PAIR_MIXED`].
+pub(crate) const PX_DIMS: usize = 2;
+/// The words of a pair's record with its offsets, without sizes.
+pub(crate) const PX_OFFS: usize = 2;
 
 // The words of a kept block's observer's expanded record, what
 // `k_schur_rhs` needs of the observer and its eliminated block, one per
@@ -148,7 +157,7 @@ pub(crate) const KT_REC: usize = 3;
 // The words of a part's record:
 /// Its tile.
 pub(crate) const PT_TILE: usize = 0;
-/// Its first pair and the end of its pairs, among the pairs' records.
+/// Its first pair and the end of its pairs, among the tile's.
 pub(crate) const PT_Q0: usize = 1;
 pub(crate) const PT_Q1: usize = 2;
 /// The value offset of its sums in the scratch array: the tile's rows
@@ -298,6 +307,13 @@ pub struct GpuSchurParams {
     /// ([`part_pairs`](Self::part_pairs)); at or above `part_pairs` the
     /// cut is `part_pairs` on every reduction. Default 128.
     pub min_part_pairs: u32,
+    /// The most observers a kept block may have for its pairs to be kept
+    /// short: a pair of two such blocks takes 4 bytes of device memory
+    /// instead of 8, a place of 16 bits for each observer. It needs
+    /// observers of one size in each block and [`root_w`](Self::root_w);
+    /// the other pairs take 8 bytes. At most 65536 counts, 0 keeps no pair
+    /// short. Default 65536.
+    pub short_pairs: u32,
     /// The order the blocks take the tiles in, with several units a block.
     /// `None` (the default) takes the device's ([`Self::tile_order_on`]).
     pub tile_order: Option<TileOrder>,
@@ -421,7 +437,7 @@ impl GpuSchurParams {
 
 impl Default for GpuSchurParams {
     fn default() -> Self {
-        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, tile_order: None, tile_groups: None, f32_reduction: false, root_w: None, row_lanes: true, kept_warps: None, threads: 1 }
+        GpuSchurParams { tile_warps: None, split_pairs: 128, part_pairs: 4096, min_part_pairs: 128, short_pairs: SHORT_PLACES, tile_order: None, tile_groups: None, f32_reduction: false, root_w: None, row_lanes: true, kept_warps: None, threads: 1 }
     }
 }
 
@@ -508,7 +524,7 @@ fn check_values(array: &str, values: u64) -> Result<(), GpuError> {
     Ok(())
 }
 
-/// Byte offsets in the expanded records, after the pairs and their size words.
+/// Byte offsets in the expanded records, after the pairs' words.
 struct Records {
     kobs_at: usize,
     kt_at: usize,
@@ -517,10 +533,11 @@ struct Records {
 }
 
 impl Records {
-    /// Count in words before narrowing any offset. A pair count that
-    /// fits in usize can still overflow when converted to words or bytes.
-    fn new(np: usize, side: usize, no: usize, nkt: usize, nt: usize) -> Result<Self, GpuError> {
-        let kobs = PX_REC as u128 * np as u128 + side as u128;
+    /// The offsets for `np` pairs of `pair_words` words in all. Counted in
+    /// words before narrowing any offset: a pair count that fits in usize
+    /// can still overflow when converted to words or bytes.
+    fn new(np: usize, pair_words: u128, no: usize, nkt: usize, nt: usize) -> Result<Self, GpuError> {
+        let kobs = pair_words;
         let kt = kobs + KO_REC as u128 * no as u128;
         let cur = kt + KT_REC as u128 * nkt as u128;
         let words = cur + nt as u128;
@@ -675,11 +692,6 @@ pub(crate) struct SchurPlan {
     pub elim_blk: Vec<u32>,
     /// The pairs.
     pub np: usize,
-    /// The pairs whose sizes are kept a word each, after the pairs'
-    /// records: from the first pair of the first kept block whose
-    /// observers differ in sizes to the last such block's end
-    /// ([`PAIR_SIDE_AT`]).
-    pub side: usize,
 }
 
 /// Before an observer: no sizes seen yet ([`meet`]).
@@ -755,15 +767,16 @@ impl SchurPlan {
     /// Check the counts before allocating tables or computing u32 prefixes.
     fn plan_words(ne: usize, no: usize, nk: usize, nt: usize, np: usize) -> Result<Vec<u32>, GpuError> {
         // At least one kept entry per tile, even before mixed sizes and
-        // off-diagonal entries are known. With two words per pair, this
-        // bounds both m * (m + 1) in PlanRange and every pair prefix by u32.
-        Records::new(np, 0, no, nt, nt)?;
+        // off-diagonal entries are known. Two words per pair, also where
+        // the records take one (PAIR_SHORT): this bounds both m * (m + 1)
+        // in PlanRange and every pair prefix by u32.
+        Records::new(np, PX_OFFS as u128 * np as u128, no, nt, nt)?;
         // The plan's words: the header, then the eliminated blocks' and the
         // observers' records, then a word per tile in six arrays and the
         // tiles' pair pointers, the observers' kept blocks and the kept
         // blocks' observers, the kept blocks' tables, the eliminated
-        // blocks' pair pointers and the kept blocks' pair sizes. Laid out
-        // once here, every region written in place.
+        // blocks' pair pointers, the kept blocks' pair sizes and places in
+        // W. Laid out once here, every region written in place.
         let (ne, no, nk, nt) = (ne as u128, no as u128, nk as u128, nt as u128);
         let packed = [
             (SE, SE_REC as u128 * (ne + 1)),
@@ -784,6 +797,7 @@ impl SchurPlan {
             (SK_T_PTR, nk + 1),
             (SE_PAIR_PTR, ne + 1),
             (SK_PAIR_DIMS, nk),
+            (SK_W_OFF, nk),
         ];
         let words = SHEADER as u128 + packed.iter().map(|p| p.1).sum::<u128>();
         // SB_ITEMS starts on the next 256-byte boundary.
@@ -826,7 +840,8 @@ impl SchurPlan {
         let (k_orig, rest) = rest.split_at_mut(nk);
         let (k_w, rest) = rest.split_at_mut(nk);
         let (k_t_ptr, rest) = rest.split_at_mut(nk + 1);
-        let (e_pair_ptr, k_dims) = rest.split_at_mut(ne + 1);
+        let (e_pair_ptr, rest) = rest.split_at_mut(ne + 1);
+        let (k_dims, k_w_off) = rest.split_at_mut(nk);
 
         // The eliminated blocks by ranges of about equal observers, on up
         // to `threads` threads: first each range's sums, from which every
@@ -930,6 +945,7 @@ impl SchurPlan {
         let mut w_at = 0u32;
         for k in 0..nk {
             let (mut m, mut dims) = (0u32, UNSEEN);
+            k_w_off[k] = w_at;
             for at in kat.iter_mut() {
                 let [c, w, d] = at[k];
                 at[k] = [k_obs_ptr[k] + m, w_at, 0];
@@ -989,18 +1005,6 @@ impl SchurPlan {
             t_pair_ptr[t + 1] = t_pair_ptr[t] + sym.tile_pairs[t];
         }
         assert_eq!(t_pair_ptr[nt] as usize, np, "the reduction counted its pairs");
-        // a word of sizes per pair after the pairs' records, from the first
-        // pair of the first column whose observers differ in sizes to the
-        // last one's end: a column's pairs are one stretch of the pairs
-        // (ST_PAIR_PTR). The size offset fits by the initial record check.
-        let col_pairs = |k: usize| t_pair_ptr[k_t_ptr[k] as usize] as usize..t_pair_ptr[k_t_ptr[k + 1] as usize] as usize;
-        let mut mixed = (0..nk).filter(|&k| k_dims[k] & PAIR_MIXED != 0);
-        let span = match (mixed.next(), mixed.last()) {
-            (Some(a), b) => col_pairs(a).start..col_pairs(b.unwrap_or(a)).end,
-            (None, _) => 0..0,
-        };
-        let side = span.len();
-        buf[PAIR_SIDE_AT] = (PX_REC * np - span.start) as u32;
         let ew_cap = round_cap(ew_max);
         let kw_cap = round_cap(kw_max);
         Ok(SchurPlan {
@@ -1021,9 +1025,56 @@ impl SchurPlan {
             kw_max,
             elim_blk,
             np,
-            side,
         })
     }
+}
+
+/// The most observers 16 bits name.
+const SHORT_PLACES: u32 = 1 << 16;
+
+/// The words of a pair's record in a tile whose row block has the sizes
+/// word `ca` and whose column block `cb` ([`SK_PAIR_DIMS`]), as the
+/// kernels' `PAIR_WORDS`.
+fn pair_words(ca: u32, cb: u32) -> usize {
+    if ca & cb & PAIR_SHORT != 0 {
+        1
+    } else if cb & PAIR_MIXED != 0 {
+        PX_OFFS + 1
+    } else {
+        PX_OFFS
+    }
+}
+
+/// Turns the plan (`words`, `nt` tiles, `nk` kept blocks) from counts of
+/// pairs to the places of their records, and returns the records' words:
+/// [`PAIR_SHORT`] is set on the kept blocks of at most `short` observers,
+/// all of one size (`short` 0: on none), and the tiles' pairs
+/// ([`ST_PAIR_PTR`]) then start at a word of the records. Where the words
+/// exceed u32 the plan is not usable. Once, after the last function that
+/// counts a tile's pairs.
+///
+/// ```ignore
+/// // tiles of 3 and 2 pairs, only the first between two short blocks:
+/// // the tiles' pairs at 0, 3 and 5 become words 0, 3 and 7
+/// assert_eq!(pair_places(&mut words, 2, 2, 65536), 7);
+/// ```
+fn pair_places(words: &mut [u32], nt: usize, nk: usize, short: u32) -> u64 {
+    let [ptr, rows, cols, dims, obs] = [ST_PAIR_PTR, ST_A, ST_B, SK_PAIR_DIMS, SK_OBS_PTR].map(|slot| words[slot] as usize);
+    for k in 0..nk {
+        let observers = words[obs + k + 1] - words[obs + k];
+        if (1..=short.min(SHORT_PLACES)).contains(&observers) && words[dims + k] & PAIR_MIXED == 0 {
+            words[dims + k] |= PAIR_SHORT;
+        }
+    }
+    let (mut first, mut at) = (words[ptr], 0u64);
+    for t in 0..nt {
+        let end = words[ptr + t + 1];
+        let size = |blocks: usize| words[dims + words[blocks + t] as usize];
+        at += (end - first) as u64 * pair_words(size(rows), size(cols)) as u64;
+        words[ptr + t + 1] = at as u32;
+        first = end;
+    }
+    at
 }
 
 /// What the kernels over a reduction's plan share: the plan's header, the
@@ -1245,9 +1296,8 @@ pub struct GpuSchur<D: Device> {
     ints: D::Block,
     /// The plan's header, as the kernels take it: a launch parameter.
     header: [u32; SHEADER],
-    /// The pairs' expanded records ([`PX_REC`] words each), for
-    /// `k_schur_tiles`, then the sizes of the pairs whose column's
-    /// observers differ in sizes ([`PAIR_SIDE_AT`]); from byte `kobs_at` on the kept blocks'
+    /// The pairs' expanded records (one to three words each,
+    /// [`pair_words`]), for `k_schur_tiles`; from byte `kobs_at` on the kept blocks'
     /// observers' ([`KO_REC`] words each), for `k_schur_rhs`; from byte
     /// `kt_at` on the kept blocks' tile entries' ([`KT_REC`] words each),
     /// for `k_symv_sub`.
@@ -1395,7 +1445,6 @@ impl<D: Device> GpuSchur<D> {
         }
         let (kt_ptr_words, kt_words) = tiles_by_kept_block(&p);
         let (no, nkt, nt) = (p.no as usize, kt_words.len(), p.nt as usize);
-        let Records { kobs_at, kt_at, cur_at, bytes: record_bytes } = Records::new(p.np, p.side, no, nkt, nt)?;
         // the warps a kept block takes in the kernels whose lanes are its
         // rows: the reduced right-hand side over its observers, the
         // residual over its tile entries
@@ -1420,6 +1469,9 @@ impl<D: Device> GpuSchur<D> {
         let tile_order = params.tile_order_on(dev.arch());
         let blocks = tile_blocks(&words, p.nt as usize, p.nk as usize, tile_warps as usize, params.split_pairs, part_size, tile_order, at_once);
         check_words("tile blocks", p.np, blocks.len() as u128)?;
+        // places among a block's W find C_ob only where it is read from w
+        let pair_words = pair_places(&mut words, nt, p.nk as usize, if root_w { params.short_pairs } else { 0 });
+        let Records { kobs_at, kt_at, cur_at, bytes: record_bytes } = Records::new(p.np, pair_words as u128, no, nkt, nt)?;
         let tile_blocks = (blocks.len() / (tile_warps as usize + 1)) as u32;
         // the tile blocks, a word holding 1, the kept blocks' tile lists
         // and the cut tiles' tables follow the plan's words, each from a
@@ -1477,21 +1529,18 @@ impl<D: Device> GpuSchur<D> {
             tile_parts, tile_finish,
         };
         let header: [u32; SHEADER] = words[..SHEADER].try_into().expect("the plan's header");
-        // the expanded records of the pairs (and the sizes of the pairs of
-        // columns whose observers differ in sizes), the kept blocks'
+        // the expanded records of the pairs, the kept blocks'
         // observers and the kept blocks' tile entries, written on the
         // device from the plan, and the tiles' pair counters the pairs'
         // writing takes
         let expanded = dev.alloc(record_bytes)?;
         dev.describe(&expanded, "schur.expanded", &|| {
             vec![
-                Section::u32s("pairs", 0, PX_REC * p.np).record(PX_REC).doc(
-                    "per pair, by tile (ST_PAIR_PTR), a tile's in no fixed order: W's value offset in w of its observer of the tile's row \
-                     block, the coupling tile's value offset in h of its observer of the column block (with root_w, W's in w)",
-                ),
-                Section::u32s("pair_sizes", 4 * PX_REC * p.np, p.side).doc(
-                    "from the first pair of the first column whose observers differ in sizes (PAIR_MIXED) to the last one's end, at word \
-                     PAIR_SIDE_AT plus the pair: the sizes of its observer of the column block (of a PAIR_MIXED column)",
+                Section::u32s("pairs", 0, pair_words as usize).doc(
+                    "per pair, by tile (ST_PAIR_PTR), a tile's in no fixed order. Two words: W's value offset in w of its observer of the \
+                     tile's row block, the coupling tile's value offset in h of its observer of the column block (with root_w, W's in w); \
+                     a third, the latter's sizes, where the column block is PAIR_MIXED. Between two PAIR_SHORT blocks one word: the \
+                     observers' places in their blocks' lists, 16 bits each",
                 ),
                 Section::u32s("kept_obs", kobs_at, KO_REC * no).record(KO_REC).doc(
                     "per entry of SK_OBS (the observers by kept block): the observer's sizes, its coupling tile's value offset in h, its \
@@ -1513,7 +1562,7 @@ impl<D: Device> GpuSchur<D> {
                 Section::u32s("kt", kt_list, kt_words.len()).doc("the tiles of S touching each kept block (tile index * 2, +1 when the block is the tile's column)"),
                 Section::u32s("tile_parts", parts_at, cut.parts.len())
                     .record(PT_REC)
-                    .doc("k_schur_tile_parts' blocks: per part of a cut tile its tile, its first pair and its pairs' end, the value offset of its sums in part_sums"),
+                    .doc("k_schur_tile_parts' blocks: per part of a cut tile its tile, its first pair and its pairs' end among the tile's, the value offset of its sums in part_sums"),
                 Section::u32s("cut_tiles", cut_at, cut.tiles.len())
                     .record(PC_REC)
                     .doc("k_schur_tile_finish's blocks: per cut tile the tile, the value offset of its first part's sums and its parts"),
@@ -2219,7 +2268,7 @@ fn plan_sections(words: &[u32]) -> Vec<Section> {
         (ST_A, "ST_A", "per tile of S: its row kept block"),
         (ST_B, "ST_B", "per tile of S: its column kept block"),
         (ST_COPY_OFF, "ST_COPY_OFF", "per tile of S: the value offset in h of the kept-kept tile behind it, or NONE"),
-        (ST_PAIR_PTR, "ST_PAIR_PTR", "per tile of S: its first pair"),
+        (ST_PAIR_PTR, "ST_PAIR_PTR", "per tile of S: its pairs' first word"),
         (OBS_KEPT, "OBS_KEPT", "per observer: its kept block"),
         (SK_OBS_PTR, "SK_OBS_PTR", "per kept block: its first entry in SK_OBS"),
         (SK_OBS, "SK_OBS", "the observers grouped by kept block"),
@@ -2228,7 +2277,12 @@ fn plan_sections(words: &[u32]) -> Vec<Section> {
         (SK_W, "SK_W", "per kept block: its width"),
         (SK_T_PTR, "SK_T_PTR", "per kept block: its first tile of S, its column's"),
         (SE_PAIR_PTR, "SE_PAIR_PTR", "per eliminated block: its first pair in k_schur_pairs' threads"),
-        (SK_PAIR_DIMS, "SK_PAIR_DIMS", "per kept block: the sizes all its observers share, or its width with PAIR_MIXED when they differ"),
+        (
+            SK_PAIR_DIMS,
+            "SK_PAIR_DIMS",
+            "per kept block: the sizes all its observers share, or its width with PAIR_MIXED when they differ; PAIR_SHORT where 16 bits name an observer",
+        ),
+        (SK_W_OFF, "SK_W_OFF", "per kept block: the value offset in w of its first observer's W"),
     ];
     let mut sections = crate::plan_sections(words, SHEADER, &slots);
     for s in &mut sections {
@@ -2351,15 +2405,15 @@ struct CutTiles {
 /// [`GpuError::Limit`] when the part records or sums exceed 32-bit offsets.
 ///
 /// ```ignore
-/// // a tile of 10 pairs from pair 100 on, at 4 pairs a part: 3 parts
-/// // [100, 104), [104, 107), [107, 110)
+/// // a tile of 10 pairs, at 4 pairs a part: 3 parts
+/// // [0, 3), [3, 6), [6, 10)
 /// ```
 fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, GpuError> {
     let at = |slot: usize, n: usize| &words[words[slot] as usize..][..n];
     let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
     let mut cut = CutTiles::default();
     for t in 0..nt {
-        let (p0, pairs) = (ptr[t], ptr[t + 1] - ptr[t]);
+        let pairs = ptr[t + 1] - ptr[t];
         if !is_cut(pairs, part_pairs) {
             continue;
         }
@@ -2374,7 +2428,7 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
         cut.tiles.extend_from_slice(&[t as u32, cut.values as u32, n]);
         for k in 0..n {
             // part k of n takes the pairs from k pairs / n to (k + 1) pairs / n
-            let q = |k: u32| p0 + (k as u64 * pairs as u64 / n as u64) as u32;
+            let q = |k: u32| (k as u64 * pairs as u64 / n as u64) as u32;
             cut.parts.extend_from_slice(&[t as u32, q(k), q(k + 1), (cut.values + k as usize * values) as u32]);
         }
         cut.values = end as usize;
@@ -2847,11 +2901,12 @@ fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32, root_w:
             ("SK_T_PTR", SK_T_PTR),
             ("SE_PAIR_PTR", SE_PAIR_PTR),
             ("SK_PAIR_DIMS", SK_PAIR_DIMS),
-            ("PAIR_SIDE_AT", PAIR_SIDE_AT),
+            ("SK_W_OFF", SK_W_OFF),
             ("PAIR_MIXED", PAIR_MIXED as usize),
-            ("PX_REC", PX_REC),
+            ("PAIR_SHORT", PAIR_SHORT as usize),
             ("PX_W_OFF", PX_W_OFF),
             ("PX_C_OFF", PX_C_OFF),
+            ("PX_DIMS", PX_DIMS),
             ("KO_REC", KO_REC),
             ("KO_DIMS", KO_DIMS),
             ("KO_C_OFF", KO_C_OFF),
@@ -3221,7 +3276,7 @@ mod tests {
                 assert!(pairs(t) > part_pairs, "tile {t} of {} pairs cut at {part_pairs}", pairs(t));
                 assert_eq!(n, pairs(t).div_ceil(part_pairs), "the fewest parts");
                 assert_eq!(c[PC_OUT] as usize, values, "a tile's sums follow the tile's before it");
-                let mut q = ptr[t];
+                let mut q = 0;
                 let (mut least, mut largest) = (u32::MAX, 0);
                 for k in 0..n {
                     let r = part.next().expect("a part's record");
@@ -3232,7 +3287,7 @@ mod tests {
                     q = r[PT_Q1];
                     values += (wr[t] * wc[t]) as usize;
                 }
-                assert_eq!(q, ptr[t + 1], "the parts end at the tile's last pair");
+                assert_eq!(q, pairs(t), "the parts end at the tile's last pair");
                 assert!(least >= 1 && largest <= part_pairs && largest - least <= 1, "tile {t}: parts of {least} to {largest} pairs at {part_pairs}");
                 covered[t] += 1;
             }
@@ -3367,7 +3422,7 @@ mod tests {
         let mut s_cpu = sym.alloc_s::<f64>();
         let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
         schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
-        assert_eq!(SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap().side == 0, uniform);
+        assert_eq!(mixed_blocks(&SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap()).is_empty(), uniform);
         for wide in wides(&**dev) {
             for order in [TileOrder::Pairs, TileOrder::Columns] {
                 for (warps, split_pairs, part_pairs) in [(Some(4), 128, 4096), (Some(4), 5, 0), (Some(2), 5, 40), (None, 128, 50)] {
@@ -3464,7 +3519,7 @@ mod tests {
             let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
             schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
             let plan = || SchurPlan::reduction(&sym, hs, 1, PLAN_MIN_OBSERVERS).unwrap();
-            assert!(plan().side == 0 && sym.elim_w().iter().all(|&w| w == 3), "a shared block of {shared}: pairs of one width");
+            assert!(mixed_blocks(&plan()).is_empty() && sym.elim_w().iter().all(|&w| w == 3), "a shared block of {shared}: pairs of one width");
             for (wide, f32_reduction) in wides(&*dev).into_iter().flat_map(|w| [(w, false), (w, true)]) {
                 for lanes in [32, 64].into_iter().filter(|&l| l >= dev.arch().warp) {
                     for (warps, groups, split_pairs, part_pairs) in [(1, 1, 128, 0), (1, 2, 128, 0), (4, 1, 128, 0), (4, 2, 3, 0), (1, 1, 128, 10), (3, 1, 128, 7)] {
@@ -3840,25 +3895,34 @@ mod tests {
         }
     }
 
+    /// The plan's kept blocks whose observers differ in sizes.
+    fn mixed_blocks(p: &SchurPlan) -> Vec<usize> {
+        let dims = &p.words[p.words[SK_PAIR_DIMS] as usize..][..p.nk as usize];
+        (0..dims.len()).filter(|&k| dims[k] & PAIR_MIXED != 0).collect()
+    }
+
     /// The device writes every pair's expanded record once per structure,
     /// grouped by tile of S in storage order: a tile (a, b) holds every
     /// pair (oa, ob) of one eliminated block's observers with kept(oa) = a
     /// and kept(ob) = b, in no fixed order, as W's offset of oa, the
     /// coupling tile's offset of ob (with S from W alone, W's offset of
-    /// ob) and ob's sizes: the column's
-    /// (SK_PAIR_DIMS) where the column's observers share them, else a word
-    /// of the pair's own (PAIR_SIDE_AT). The column's word holds its width
-    /// in either case. The plan counts the pairs by tile (ST_PAIR_PTR) and
-    /// names each observer's kept block (OBS_KEPT), each column's first
-    /// tile (SK_T_PTR) and each eliminated block's first pair
-    /// (SE_PAIR_PTR). Landmarks of two widths on both sides of the poses
-    /// give poses whose observers differ in sizes; landmarks of one width
-    /// before the poses, none.
+    /// ob) and ob's sizes: the column's (SK_PAIR_DIMS) where the column's
+    /// observers share them, else the record's third word. With S from W
+    /// alone a tile of two blocks of one size each and of few enough
+    /// observers holds the observers' places in a word instead. The plan
+    /// counts the pairs by tile (ST_PAIR_PTR) and names each observer's
+    /// kept block (OBS_KEPT), each column's first tile (SK_T_PTR) and each
+    /// eliminated block's first pair (SE_PAIR_PTR). Landmarks of two widths
+    /// on both sides of the poses give poses whose observers differ in
+    /// sizes; landmarks of one width before the poses, none. A block every
+    /// landmark observes has more observers than the poses.
     #[test]
     fn the_device_writes_each_tiles_pairs() {
-        let systems = [(10, 30, false, 2), (12, 60, false, 4), (6, 40, false, 5), (10, 30, true, 2), (12, 60, true, 4)];
-        for (root_w, (poses, landmarks, uniform, seed)) in [false, true].into_iter().flat_map(|r| systems.map(|s| (r, s))) {
-            let (h, _, _, elim) = if uniform { ba_like_uniform(poses, landmarks, 0, seed) } else { ba_like(poses, landmarks, seed) };
+        let systems = [(10, 30, 0, false, 2), (12, 60, 0, false, 4), (6, 40, 2, false, 5), (10, 30, 0, true, 2), (12, 60, 2, true, 4)];
+        let forms = [(false, SHORT_PLACES), (true, 0), (true, 40), (true, SHORT_PLACES), (true, u32::MAX)];
+        let mut met = [0usize; 4];
+        for ((root_w, short), (poses, landmarks, shared, uniform, seed)) in forms.into_iter().flat_map(|f| systems.map(|s| (f, s))) {
+            let (h, _, _, elim) = if uniform { ba_like_uniform(poses, landmarks, shared, seed) } else { ba_like_shared(poses, landmarks, shared, seed) };
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
             let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
             let w = &p.words;
@@ -3874,9 +3938,10 @@ mod tests {
                 }
             }
             let at = |slot: usize, n: usize| &w[w[slot] as usize..][..n];
+            let nk = p.nk as usize;
             assert!(at(OBS_KEPT, p.no as usize).iter().zip(kept).all(|(&a, &b)| a == b as u32));
             let t_ptr: Vec<u32> = (0..ssym.nblk_cols()).map(|b| ssym.col_range(b).start as u32).chain([p.nt]).collect();
-            assert_eq!(at(SK_T_PTR, p.nk as usize + 1), &t_ptr[..]);
+            assert_eq!(at(SK_T_PTR, nk + 1), &t_ptr[..]);
             let e_ptr: Vec<u32> = std::iter::once(0)
                 .chain((0..p.ne as usize).scan(0u32, |s, e| {
                     let m = eptr[e + 1] - eptr[e];
@@ -3887,36 +3952,121 @@ mod tests {
             assert_eq!(at(SE_PAIR_PTR, p.ne as usize + 1), &e_ptr[..]);
             let ptr = at(ST_PAIR_PTR, p.nt as usize + 1);
             assert!(p.np > 100 && ptr[p.nt as usize] as usize == p.np, "pairs: {}", p.np);
-            // the columns whose observers differ in sizes, and the pairs
-            // from the first one's to the last one's end
-            let dims = at(SK_PAIR_DIMS, p.nk as usize);
-            assert!((0..p.nk as usize).all(|b| dims[b] & 0xff == ssym.col_span(b).len() as u32), "every column's word holds its width");
-            let mixed: Vec<usize> = (0..p.nk as usize).filter(|&b| dims[b] & PAIR_MIXED != 0).collect();
-            let col_start = |b: usize| ptr[t_ptr[b] as usize] as usize;
-            let span = mixed.first().map_or(0..0, |&a| col_start(a)..col_start(mixed[mixed.len() - 1] + 1));
-            assert_eq!(p.side, span.len());
-            assert_eq!(w[PAIR_SIDE_AT] as usize, PX_REC * p.np - span.start);
-            if uniform {
-                assert!(mixed.is_empty() && p.side == 0, "landmarks of one width before the poses: columns {mixed:?} differ");
-            } else {
-                assert!(!mixed.is_empty() && p.side > 0, "a pose's observers differ in sizes");
-            }
+            let dims = at(SK_PAIR_DIMS, nk);
+            assert!((0..nk).all(|b| dims[b] & 0xff == ssym.col_span(b).len() as u32), "every column's word holds its width");
+            assert_eq!(mixed_blocks(&p).is_empty(), uniform, "a pose's observers differ in sizes, or landmarks of one width before the poses");
+            // a block's observers, their W one after another
+            let (obs, w_off) = (at(SK_OBS_PTR, nk + 1), at(SK_W_OFF, nk));
+            let is_short = |k: usize| root_w && dims[k] & PAIR_MIXED == 0 && obs[k + 1] - obs[k] <= short;
+            let size = |k: usize| (dims[k] & 0xff) * (dims[k] >> 8 & 0xff);
+            let mut words = 0;
+            let first: Vec<usize> = (0..p.nt as usize)
+                .map(|t| {
+                    let (a, b) = (at(ST_A, t + 1)[t] as usize, at(ST_B, t + 1)[t] as usize);
+                    let form = if is_short(a) && is_short(b) { 1 } else if dims[b] & PAIR_MIXED != 0 { 3 } else { 2 };
+                    met[form] += (ptr[t + 1] > ptr[t]) as usize;
+                    let start = words;
+                    words += form * (ptr[t + 1] - ptr[t]) as usize;
+                    start
+                })
+                .collect();
             let dev = device();
-            let g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &GpuSchurParams { root_w: Some(root_w), ..Default::default() }).unwrap();
-            let mut px = vec![0u32; PX_REC * p.np + p.side];
+            let params = GpuSchurParams { root_w: Some(root_w), short_pairs: short, ..Default::default() };
+            let g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &params).unwrap();
+            assert_eq!(g.kobs_at, 4 * words, "the records take no more than their tiles' words");
+            let mut px = vec![0u32; words];
             dev.read(&g.expanded, 0, bytemuck::cast_slice_mut(&mut px)).unwrap();
             for b in 0..ssym.nblk_cols() {
-                let sizes = |q: usize| if dims[b] & PAIR_MIXED != 0 { px[w[PAIR_SIDE_AT] as usize + q] } else { dims[b] };
                 for t in ssym.col_range(b) {
-                    let mut got: Vec<[u32; 3]> = (ptr[t] as usize..ptr[t + 1] as usize).map(|q| [px[PX_REC * q + PX_W_OFF], px[PX_REC * q + PX_C_OFF], sizes(q)]).collect();
-                    let mut expect = want.remove(&(ssym.blk_row(t), b)).unwrap_or_default();
+                    let a = ssym.blk_row(t);
+                    let pair = |q: usize| {
+                        if is_short(a) && is_short(b) {
+                            let x = px[first[t] + q];
+                            return [w_off[a] + (x & 0xffff) * size(a), w_off[b] + (x >> 16) * size(b), dims[b]];
+                        }
+                        if dims[b] & PAIR_MIXED != 0 {
+                            return px[first[t] + 3 * q..][..3].try_into().unwrap();
+                        }
+                        [px[first[t] + 2 * q], px[first[t] + 2 * q + 1], dims[b]]
+                    };
+                    let mut got: Vec<[u32; 3]> = (0..(ptr[t + 1] - ptr[t]) as usize).map(pair).collect();
+                    let mut expect = want.remove(&(a, b)).unwrap_or_default();
                     got.sort_unstable();
                     expect.sort_unstable();
-                    assert_eq!(got, expect, "tile {t} ({}, {b})", ssym.blk_row(t));
+                    assert_eq!(got, expect, "tile {t} ({a}, {b}), root_w {root_w}, short {short}");
                 }
             }
             assert!(want.is_empty(), "every pair's tile is a tile of S");
         }
+        assert!(met[1..].iter().all(|&tiles| tiles > 10), "tiles of one, two and three words a pair: {met:?}");
+    }
+
+    /// S and the reduced right-hand side are the CPU's with every pair
+    /// short, with none, and with the tiles of a block of too many
+    /// observers long beside the others' short ones: summed by rows and by
+    /// entries, whole, split over a block's units and cut into parts.
+    /// Short pairs take half the records' words.
+    #[test]
+    fn short_pairs_reduce_as_the_cpu() {
+        let dev = device();
+        let (h, _, rhs, elim) = ba_like_uniform(40, 300, 2, 5);
+        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+        let mut s_cpu = sym.alloc_s::<f64>();
+        let mut rhs_cpu = vec![0.0f64; sym.kept_size()];
+        schur_reduce(&sym, &h, &rhs, &mut SchurContext::new(), &mut s_cpu, &mut rhs_cpu).unwrap();
+        for wide in wides(&*dev) {
+            for (row_lanes, split_pairs, part_pairs) in [(true, 128, 0), (true, 5, 0), (true, 5, 10), (false, 128, 0), (false, 5, 0), (false, 5, 10)] {
+                // the shared block has 300 observers, a pose fewer
+                let words = [0, 299, SHORT_PLACES].map(|short_pairs| {
+                    let params = GpuSchurParams { root_w: Some(true), row_lanes, split_pairs, part_pairs, min_part_pairs: part_pairs, short_pairs, ..Default::default() };
+                    let mut g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide, &params).unwrap();
+                    assert_eq!(g.cut_tiles().0 > 0, part_pairs > 0);
+                    g.reduce(h.vals(), &rhs).unwrap();
+                    let (s, r) = g.download().unwrap();
+                    let (es, er) = (err_max(&s, s_cpu.vals()), err_max(&r, &rhs_cpu));
+                    assert!(es < 1e-12 && er < 1e-12, "{wide:?}, {params:?}: S err/max {es}, rhs err/max {er}");
+                    g.kobs_at / 4
+                });
+                let np = sym.pair_count();
+                assert_eq!((words[0], words[2]), (2 * np, np));
+                assert!(np < words[1] && words[1] < 2 * np, "both forms in one reduction: {words:?} words");
+            }
+        }
+    }
+
+    /// The tiles' pairs start at words of their records: one word a pair
+    /// between two blocks of one size and few observers, three in a column
+    /// of observers that differ in sizes, two in the others.
+    #[test]
+    fn the_places_of_the_pairs_follow_their_blocks() {
+        let block = so_dims(6, 3, true);
+        // kept blocks: 2 observers, 70000, 3 that differ, 65536
+        let plan = || {
+            let mut words = vec![0u32; SHEADER];
+            let arrays: [(usize, Vec<u32>); 5] = [
+                (ST_A, vec![0, 0, 1, 0, 2, 3]),
+                (ST_B, vec![0, 1, 1, 2, 2, 3]),
+                (ST_PAIR_PTR, vec![0, 5, 15, 15, 22, 25, 125]),
+                (SK_OBS_PTR, vec![0, 2, 70002, 70005, 135541]),
+                (SK_PAIR_DIMS, vec![block, block, 6 | PAIR_MIXED, block]),
+            ];
+            for (slot, v) in arrays {
+                words[slot] = words.len() as u32;
+                words.extend(v);
+            }
+            words
+        };
+        let places = |short: u32| {
+            let mut w = plan();
+            let words = pair_places(&mut w, 6, 4, short);
+            let short: Vec<bool> = w[w[SK_PAIR_DIMS] as usize..][..4].iter().map(|d| d & PAIR_SHORT != 0).collect();
+            (w[w[ST_PAIR_PTR] as usize..][..7].to_vec(), words, short)
+        };
+        assert_eq!(places(0), (vec![0, 10, 30, 30, 51, 60, 260], 260, vec![false; 4]));
+        let most = (vec![0, 5, 25, 25, 46, 55, 155], 155, vec![true, false, false, true]);
+        assert_eq!(places(SHORT_PLACES), most);
+        assert_eq!(places(u32::MAX), most, "16 bits name 65536 observers at most");
+        assert_eq!(places(65535), (vec![0, 5, 25, 25, 46, 55, 255], 255, vec![true, false, false, false]));
     }
 
     /// The device expands every entry of the kept blocks' observer lists
@@ -4005,8 +4155,8 @@ mod tests {
             let (h, _, _, elim) = if uniform { ba_like_uniform(40, 3000, 0, 5) } else { ba_like(40, 3000, 5) };
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
             let one = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
-            assert_eq!(one.side == 0, uniform);
-            let key = |p: &SchurPlan| (p.words.clone(), p.elim_blk.clone(), p.dfac_len, p.z_len, p.w_len, p.ew_max, p.kw_max, p.np, p.side);
+            assert_eq!(mixed_blocks(&one).is_empty(), uniform);
+            let key = |p: &SchurPlan| (p.words.clone(), p.elim_blk.clone(), p.dfac_len, p.z_len, p.w_len, p.ew_max, p.kw_max, p.np);
             for (threads, min_obs) in [(2, 1), (3, 100), (8, 1), (64, 1)] {
                 let many = SchurPlan::reduction(&sym, h.symbolic(), threads, min_obs).unwrap();
                 assert!(key(&many) == key(&one), "uniform {uniform}: {threads} threads, {min_obs} observers at least");
@@ -4018,17 +4168,17 @@ mod tests {
     fn schur_record_limits_include_every_section() {
         let limit = (u32::MAX as usize).min(isize::MAX as usize / 4);
         assert_eq!(Records::new(0, 0, 0, 0, 0).unwrap().bytes, 4);
-        assert!(Records::new(limit / PX_REC, 0, 0, 0, 0).is_ok());
-        assert!(matches!(Records::new(limit / PX_REC + 1, 0, 0, 0, 0), Err(GpuError::Limit(_))));
-        assert!(matches!(Records::new(usize::MAX, 0, 0, 0, 0), Err(GpuError::Limit(_))));
+        assert!(Records::new(limit, limit as u128, 0, 0, 0).is_ok());
+        assert!(matches!(Records::new(limit, limit as u128 + 1, 0, 0, 0), Err(GpuError::Limit(_))));
+        assert!(matches!(Records::new(usize::MAX, 2 * usize::MAX as u128, 0, 0, 0), Err(GpuError::Limit(_))));
 
-        // Two mixed-width words, two observers, three kept tile entries
-        // and two tile counters fill the last 19 words.
-        let np = (limit - 19) / PX_REC;
-        let r = Records::new(np, 2, 2, 3, 2).unwrap();
+        // Two observers, three kept tile entries and two tile counters
+        // fill the last 17 words.
+        let (np, words) = (limit / 2, limit as u128 - 17);
+        let r = Records::new(np, words, 2, 3, 2).unwrap();
         assert_eq!((r.kobs_at, r.kt_at, r.cur_at, r.bytes), (4 * (limit - 17), 4 * (limit - 11), 4 * (limit - 2), 4 * limit));
-        assert!(matches!(Records::new(np, 3, 2, 3, 2), Err(GpuError::Limit(_))));
-        assert!(matches!(Records::new(np, 2, 2, 4, 2), Err(GpuError::Limit(_))));
+        assert!(matches!(Records::new(np, words + 1, 2, 3, 2), Err(GpuError::Limit(_))));
+        assert!(matches!(Records::new(np, words, 2, 4, 2), Err(GpuError::Limit(_))));
     }
 
     #[test]
@@ -4087,21 +4237,20 @@ mod tests {
         assert!(matches!(cut(1 << 20), Err(GpuError::Limit(why)) if why.contains("sums")));
     }
 
-    /// Only the count is large. The mixed-width words push a small plan's
-    /// records past the limit before any device buffers should be made.
+    /// Only the count is large: a small plan whose last tile's pairs take
+    /// its records past the limit, before any device buffers are made.
     #[test]
     fn oversized_schur_records_allocate_no_device_memory() {
         let dev = device();
         let (h, _, _, elim) = ba_like(10, 30, 2);
         let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
         let mut p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
-        let (_, tiles) = tiles_by_kept_block(&p);
-        let rest = KO_REC * p.no as usize + KT_REC * tiles.len() + p.nt as usize;
-        p.np = (u32::MAX as usize - rest) / PX_REC;
-        p.side = PX_REC;
+        let end = p.words[ST_PAIR_PTR] as usize + p.nt as usize;
+        p.words[end] = u32::MAX / PX_OFFS as u32;
         let before = dev.allocations();
-        let result = GpuSchur::build(&dev, p, h.symbolic().val_count(), wide(&*dev).into(), &Default::default(), false);
-        assert!(matches!(result, Err(GpuError::Limit(_))));
+        let whole = GpuSchurParams { part_pairs: 0, ..Default::default() };
+        let result = GpuSchur::build(&dev, p, h.symbolic().val_count(), wide(&*dev).into(), &whole, false);
+        assert!(matches!(result, Err(GpuError::Limit(why)) if why.contains("expanded records")));
         assert_eq!(dev.allocations(), before);
     }
 
