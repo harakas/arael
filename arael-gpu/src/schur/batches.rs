@@ -48,8 +48,10 @@ impl Plans {
     }
 
     fn in_batches(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, count: usize, threads: usize) -> Result<Self, GpuError> {
-        let mut batches = on_threads(cut_batches(sym, count), threads, |slots| batch_plan(sym, hsym, &slots))?;
-        let mut base = SchurPlan::kept(sym, hsym)?;
+        // one record width for the kernels, which take every batch
+        let so_rec = so_rec(sym.elim_w());
+        let mut batches = on_threads(cut_batches(sym, count), threads, |slots| batch_plan(sym, hsym, &slots, so_rec))?;
+        let mut base = SchurPlan { so_rec, ..SchurPlan::kept(sym, hsym)? };
         // before any offset into these arrays is narrowed to u32
         check_values("the eliminated blocks' factors", batches.iter().map(|b| b.dfac_len as u64).sum())?;
         for b in &mut batches {
@@ -153,9 +155,10 @@ fn cut_batches(sym: &SchurSymbolic<SparseIndex>, count: usize) -> Vec<Vec<u32>> 
     out
 }
 
-/// The plan of the eliminated blocks `slots` of `sym` alone. Its factors'
-/// and z's offsets start at 0 ([`Plans::in_batches`] moves them).
-fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, slots: &[u32]) -> Result<SchurPlan, GpuError> {
+/// The plan of the eliminated blocks `slots` of `sym` alone, `so_rec` words
+/// an observer's record. Its factors' and z's offsets start at 0
+/// ([`Plans::in_batches`] moves them).
+fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, slots: &[u32], so_rec: usize) -> Result<SchurPlan, GpuError> {
     let s = &sym.s;
     let (ptr, obs_kept) = (sym.elim_obs_ptr(), sym.obs_kept());
     let observers = |e: u32| ptr[e as usize] as usize..ptr[e as usize + 1] as usize;
@@ -184,8 +187,7 @@ fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat
     let obs_local: Vec<SparseIndex> = slots.iter().flat_map(|&e| obs_kept[observers(e)].iter().map(|&k| local[k as usize])).collect();
     let tiles = BatchTiles::count(s, &local, &kept, &obs_ptr, &obs_local);
     let (elim_diag, elim_w) = (of_blocks(sym.elim_diag()), of_blocks(sym.elim_w()));
-    let (obs_w, obs_ca_off, obs_orig_off) = (of_observers(sym.obs_w()), of_observers(sym.obs_ca_off()), of_observers(sym.obs_orig_off()));
-    let words = SchurPlan::plan_words(slots.len(), obs_local.len(), kept.len(), tiles.of_s.len(), pairs)?;
+    let (obs_w, obs_ca_off) = (of_observers(sym.obs_w()), of_observers(sym.obs_ca_off()));
     let elim = Elimination {
         elim_diag: &elim_diag,
         elim_w: &elim_w,
@@ -193,17 +195,15 @@ fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat
         obs_w: &obs_w,
         obs_ca_off: &obs_ca_off,
         obs_trans: &obs_trans,
-        obs_orig_off: &obs_orig_off,
         obs_kept: &obs_local,
+        so_rec,
         kept: kept.iter().map(|&k| sym.kept[k as usize]).collect::<Vec<_>>().into(),
         s: &tiles.structure,
-        // H's kept-kept tiles are in S before the first batch
-        copy_src: std::borrow::Cow::Borrowed(&[]),
-        copy_dst: std::borrow::Cow::Borrowed(&[]),
+        copies: None,
         pairs,
         tile_pairs: std::borrow::Cow::Borrowed(&tiles.pairs),
     };
-    let mut plan = SchurPlan::build(words, &elim, hsym, 1, PLAN_MIN_OBSERVERS)?;
+    let mut plan = SchurPlan::build(elim.counts().words()?, &elim, hsym, 1, PLAN_MIN_OBSERVERS)?;
     // the tiles and the kept blocks' parts of the vectors are S's
     let (vals, offs) = (plan.words[ST_VAL_OFF] as usize, plan.words[SK_S_OFF] as usize);
     for (at, &t) in plan.words[vals..].iter_mut().zip(&tiles.of_s) {

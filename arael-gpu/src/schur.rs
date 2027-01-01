@@ -59,45 +59,51 @@ const NONE: u32 = u32::MAX;
 /// observers.
 pub(crate) const SE: usize = 0;
 /// The observers (an eliminated block's coupling to a kept block), in the
-/// order of their eliminated blocks: a record of [`SO_REC`] words each (the
+/// order of their eliminated blocks: a record of [`so_rec`] words each (the
 /// `SO_*` fields).
 pub(crate) const SO: usize = 1;
 pub(crate) const ST_VAL_OFF: usize = 2;
-pub(crate) const ST_WR: usize = 3;
-pub(crate) const ST_WC: usize = 4;
-pub(crate) const ST_A: usize = 5;
-pub(crate) const ST_B: usize = 6;
-pub(crate) const ST_COPY_OFF: usize = 7;
+/// Per tile of S: its row kept block, and its column kept block. Their
+/// widths are the tile's rows and columns ([`tile_dims`]).
+pub(crate) const ST_A: usize = 3;
+pub(crate) const ST_B: usize = 4;
+/// Per tile of S: the value offset in h of the kept-kept tile behind it, or
+/// [`NONE`]. Empty in a batch's plan, whose tiles of S hold H's already.
+pub(crate) const ST_COPY_OFF: usize = 5;
 /// Per tile of S: where its pairs start (two observers of one eliminated
 /// block: a term of the tile), the next tile's the end. In a [`SchurPlan`]
 /// counted in pairs, on the device in words of the pairs' records
 /// ([`pair_places`]), which the device writes (`k_schur_pairs`).
-pub(crate) const ST_PAIR_PTR: usize = 8;
-/// Per observer: its kept block.
-pub(crate) const OBS_KEPT: usize = 9;
-pub(crate) const SK_OBS_PTR: usize = 10;
-pub(crate) const SK_OBS: usize = 11;
-pub(crate) const SK_S_OFF: usize = 12;
-pub(crate) const SK_ORIG_OFF: usize = 13;
-pub(crate) const SK_W: usize = 14;
+pub(crate) const ST_PAIR_PTR: usize = 6;
+/// Per kept block: its first observer's place among all observers taken by
+/// kept block, the next block's the end.
+pub(crate) const SK_OBS_PTR: usize = 7;
+pub(crate) const SK_S_OFF: usize = 8;
+pub(crate) const SK_ORIG_OFF: usize = 9;
+pub(crate) const SK_W: usize = 10;
 /// The blocks of `k_schur_tiles` ([`tile_blocks`]), added by
 /// [`GpuSchur`]'s build.
-pub(crate) const SB_ITEMS: usize = 15;
+pub(crate) const SB_ITEMS: usize = 11;
 /// Per kept block: its first tile of S, the next block's the end.
-pub(crate) const SK_T_PTR: usize = 16;
+pub(crate) const SK_T_PTR: usize = 12;
 /// Per eliminated block: its first pair in `k_schur_pairs`' threads, the
 /// next block's the end (m observers make m (m + 1) / 2 pairs).
-pub(crate) const SE_PAIR_PTR: usize = 17;
+pub(crate) const SE_PAIR_PTR: usize = 13;
 /// Per kept block: the sizes word ([`so_dims`]) all its observers share;
 /// when they differ, the block's width with [`PAIR_MIXED`]; for a block
 /// without observers, its width. The width is in the low byte in every
 /// case: the tile kernels take a tile's columns from it.
 /// [`PAIR_SHORT`] is added on the device ([`pair_places`]).
-pub(crate) const SK_PAIR_DIMS: usize = 18;
+pub(crate) const SK_PAIR_DIMS: usize = 14;
 /// Per kept block: the value offset in w of its first observer's W, the
-/// others' follow in the order of [`SK_OBS`].
-pub(crate) const SK_W_OFF: usize = 19;
+/// others' follow in the order of their places ([`SO_PLACE`]).
+pub(crate) const SK_W_OFF: usize = 15;
+/// Per [`OBS_STEP`] observers: the eliminated block of the first of them,
+/// from which the kernels walk to an observer's.
+pub(crate) const SO_ELIM: usize = 16;
 pub(crate) const SHEADER: usize = 32;
+/// The observers an entry of [`SO_ELIM`] is for.
+const OBS_STEP: usize = 16;
 /// In [`SK_PAIR_DIMS`]: the block's observers differ in sizes.
 pub(crate) const PAIR_MIXED: u32 = 1 << 31;
 /// In [`SK_PAIR_DIMS`]: 16 bits name one of the block's observers.
@@ -125,11 +131,11 @@ pub(crate) const PX_DIMS: usize = 2;
 pub(crate) const PX_OFFS: usize = 2;
 
 // The words of a kept block's observer's expanded record, what
-// `k_schur_rhs` needs of the observer and its eliminated block, one per
-// entry of [`SK_OBS`] in its order: written on the device once per
-// structure (`k_schur_kobs`) after the pairs' records, so the kernel reads
-// an observer in one step, not through its record and its eliminated
-// block's.
+// `k_schur_rhs` needs of the observer and its eliminated block, the
+// observers by kept block ([`SK_OBS_PTR`], [`SO_PLACE`]): written on the
+// device once per structure (`k_schur_kobs`) after the pairs' records, so
+// the kernel reads an observer in one step, not through its record and its
+// eliminated block's.
 /// The observer's sizes ([`so_dims`]).
 pub(crate) const KO_DIMS: usize = 0;
 /// The value offset of its coupling tile in h.
@@ -192,21 +198,31 @@ pub(crate) const SE_DFAC_OFF: usize = 4;
 pub(crate) const SE_Z_OFF: usize = 5;
 pub(crate) const SE_REC: usize = 6;
 
-// The words of an observer's record ([`SO`]). Five words: `k_schur_backsub`
-// and `k_schur_rhs` in f64 slow down with the record's width.
-/// The value offset of W_o in w. W is laid out by kept block, a block's
-/// observers in the order of [`SK_OBS`] (by eliminated block): the tiles
-/// of a row of S read one stretch of it.
-pub(crate) const SO_W_OFF: usize = 0;
-/// Its sizes ([`so_dims`]).
-pub(crate) const SO_DIMS: usize = 1;
+// The words of an observer's record ([`SO`]). A large reduction has more
+// observers than anything but pairs, so the record leaves out what follows
+// from its eliminated block, found by [`SO_ELIM`] and the blocks' first
+// observers, and from its kept block: the widths, the offset in the step,
+// and the offset in W where it can.
+/// Its kept block, and in the top bit whether its coupling tile is stored
+/// (eliminated, kept).
+pub(crate) const SO_KEPT: usize = 0;
+/// Its place among its kept block's observers, in the order of their
+/// eliminated blocks.
+pub(crate) const SO_PLACE: usize = 1;
 /// The value offset of its coupling tile in h.
 pub(crate) const SO_CA_OFF: usize = 2;
-/// Its eliminated block (a record of [`SE`]).
-pub(crate) const SO_E: usize = 3;
-/// The scalar offset of its kept block in the step.
-pub(crate) const SO_ORIG_OFF: usize = 4;
-pub(crate) const SO_REC: usize = 5;
+/// The value offset of W_o in w, a word the record has only where the
+/// eliminated blocks differ in width ([`so_rec`]). W is laid out by kept
+/// block, a block's observers in the order of their places: the tiles of a
+/// row of S read one stretch of it. With one width the offset follows from
+/// the kept block's ([`SK_W_OFF`]) and the place.
+pub(crate) const SO_W_OFF: usize = 3;
+
+/// The words of an observer's record in a reduction of eliminated blocks of
+/// the widths `elim_w`.
+fn so_rec(elim_w: &[SparseIndex]) -> usize {
+    if elim_w.windows(2).all(|w| w[0] == w[1]) { SO_W_OFF } else { SO_W_OFF + 1 }
+}
 
 /// An observer's sizes in one word: the width of its kept block (bits 0 to
 /// 7), of its eliminated block (bits 8 to 15), and `trans` (bit 16): whether
@@ -501,12 +517,14 @@ struct Elimination<'a> {
     obs_w: &'a [SparseIndex],
     obs_ca_off: &'a [SparseIndex],
     obs_trans: &'a [bool],
-    obs_orig_off: &'a [SparseIndex],
     obs_kept: &'a [SparseIndex],
+    /// The words of an observer's record ([`so_rec`]).
+    so_rec: usize,
     kept: std::borrow::Cow<'a, [SparseIndex]>,
     s: &'a SymbolicSparseBlockColMat<SparseIndex>,
-    copy_src: std::borrow::Cow<'a, [SparseIndex]>,
-    copy_dst: std::borrow::Cow<'a, [SparseIndex]>,
+    /// The tiles of H that tiles of S start from, and those tiles of S;
+    /// none in a batch, where S holds them before the first.
+    copies: Option<(&'a [SparseIndex], &'a [SparseIndex])>,
     pairs: usize,
     /// Per tile of S, its pairs ([`SchurSymbolic::tile_pairs`]).
     tile_pairs: std::borrow::Cow<'a, [u32]>,
@@ -564,9 +582,78 @@ impl Records {
     }
 }
 
+impl Elimination<'_> {
+    fn counts(&self) -> PlanCounts {
+        let (ne, no, nk, nt) = (self.elim_diag.len(), self.obs_w.len(), self.kept.len(), self.s.nblocks());
+        PlanCounts { ne, no, so_rec: self.so_rec, nk, nt, copies: self.copies.is_some(), np: self.pairs }
+    }
+}
+
+/// What the words of a [`SchurPlan`] are laid out for: the eliminated
+/// blocks, the observers and the words of a record of theirs ([`so_rec`]),
+/// the kept blocks, the tiles of S and whether they start from H's
+/// ([`ST_COPY_OFF`]), the pairs.
+#[derive(Default)]
+struct PlanCounts {
+    ne: usize,
+    no: usize,
+    so_rec: usize,
+    nk: usize,
+    nt: usize,
+    copies: bool,
+    np: usize,
+}
+
+impl PlanCounts {
+    /// The plan's words with its header filled in, the arrays zeros.
+    /// Checks the counts before anything is allocated.
+    fn words(&self) -> Result<Vec<u32>, GpuError> {
+        let &PlanCounts { ne, no, so_rec, nk, nt, copies, np } = self;
+        // At least one kept entry per tile, even before mixed sizes and
+        // off-diagonal entries are known. Two words per pair, also where
+        // the records take one (PAIR_SHORT): this bounds both m * (m + 1)
+        // in PlanRange and every pair prefix by u32.
+        Records::new(np, PX_OFFS as u128 * np as u128, no, nt, nt)?;
+        // The plan's words: the header, then the eliminated blocks' and the
+        // observers' records, the tiles' arrays, the kept blocks' tables,
+        // the eliminated blocks' pair pointers, the kept blocks' pair sizes
+        // and places in W. Laid out once here, every region written in
+        // place.
+        let (ne, no, nk, nt) = (ne as u128, no as u128, nk as u128, nt as u128);
+        let packed = [
+            (SE, SE_REC as u128 * (ne + 1)),
+            (SO, so_rec as u128 * no),
+            (ST_VAL_OFF, nt),
+            (ST_A, nt),
+            (ST_B, nt),
+            (ST_COPY_OFF, if copies { nt } else { 0 }),
+            (ST_PAIR_PTR, nt + 1),
+            (SK_OBS_PTR, nk + 1),
+            (SK_S_OFF, nk),
+            (SK_ORIG_OFF, nk),
+            (SK_W, nk),
+            (SK_T_PTR, nk + 1),
+            (SE_PAIR_PTR, ne + 1),
+            (SK_PAIR_DIMS, nk),
+            (SK_W_OFF, nk),
+            (SO_ELIM, no.div_ceil(OBS_STEP as u128)),
+        ];
+        let words = SHEADER as u128 + packed.iter().map(|p| p.1).sum::<u128>();
+        // SB_ITEMS starts on the next 256-byte boundary.
+        check_words("plan", np, words.next_multiple_of(64))?;
+        let mut buf = vec![0; words as usize];
+        let mut at = SHEADER as u32;
+        for (slot, len) in packed {
+            buf[slot] = at;
+            at += len as u32;
+        }
+        Ok(buf)
+    }
+}
+
 /// A range of eliminated blocks of a reduction's plan: its sums, and the
 /// offsets it starts at (the earlier ranges' sums). W's offsets are not
-/// among them: W is laid out by kept block ([`SO_W_OFF`]).
+/// among them: W is laid out by kept block ([`SK_W_OFF`]).
 #[derive(Default)]
 struct PlanRange {
     slots: core::ops::Range<usize>,
@@ -582,12 +669,12 @@ struct PlanRange {
 }
 
 /// A range's slices of the plan's words: the eliminated blocks' and the
-/// observers' records, the observers' kept blocks, and per eliminated
-/// block its block of H and its pairs' end.
+/// observers' records, the blocks of the range's observers at multiples of
+/// [`OBS_STEP`], and per eliminated block its block of H and its pairs' end.
 struct PlanSlices<'a> {
     se: &'a mut [u32],
     so: &'a mut [u32],
-    obs_kept: &'a mut [u32],
+    so_elim: &'a mut [u32],
     elim_blk: &'a mut [u32],
     e_pair_ptr: &'a mut [u32],
 }
@@ -613,8 +700,8 @@ impl PlanRange {
         }
     }
 
-    /// The range's records from its first offsets; the observers' offsets
-    /// in W ([`SO_W_OFF`]) are left to the pass over the kept blocks.
+    /// The range's records from its first offsets; the observers' places and
+    /// offsets in W are left to the pass over the kept blocks.
     fn fill(&self, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, sl: &mut PlanSlices<'_>) {
         let (p, hpart) = (sym.elim_obs_ptr, hsym.col_part());
         let (mut dfac, mut z, mut pairs) = (self.dfac, self.z, self.pairs);
@@ -630,10 +717,11 @@ impl PlanRange {
             dfac += we * we;
             z += we;
             for o in p[slot] as usize..p[slot + 1] as usize {
-                let wo = sym.obs_w[o];
-                let r = &mut sl.so[SO_REC * (o - o0)..][..SO_REC];
-                (r[SO_DIMS], r[SO_CA_OFF], r[SO_E], r[SO_ORIG_OFF]) = (so_dims(wo, we, sym.obs_trans[o]), sym.obs_ca_off[o], slot as u32, sym.obs_orig_off[o]);
-                sl.obs_kept[o - o0] = sym.obs_kept[o];
+                let r = &mut sl.so[sym.so_rec * (o - o0)..][..sym.so_rec];
+                (r[SO_KEPT], r[SO_CA_OFF]) = (sym.obs_kept[o] | (sym.obs_trans[o] as u32) << 31, sym.obs_ca_off[o]);
+                if o % OBS_STEP == 0 {
+                    sl.so_elim[o / OBS_STEP - o0.div_ceil(OBS_STEP)] = slot as u32;
+                }
             }
             let m = p[slot + 1] - p[slot];
             pairs += m * (m + 1) / 2;
@@ -705,6 +793,8 @@ pub(crate) struct SchurPlan {
     pub elim_blk: Vec<u32>,
     /// The pairs.
     pub np: usize,
+    /// The words of an observer's record ([`so_rec`]).
+    pub so_rec: usize,
 }
 
 /// Before an observer: no sizes seen yet ([`meet`]).
@@ -728,7 +818,6 @@ impl SchurPlan {
     /// ([`arael_faer::pool`]), each taking at least `min_obs` observers;
     /// the plan does not depend on either.
     pub fn reduction(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Result<Self, GpuError> {
-        let (src, dst) = sym.copy_tiles();
         let elim = Elimination {
             elim_diag: sym.elim_diag(),
             elim_w: sym.elim_w(),
@@ -736,17 +825,15 @@ impl SchurPlan {
             obs_w: sym.obs_w(),
             obs_ca_off: sym.obs_ca_off(),
             obs_trans: sym.obs_trans(),
-            obs_orig_off: sym.obs_orig_off(),
             obs_kept: sym.obs_kept(),
+            so_rec: so_rec(sym.elim_w()),
             kept: std::borrow::Cow::Borrowed(&sym.kept),
             s: &sym.s,
-            copy_src: std::borrow::Cow::Borrowed(src),
-            copy_dst: std::borrow::Cow::Borrowed(dst),
+            copies: Some(sym.copy_tiles()),
             pairs: sym.pair_count(),
             tile_pairs: std::borrow::Cow::Borrowed(sym.tile_pairs()),
         };
-        let words = Self::plan_words(elim.elim_diag.len(), elim.obs_w.len(), elim.kept.len(), elim.s.nblocks(), elim.pairs)?;
-        Self::build(words, &elim, hsym, threads, min_obs)
+        Self::build(elim.counts().words()?, &elim, hsym, threads, min_obs)
     }
 
     /// The plan with nothing eliminated: S is H.
@@ -766,7 +853,7 @@ impl SchurPlan {
     /// of H without eliminated blocks: the tiles `copies.0` of H are the
     /// tiles `copies.1` of S.
     fn without_elimination(hsym: &SymbolicSparseBlockColMat<SparseIndex>, s: &SymbolicSparseBlockColMat<SparseIndex>, kept: &[SparseIndex], copies: (&[SparseIndex], &[SparseIndex])) -> Result<Self, GpuError> {
-        let words = Self::plan_words(0, 0, kept.len(), s.nblocks(), 0)?;
+        let words = PlanCounts { nk: kept.len(), nt: s.nblocks(), copies: true, ..Default::default() }.words()?;
         Self::build(
             words,
             &Elimination {
@@ -776,12 +863,11 @@ impl SchurPlan {
                 obs_w: &[],
                 obs_ca_off: &[],
                 obs_trans: &[],
-                obs_orig_off: &[],
                 obs_kept: &[],
+                so_rec: SO_W_OFF,
                 kept: std::borrow::Cow::Borrowed(kept),
                 s,
-                copy_src: std::borrow::Cow::Borrowed(copies.0),
-                copy_dst: std::borrow::Cow::Borrowed(copies.1),
+                copies: Some(copies),
                 pairs: 0,
                 tile_pairs: std::borrow::Cow::Owned(vec![0; s.nblocks()]),
             },
@@ -789,53 +875,6 @@ impl SchurPlan {
             1,
             PLAN_MIN_OBSERVERS,
         )
-    }
-
-    /// Check the counts before allocating tables or computing u32 prefixes.
-    fn plan_words(ne: usize, no: usize, nk: usize, nt: usize, np: usize) -> Result<Vec<u32>, GpuError> {
-        // At least one kept entry per tile, even before mixed sizes and
-        // off-diagonal entries are known. Two words per pair, also where
-        // the records take one (PAIR_SHORT): this bounds both m * (m + 1)
-        // in PlanRange and every pair prefix by u32.
-        Records::new(np, PX_OFFS as u128 * np as u128, no, nt, nt)?;
-        // The plan's words: the header, then the eliminated blocks' and the
-        // observers' records, then a word per tile in six arrays and the
-        // tiles' pair pointers, the observers' kept blocks and the kept
-        // blocks' observers, the kept blocks' tables, the eliminated
-        // blocks' pair pointers, the kept blocks' pair sizes and places in
-        // W. Laid out once here, every region written in place.
-        let (ne, no, nk, nt) = (ne as u128, no as u128, nk as u128, nt as u128);
-        let packed = [
-            (SE, SE_REC as u128 * (ne + 1)),
-            (SO, SO_REC as u128 * no),
-            (ST_VAL_OFF, nt),
-            (ST_WR, nt),
-            (ST_WC, nt),
-            (ST_A, nt),
-            (ST_B, nt),
-            (ST_COPY_OFF, nt),
-            (ST_PAIR_PTR, nt + 1),
-            (OBS_KEPT, no),
-            (SK_OBS_PTR, nk + 1),
-            (SK_OBS, no),
-            (SK_S_OFF, nk),
-            (SK_ORIG_OFF, nk),
-            (SK_W, nk),
-            (SK_T_PTR, nk + 1),
-            (SE_PAIR_PTR, ne + 1),
-            (SK_PAIR_DIMS, nk),
-            (SK_W_OFF, nk),
-        ];
-        let words = SHEADER as u128 + packed.iter().map(|p| p.1).sum::<u128>();
-        // SB_ITEMS starts on the next 256-byte boundary.
-        check_words("plan", np, words.next_multiple_of(64))?;
-        let mut buf = vec![0; words as usize];
-        let mut at = SHEADER as u32;
-        for (slot, len) in packed {
-            buf[slot] = at;
-            at += len as u32;
-        }
-        Ok(buf)
     }
 
     fn build(mut buf: Vec<u32>, sym: &Elimination, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, min_obs: usize) -> Result<Self, GpuError> {
@@ -852,23 +891,20 @@ impl SchurPlan {
         let e_obs_ptr = sym.elim_obs_ptr;
         let rest = &mut buf[SHEADER..];
         let (se, rest) = rest.split_at_mut(SE_REC * (ne + 1));
-        let (so, rest) = rest.split_at_mut(SO_REC * no);
+        let (so, rest) = rest.split_at_mut(sym.so_rec * no);
         let (t_val, rest) = rest.split_at_mut(nt);
-        let (t_wr, rest) = rest.split_at_mut(nt);
-        let (t_wc, rest) = rest.split_at_mut(nt);
         let (t_a, rest) = rest.split_at_mut(nt);
         let (t_b, rest) = rest.split_at_mut(nt);
-        let (t_copy, rest) = rest.split_at_mut(nt);
+        let (t_copy, rest) = rest.split_at_mut(if sym.copies.is_some() { nt } else { 0 });
         let (t_pair_ptr, rest) = rest.split_at_mut(nt + 1);
-        let (obs_kept, rest) = rest.split_at_mut(no);
         let (k_obs_ptr, rest) = rest.split_at_mut(nk + 1);
-        let (k_obs, rest) = rest.split_at_mut(no);
         let (k_s_off, rest) = rest.split_at_mut(nk);
         let (k_orig, rest) = rest.split_at_mut(nk);
         let (k_w, rest) = rest.split_at_mut(nk);
         let (k_t_ptr, rest) = rest.split_at_mut(nk + 1);
         let (e_pair_ptr, rest) = rest.split_at_mut(ne + 1);
-        let (k_dims, k_w_off) = rest.split_at_mut(nk);
+        let (k_dims, rest) = rest.split_at_mut(nk);
+        let (k_w_off, so_elim) = rest.split_at_mut(nk);
 
         // The eliminated blocks by ranges of about equal observers, on up
         // to `threads` threads: first each range's sums, from which every
@@ -907,18 +943,19 @@ impl SchurPlan {
             kw_max = kw_max.max(r.kw_max);
         }
         let mut elim_blk = vec![0u32; ne];
+        // where the ranges' observers' records start
+        let so_cuts: Vec<usize> = cuts.iter().map(|&c| sym.so_rec * e_obs_ptr[c] as usize).collect();
         {
-            // each range's slices of the records, the observers' kept
-            // blocks, the eliminated blocks and their pair pointers
-            let obs_cut = |c: usize| e_obs_ptr[c] as usize;
+            // each range's slices of the records, the observers' blocks,
+            // the eliminated blocks and their pair pointers
             let mut se = arael_faer::cut_slices(&mut se[..SE_REC * ne], &cuts.iter().map(|&c| SE_REC * c).collect::<Vec<_>>()).into_iter();
-            let mut so = arael_faer::cut_slices(so, &cuts.iter().map(|&c| SO_REC * obs_cut(c)).collect::<Vec<_>>()).into_iter();
-            let mut ok = arael_faer::cut_slices(obs_kept, &cuts.iter().map(|&c| obs_cut(c)).collect::<Vec<_>>()).into_iter();
+            let mut so = arael_faer::cut_slices(so, &so_cuts).into_iter();
+            let mut oe = arael_faer::cut_slices(so_elim, &cuts.iter().map(|&c| (e_obs_ptr[c] as usize).div_ceil(OBS_STEP)).collect::<Vec<_>>()).into_iter();
             let mut eb = arael_faer::cut_slices(&mut elim_blk, &cuts).into_iter();
             let mut ep = arael_faer::cut_slices(&mut e_pair_ptr[1..], &cuts).into_iter();
             let mut fills: Vec<(&PlanRange, PlanSlices<'_>)> = ranges
                 .iter()
-                .map(|r| (r, PlanSlices { se: se.next().unwrap(), so: so.next().unwrap(), obs_kept: ok.next().unwrap(), elim_blk: eb.next().unwrap(), e_pair_ptr: ep.next().unwrap() }))
+                .map(|r| (r, PlanSlices { se: se.next().unwrap(), so: so.next().unwrap(), so_elim: oe.next().unwrap(), elim_blk: eb.next().unwrap(), e_pair_ptr: ep.next().unwrap() }))
                 .collect();
             let fill = |_: usize, (r, sl): &mut (&PlanRange, PlanSlices<'_>)| r.fill(sym, hsym, sl);
             if let [one] = &mut fills[..] {
@@ -932,7 +969,7 @@ impl SchurPlan {
 
         // the tiles of S, in storage order, with their kept-kept source
         t_copy.fill(NONE);
-        for (&src, &dst) in sym.copy_src.iter().zip(sym.copy_dst.iter()) {
+        for (&src, &dst) in sym.copies.iter().flat_map(|(src, dst)| src.iter().zip(dst.iter())) {
             t_copy[dst as usize] = hsym.val_range(src as usize).start as u32;
         }
         // a tile's blocks' offsets in the reduced vector are the kept blocks' (SK_S_OFF of ST_A and ST_B)
@@ -940,17 +977,17 @@ impl SchurPlan {
             for t in ssym.col_range(bcol) {
                 let (wr, wc) = ssym.block_dims(t);
                 kw_max = kw_max.max(wr).max(wc);
-                (t_val[t], t_wr[t], t_wc[t], t_a[t], t_b[t]) = (ssym.val_range(t).start as u32, wr as u32, wc as u32, ssym.blk_row(t) as u32, bcol as u32);
+                (t_val[t], t_a[t], t_b[t]) = (ssym.val_range(t).start as u32, ssym.blk_row(t) as u32, bcol as u32);
             }
         }
-        // the kept blocks' observer lists and the observers' offsets in W,
-        // which follows the lists' order, by the ranges: each counts its
+        // the observers' places among their kept blocks' and their offsets in
+        // W, which follows the places, by the ranges: each counts its
         // observers and their values of W per kept block, then places them
         // after the earlier ranges' of the block
         let kept_of_obs = sym.obs_kept;
-        let obs_range = |t: usize| e_obs_ptr[cuts[t]] as usize..e_obs_ptr[cuts[t + 1]] as usize;
         // per kept block: observers, values of W and the sizes its
-        // observers share ([`meet`]), then where the observers start
+        // observers share ([`meet`]), then the next observer's place and
+        // offset in W
         let mut kat: Vec<Vec<[u32; 3]>> = vec![Vec::new(); parts];
         let count = |t: usize, at: &mut Vec<[u32; 3]>| {
             at.resize(nk, [0, 0, UNSEEN]);
@@ -975,7 +1012,7 @@ impl SchurPlan {
             k_w_off[k] = w_at;
             for at in kat.iter_mut() {
                 let [c, w, d] = at[k];
-                at[k] = [k_obs_ptr[k] + m, w_at, 0];
+                at[k] = [m, w_at, 0];
                 m += c;
                 w_at += w;
                 dims = meet(dims, d);
@@ -987,20 +1024,19 @@ impl SchurPlan {
         }
         assert_eq!(w_at as u64, w_len, "the kept blocks' observers are the eliminated blocks'");
         {
-            let out = arael_faer::pool::SharedMut(k_obs.as_mut_ptr());
-            let so = arael_faer::cut_slices(so, &cuts.iter().map(|&c| SO_REC * e_obs_ptr[c] as usize).collect::<Vec<_>>());
+            let so = arael_faer::cut_slices(so, &so_cuts);
             let mut places: Vec<(Vec<[u32; 3]>, &mut [u32])> = kat.into_iter().zip(so).collect();
             let place = |t: usize, (at, so): &mut (Vec<[u32; 3]>, &mut [u32])| {
-                let o0 = obs_range(t).start;
+                let o0 = e_obs_ptr[cuts[t]] as usize;
                 for slot in cuts[t]..cuts[t + 1] {
                     let we = sym.elim_w[slot];
                     for o in e_obs_ptr[slot] as usize..e_obs_ptr[slot + 1] as usize {
                         let a = &mut at[kept_of_obs[o] as usize];
-                        // A (range, kept block) pair owns the entries from
-                        // its offset above to the next range's: no two
-                        // writes meet, and every write is below no.
-                        unsafe { *out.ptr().add(a[0] as usize) = o as u32 };
-                        so[SO_REC * (o - o0) + SO_W_OFF] = a[1];
+                        let r = &mut so[sym.so_rec * (o - o0)..][..sym.so_rec];
+                        r[SO_PLACE] = a[0];
+                        if let Some(w_off) = r.get_mut(SO_W_OFF) {
+                            *w_off = a[1];
+                        }
                         a[0] += 1;
                         a[1] += sym.obs_w[o] * we;
                     }
@@ -1052,6 +1088,7 @@ impl SchurPlan {
             kw_max,
             elim_blk,
             np,
+            so_rec: sym.so_rec,
         })
     }
 }
@@ -1770,7 +1807,7 @@ impl<D: Device> GpuSchur<D> {
                      observers' places in their blocks' lists, 16 bits each",
                 ),
                 Section::u32s("kept_obs", b.kobs_at, KO_REC * b.no as usize).record(KO_REC).doc(
-                    "per entry of SK_OBS (the observers by kept block): the observer's sizes, its coupling tile's value offset in h, its \
+                    "per observer, by kept block (SK_OBS_PTR, SO_PLACE): its sizes, its coupling tile's value offset in h, its \
                      eliminated block's value offset in z",
                 ),
                 kept_tiles,
@@ -2498,20 +2535,15 @@ fn plan_sections(words: &[u32]) -> Vec<Section> {
         (
             SO,
             "SO",
-            "per observer, a record: the value offset of W_o in w, its sizes (the width of its kept block, of its eliminated block times 256, \
-             65536 when its coupling tile is stored (eliminated, kept)), the value offset of its coupling tile in h, its eliminated block, \
-             the scalar offset of its kept block in the step",
+            "per observer, a record: its kept block (the top bit set when its coupling tile is stored (eliminated, kept)), its place among that \
+             block's observers, the value offset of its coupling tile in h; where the eliminated blocks differ in width, the value offset of W_o in w",
         ),
         (ST_VAL_OFF, "ST_VAL_OFF", "per tile of S: its value offset in s"),
-        (ST_WR, "ST_WR", "per tile of S: its rows"),
-        (ST_WC, "ST_WC", "per tile of S: its columns"),
         (ST_A, "ST_A", "per tile of S: its row kept block"),
         (ST_B, "ST_B", "per tile of S: its column kept block"),
         (ST_COPY_OFF, "ST_COPY_OFF", "per tile of S: the value offset in h of the kept-kept tile behind it, or NONE"),
         (ST_PAIR_PTR, "ST_PAIR_PTR", "per tile of S: its pairs' first word"),
-        (OBS_KEPT, "OBS_KEPT", "per observer: its kept block"),
-        (SK_OBS_PTR, "SK_OBS_PTR", "per kept block: its first entry in SK_OBS"),
-        (SK_OBS, "SK_OBS", "the observers grouped by kept block"),
+        (SK_OBS_PTR, "SK_OBS_PTR", "per kept block: its first observer's place among all observers taken by kept block"),
         (SK_S_OFF, "SK_S_OFF", "per kept block: its scalar offset in the reduced vector"),
         (SK_ORIG_OFF, "SK_ORIG_OFF", "per kept block: its scalar offset in the step"),
         (SK_W, "SK_W", "per kept block: its width"),
@@ -2523,12 +2555,18 @@ fn plan_sections(words: &[u32]) -> Vec<Section> {
             "per kept block: the sizes all its observers share, or its width with PAIR_MIXED when they differ; PAIR_SHORT where 16 bits name an observer",
         ),
         (SK_W_OFF, "SK_W_OFF", "per kept block: the value offset in w of its first observer's W"),
+        (SO_ELIM, "SO_ELIM", "per 16 observers (OBS_STEP): the eliminated block of the first of them"),
     ];
+    // the words of an observer's record (so_rec): the last record of SE,
+    // before SO, ends with the observers' number
+    let at = |slot: usize| words[slot] as usize;
+    let observers = words[at(SO) - SE_REC + SE_OBS_PTR] as usize;
+    let so_rec = (at(ST_VAL_OFF) - at(SO)) / observers.max(1);
     let mut sections = crate::plan_sections(words, SHEADER, &slots);
     for s in &mut sections {
         match s.name.as_str() {
             "SE" => s.record = SE_REC,
-            "SO" => s.record = SO_REC,
+            "SO" if observers > 0 => s.record = so_rec,
             _ => {}
         }
     }
@@ -2639,6 +2677,13 @@ struct CutTiles {
     values: usize,
 }
 
+/// The rows and columns of tile `t` of S of the plan `words`: the widths of
+/// its kept blocks.
+fn tile_dims(words: &[u32], t: usize) -> (u32, u32) {
+    let width = |blocks: usize| words[(words[SK_W] + words[words[blocks] as usize + t]) as usize];
+    (width(ST_A), width(ST_B))
+}
+
 /// The plan's tiles (`words`, `nt` of them) of more than `part_pairs`
 /// pairs, each cut into the fewest parts of at most `part_pairs` pairs,
 /// the parts of about equal size and in the order of the tile's pairs.
@@ -2650,7 +2695,7 @@ struct CutTiles {
 /// ```
 fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, GpuError> {
     let at = |slot: usize, n: usize| &words[words[slot] as usize..][..n];
-    let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
+    let ptr = at(ST_PAIR_PTR, nt + 1);
     let mut cut = CutTiles::default();
     for t in 0..nt {
         let pairs = ptr[t + 1] - ptr[t];
@@ -2660,7 +2705,8 @@ fn tile_parts(words: &[u32], nt: usize, part_pairs: u32) -> Result<CutTiles, Gpu
         let n = pairs.div_ceil(part_pairs);
         // The kernel indexes the parts by PT_REC * block_x().
         check_words("tile parts", ptr[nt] as usize, cut.parts.len() as u128 + PT_REC as u128 * n as u128)?;
-        let values = (wr[t] * wc[t]) as usize;
+        let (rows, cols) = tile_dims(words, t);
+        let values = (rows * cols) as usize;
         let end = cut.values as u64 + n as u64 * values as u64;
         if end > u32::MAX as u64 {
             return Err(GpuError::Limit(format!("the sums of the reduction's cut tiles take {end} values and more, more than u32 addresses")));
@@ -3082,12 +3128,13 @@ fn rows_only(words: &[u32], nk: usize, ew_max: usize) -> bool {
 /// with one; of 1 pair, 1 x 3 against 1 x 2.
 fn issued_products(words: &[u32], nt: usize, lanes: u32, groups: u32) -> u64 {
     let at = |slot: usize| &words[words[slot] as usize..][..nt];
-    let (wr, wc, a, b) = (at(ST_WR), at(ST_WC), at(ST_A), at(ST_B));
+    let (a, b) = (at(ST_A), at(ST_B));
     let ptr = &words[words[ST_PAIR_PTR] as usize..][..nt + 1];
     let group_lanes = (lanes / groups) as u64;
     (0..nt)
         .map(|t| {
-            let (r, c) = (wr[t] as u64, wc[t] as u64);
+            let (rows, cols) = tile_dims(words, t);
+            let (r, c) = (rows as u64, cols as u64);
             let entries = if a[t] == b[t] { r * (r + 1) / 2 } else { r * c };
             ((ptr[t + 1] - ptr[t]) as u64).div_ceil(groups as u64) * entries.div_ceil(group_lanes)
         })
@@ -3125,24 +3172,22 @@ fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32, root_w:
             ("SE_DFAC_OFF", SE_DFAC_OFF),
             ("SE_Z_OFF", SE_Z_OFF),
             ("SO", SO),
-            ("SO_REC", SO_REC),
-            ("SO_W_OFF", SO_W_OFF),
-            ("SO_DIMS", SO_DIMS),
+            ("SO_REC", p.so_rec),
+            ("SO_KEPT", SO_KEPT),
+            ("SO_PLACE", SO_PLACE),
             ("SO_CA_OFF", SO_CA_OFF),
-            ("SO_E", SO_E),
-            ("SO_ORIG_OFF", SO_ORIG_OFF),
+            ("SO_W_OFF", SO_W_OFF),
             ("ST_VAL_OFF", ST_VAL_OFF),
-            ("ST_WR", ST_WR),
-            ("ST_WC", ST_WC),
             ("ST_A", ST_A),
             ("ST_B", ST_B),
             ("ST_COPY_OFF", ST_COPY_OFF),
             ("ST_PAIR_PTR", ST_PAIR_PTR),
-            ("OBS_KEPT", OBS_KEPT),
             ("SK_T_PTR", SK_T_PTR),
             ("SE_PAIR_PTR", SE_PAIR_PTR),
             ("SK_PAIR_DIMS", SK_PAIR_DIMS),
             ("SK_W_OFF", SK_W_OFF),
+            ("SO_ELIM", SO_ELIM),
+            ("OBS_STEP", OBS_STEP),
             ("PAIR_MIXED", PAIR_MIXED as usize),
             ("PAIR_SHORT", PAIR_SHORT as usize),
             ("PX_W_OFF", PX_W_OFF),
@@ -3157,7 +3202,6 @@ fn defines(p: &SchurPlan, lanes: u32, tile_warps: u32, tile_groups: u32, root_w:
             ("KT_DIMS", KT_DIMS),
             ("KT_X_OFF", KT_X_OFF),
             ("SK_OBS_PTR", SK_OBS_PTR),
-            ("SK_OBS", SK_OBS),
             ("SK_S_OFF", SK_S_OFF),
             ("SK_ORIG_OFF", SK_ORIG_OFF),
             ("SK_W", SK_W),
@@ -3503,7 +3547,7 @@ mod tests {
         let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
         let nt = p.nt as usize;
         let at = |slot: usize, n: usize| &p.words[p.words[slot] as usize..][..n];
-        let (ptr, wr, wc) = (at(ST_PAIR_PTR, nt + 1), at(ST_WR, nt), at(ST_WC, nt));
+        let ptr = at(ST_PAIR_PTR, nt + 1);
         let pairs = |t: usize| ptr[t + 1] - ptr[t];
         let most = (0..nt).map(pairs).max().unwrap();
         assert_eq!(most, 300, "the shared block's own tile has a pair a landmark");
@@ -3526,7 +3570,8 @@ mod tests {
                     let size = r[PT_Q1] - r[PT_Q0];
                     (least, largest) = (least.min(size), largest.max(size));
                     q = r[PT_Q1];
-                    values += (wr[t] * wc[t]) as usize;
+                    let (rows, cols) = sym.s.block_dims(t);
+                    values += rows * cols;
                 }
                 assert_eq!(q, pairs(t), "the parts end at the tile's last pair");
                 assert!(least >= 1 && largest <= part_pairs && largest - least <= 1, "tile {t}: parts of {least} to {largest} pairs at {part_pairs}");
@@ -4145,6 +4190,18 @@ mod tests {
         (0..dims.len()).filter(|&k| dims[k] & PAIR_MIXED != 0).collect()
     }
 
+    /// What the kernels derive of the observer `o` of the eliminated block
+    /// `e` from its record in the plan: its sizes ([`so_dims`]), the value
+    /// offset of its coupling tile in h and of its W in w.
+    fn observer(p: &SchurPlan, e: usize, o: usize) -> [u32; 3] {
+        let w = &p.words;
+        let r = &w[w[SO] as usize + p.so_rec * o..][..p.so_rec];
+        let k = (r[SO_KEPT] & 0x7fff_ffff) as usize;
+        let (wo, we) = (w[w[SK_W] as usize + k], w[w[SE] as usize + SE_REC * e + SE_W]);
+        let w_off = r.get(SO_W_OFF).copied().unwrap_or_else(|| w[w[SK_W_OFF] as usize + k] + r[SO_PLACE] * wo * we);
+        [so_dims(wo, we, r[SO_KEPT] >> 31 == 1), r[SO_CA_OFF], w_off]
+    }
+
     /// The device writes every pair's expanded record once per structure,
     /// grouped by tile of S in storage order: a tile (a, b) holds every
     /// pair (oa, ob) of one eliminated block's observers with kept(oa) = a
@@ -4154,9 +4211,9 @@ mod tests {
     /// observers share them, else the record's third word. With S from W
     /// alone a tile of two blocks of one size each and of few enough
     /// observers holds the observers' places in a word instead. The plan
-    /// counts the pairs by tile (ST_PAIR_PTR) and names each observer's
-    /// kept block (OBS_KEPT), each column's first tile (SK_T_PTR) and each
-    /// eliminated block's first pair (SE_PAIR_PTR). Landmarks of two widths
+    /// counts the pairs by tile (ST_PAIR_PTR) and names each column's first
+    /// tile (SK_T_PTR) and each eliminated block's first pair
+    /// (SE_PAIR_PTR). Landmarks of two widths
     /// on both sides of the poses give poses whose observers differ in
     /// sizes; landmarks of one width before the poses, none. A block every
     /// landmark observes has more observers than the poses.
@@ -4170,20 +4227,21 @@ mod tests {
             let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
             let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
             let w = &p.words;
-            let (ssym, kept, eptr, so) = (&sym.s, sym.obs_kept(), sym.elim_obs_ptr(), w[SO] as usize);
-            let col_off = if root_w { SO_W_OFF } else { SO_CA_OFF };
-            let rec = |oa: usize, ob: usize| [w[so + SO_REC * oa + SO_W_OFF], w[so + SO_REC * ob + col_off], w[so + SO_REC * ob + SO_DIMS]];
+            let (ssym, kept, eptr) = (&sym.s, sym.obs_kept(), sym.elim_obs_ptr());
+            let rec = |e: usize, oa: usize, ob: usize| {
+                let [dims, ca, wb] = observer(&p, e, ob);
+                [observer(&p, e, oa)[2], if root_w { wb } else { ca }, dims]
+            };
             let mut want: std::collections::HashMap<(usize, usize), Vec<[u32; 3]>> = std::collections::HashMap::new();
             for slot in 0..eptr.len() - 1 {
                 for i in eptr[slot] as usize..eptr[slot + 1] as usize {
                     for j in i..eptr[slot + 1] as usize {
-                        want.entry((kept[i] as usize, kept[j] as usize)).or_default().push(rec(i, j));
+                        want.entry((kept[i] as usize, kept[j] as usize)).or_default().push(rec(slot, i, j));
                     }
                 }
             }
             let at = |slot: usize, n: usize| &w[w[slot] as usize..][..n];
             let nk = p.nk as usize;
-            assert!(at(OBS_KEPT, p.no as usize).iter().zip(kept).all(|(&a, &b)| a == b as u32));
             let t_ptr: Vec<u32> = (0..ssym.nblk_cols()).map(|b| ssym.col_range(b).start as u32).chain([p.nt]).collect();
             assert_eq!(at(SK_T_PTR, nk + 1), &t_ptr[..]);
             let e_ptr: Vec<u32> = std::iter::once(0)
@@ -4313,30 +4371,30 @@ mod tests {
         assert_eq!(places(65535), (vec![0, 5, 25, 25, 46, 55, 255], 255, vec![true, false, false, false]));
     }
 
-    /// The device expands every entry of the kept blocks' observer lists
-    /// once per structure: the observer's sizes, its coupling tile's offset,
-    /// its eliminated block's z offset.
+    /// The device expands every observer once per structure, a kept block's
+    /// after the earlier blocks' in the order of their eliminated blocks: its
+    /// sizes, its coupling tile's offset, its eliminated block's z offset.
+    /// With landmarks of two widths and of one.
     #[test]
     fn the_device_expands_each_kept_observer_into_its_words() {
-        let (h, _, _, elim) = ba_like(10, 30, 2);
-        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
-        let w = &p.words;
-        let so = w[SO] as usize;
-        let se = w[SE] as usize;
-        let kobs = &w[w[SK_OBS] as usize..][..p.no as usize];
-        let want_kobs: Vec<u32> = kobs
-            .iter()
-            .flat_map(|&o| {
-                let r = so + SO_REC * o as usize;
-                [w[r + SO_DIMS], w[r + SO_CA_OFF], w[se + SE_REC * w[r + SO_E] as usize + SE_Z_OFF]]
-            })
-            .collect();
         let dev = device();
-        let g = GpuSchur::new(&dev, &sym, h.symbolic(), wide(&*dev)).unwrap();
-        let mut got = vec![0u32; KO_REC * p.no as usize];
-        dev.read(&g.expanded, g.batches[0].kobs_at, bytemuck::cast_slice_mut(&mut got)).unwrap();
-        assert_eq!(got, want_kobs);
+        for uniform in [false, true] {
+            let (h, _, _, elim) = if uniform { ba_like_uniform(10, 300, 2, 2) } else { ba_like(10, 300, 2) };
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let eptr = sym.elim_obs_ptr();
+            let mut z_off = 0;
+            let mut by_kept: Vec<Vec<u32>> = vec![Vec::new(); sym.kept.len()];
+            for (e, &we) in sym.elim_w().iter().enumerate() {
+                for o in eptr[e] as usize..eptr[e + 1] as usize {
+                    by_kept[sym.obs_kept()[o] as usize].extend([so_dims(sym.obs_w()[o], we, sym.obs_trans()[o]), sym.obs_ca_off()[o], z_off]);
+                }
+                z_off += we;
+            }
+            let g = GpuSchur::new(&dev, &sym, h.symbolic(), wide(&*dev)).unwrap();
+            let mut got = vec![0u32; KO_REC * sym.obs_kept().len()];
+            dev.read(&g.expanded, g.batches[0].kobs_at, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            assert_eq!(got, by_kept.concat(), "uniform {uniform}");
+        }
     }
 
     /// The device expands a kept block's tile entries once per structure:
@@ -4362,8 +4420,9 @@ mod tests {
                 let t = (0..nt).find(|&t| at(ST_VAL_OFF, t) == r[KT_VAL_OFF]).expect("a tile's value offset");
                 let (a, b) = (at(ST_A, t) as usize, at(ST_B, t) as usize);
                 let trans = k != a;
+                let (rows, cols) = sym.s.block_dims(t);
                 assert_eq!(k, if trans { b } else { a });
-                assert_eq!(r[KT_DIMS], kt_dims(at(ST_WR, t), at(ST_WC, t), trans, a == b));
+                assert_eq!(r[KT_DIMS], kt_dims(rows as u32, cols as u32, trans, a == b));
                 assert_eq!(r[KT_X_OFF], at(SK_S_OFF, if trans { a } else { b }));
                 seen[t] += 1;
             }
@@ -4430,7 +4489,7 @@ mod tests {
     fn schur_record_limits_report_counts_larger_than_u32() {
         let pairs = 8_600 * (1_000 * 1_001 / 2);
         let tiles = 1_000 * 1_001 / 2;
-        let Err(GpuError::Limit(why)) = SchurPlan::plan_words(8_600, 8_600_000, 1_000, tiles, pairs) else {
+        let Err(GpuError::Limit(why)) = (PlanCounts { ne: 8_600, no: 8_600_000, so_rec: SO_W_OFF, nk: 1_000, nt: tiles, copies: true, np: pairs }).words() else {
             panic!("the pair prefix exceeds u32");
         };
         assert!(why.contains("4304300000 pairs") && why.contains("34545608000 bytes"), "{why}");
@@ -4440,7 +4499,7 @@ mod tests {
     fn a_whole_system_can_exceed_the_plan_limit_without_pairs() {
         let n = (u32::MAX as usize).min(isize::MAX as usize / 4) / 8;
         assert!(Records::new(0, 0, 0, n, n).is_ok());
-        assert!(matches!(SchurPlan::plan_words(0, 0, n, n, 0), Err(GpuError::Limit(why)) if why.contains("plan")));
+        assert!(matches!(PlanCounts { nk: n, nt: n, copies: true, ..Default::default() }.words(), Err(GpuError::Limit(why)) if why.contains("plan")));
     }
 
     /// One eliminated block of 64 columns with 64 observers of 2^20 columns:
@@ -4459,17 +4518,15 @@ mod tests {
             obs_w: &vec![1 << 20; no],
             obs_ca_off: &vec![0; no],
             obs_trans: &vec![false; no],
-            obs_orig_off: &vec![0; no],
             obs_kept: &vec![0; no],
+            so_rec: SO_W_OFF,
             kept: std::borrow::Cow::Owned((0..nk as u32).collect()),
             s: hsym,
-            copy_src: std::borrow::Cow::Borrowed(&[]),
-            copy_dst: std::borrow::Cow::Borrowed(&[]),
+            copies: None,
             pairs,
             tile_pairs: std::borrow::Cow::Owned(vec![0; nt]),
         };
-        let words = SchurPlan::plan_words(1, no, nk, nt, pairs).unwrap();
-        let plan = SchurPlan::build(words, &elim, hsym, 1, PLAN_MIN_OBSERVERS);
+        let plan = SchurPlan::build(elim.counts().words().unwrap(), &elim, hsym, 1, PLAN_MIN_OBSERVERS);
         assert!(matches!(plan, Err(GpuError::Limit(why)) if why.contains("4294967296 values in W")));
     }
 
@@ -4499,24 +4556,34 @@ mod tests {
     }
 
     /// The plan's tables: a record per eliminated block and one more for
-    /// the end of the last one's observers; a record per observer, its
-    /// sizes in one word; per tile of S the count of its pairs (two
-    /// observers of one eliminated block, of its row and column blocks).
+    /// the end of the last one's observers; a record per observer, of three
+    /// words, and a fourth where the eliminated blocks differ in width; per
+    /// tile of S the count of its pairs (two observers of one eliminated
+    /// block, of its row and column blocks).
     #[test]
     fn the_plan_holds_a_record_per_block_and_observer_and_counts_the_pairs() {
         assert_eq!(so_dims(9, 3, true), 0x10309);
         assert_eq!(so_dims(6, 3, false), 0x306);
-        let (h, _, _, elim) = ba_like(10, 30, 2);
-        let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
-        let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
+        for (uniform, so_rec) in [(false, 4), (true, 3)] {
+            let (h, _, _, elim) = if uniform { ba_like_uniform(10, 30, 2, 2) } else { ba_like(10, 30, 2) };
+            let sym = schur_symbolic(h.symbolic(), &elim).unwrap();
+            let p = SchurPlan::reduction(&sym, h.symbolic(), 1, PLAN_MIN_OBSERVERS).unwrap();
+            assert_eq!(p.so_rec, so_rec);
+            plan_holds(&p, &sym, h.symbolic());
+        }
+    }
+
+    /// The checks of a plan's tables against its symbolic, for
+    /// [`the_plan_holds_a_record_per_block_and_observer_and_counts_the_pairs`].
+    fn plan_holds(p: &SchurPlan, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>) {
         let (ne, no, nt, np) = (p.ne as usize, p.no as usize, p.nt as usize, sym.pair_count());
         let w = &p.words;
         // the words were reserved for, not grown into
         assert_eq!(w.capacity(), w.len());
-        let whole = SchurPlan::whole(h.symbolic()).unwrap();
+        let whole = SchurPlan::whole(hsym).unwrap();
         assert_eq!(whole.words.capacity(), whole.words.len());
         let se = &w[w[SE] as usize..][..SE_REC * (ne + 1)];
-        let so = &w[w[SO] as usize..][..SO_REC * no];
+        let so = &w[w[SO] as usize..][..p.so_rec * no];
         for (e, r) in se.chunks_exact(SE_REC).enumerate() {
             assert_eq!(r[SE_OBS_PTR], sym.elim_obs_ptr()[e]);
             if e < ne {
@@ -4524,26 +4591,29 @@ mod tests {
             }
         }
         assert_eq!(se[SE_REC * ne + SE_OBS_PTR] as usize, no, "the record past the last block: the observers' end");
-        for (o, r) in so.chunks_exact(SO_REC).enumerate() {
-            let e = r[SO_E] as usize;
-            assert!((se[SE_REC * e + SE_OBS_PTR]..se[SE_REC * (e + 1) + SE_OBS_PTR]).contains(&(o as u32)), "observer {o} is one of block {e}'s");
-            assert_eq!(r[SO_DIMS], so_dims(sym.obs_w()[o], sym.elim_w()[e], sym.obs_trans()[o]));
-            assert_eq!((r[SO_CA_OFF], r[SO_ORIG_OFF]), (sym.obs_ca_off()[o], sym.obs_orig_off()[o]));
-        }
         let at = |slot: usize| &w[w[slot] as usize..];
+        let elim_of = |o: usize| sym.elim_obs_ptr().partition_point(|&first| first as usize <= o) - 1;
+        for (o, r) in so.chunks_exact(p.so_rec).enumerate() {
+            let (e, k) = (elim_of(o), sym.obs_kept()[o]);
+            if o % OBS_STEP == 0 {
+                assert_eq!(at(SO_ELIM)[o / OBS_STEP] as usize, e, "observer {o}");
+            }
+            assert_eq!(r[SO_KEPT], k | (sym.obs_trans()[o] as u32) << 31, "observer {o}");
+            assert_eq!(at(SK_ORIG_OFF)[k as usize], sym.obs_orig_off()[o], "observer {o}");
+            assert_eq!(observer(p, e, o)[..2], [so_dims(sym.obs_w()[o], sym.elim_w()[e], sym.obs_trans()[o]), sym.obs_ca_off()[o]], "observer {o}");
+        }
         // W by kept block: a block's observers follow each other in it, in
-        // the order of the block's list, which is their eliminated blocks'
-        let (k_ptr, k_obs) = (&at(SK_OBS_PTR)[..p.nk as usize + 1], &at(SK_OBS)[..no]);
+        // the order of their places, which is their eliminated blocks'
+        let k_ptr = &at(SK_OBS_PTR)[..p.nk as usize + 1];
         assert_eq!((k_ptr[0], k_ptr[p.nk as usize] as usize), (0, no));
         let mut w_len = 0;
         for k in 0..p.nk as usize {
-            let list = &k_obs[k_ptr[k] as usize..k_ptr[k + 1] as usize];
-            assert!(list.windows(2).all(|x| x[0] < x[1]), "kept block {k}'s observers in their order");
-            for &o in list {
-                let r = &so[SO_REC * o as usize..][..SO_REC];
-                assert_eq!(sym.obs_kept()[o as usize] as usize, k, "observer {o} is one of kept block {k}'s");
-                assert_eq!(r[SO_W_OFF], w_len, "observer {o} of kept block {k}");
-                w_len += sym.obs_w()[o as usize] * sym.elim_w()[r[SO_E] as usize];
+            let list: Vec<usize> = (0..no).filter(|&o| sym.obs_kept()[o] as usize == k).collect();
+            assert_eq!(list.len(), (k_ptr[k + 1] - k_ptr[k]) as usize, "kept block {k}'s observers");
+            for (place, &o) in list.iter().enumerate() {
+                assert_eq!(so[p.so_rec * o + SO_PLACE] as usize, place, "observer {o} of kept block {k}");
+                assert_eq!(observer(p, elim_of(o), o)[2], w_len, "observer {o} of kept block {k}");
+                w_len += sym.obs_w()[o] * sym.elim_w()[elim_of(o)];
             }
         }
         assert_eq!(w_len as usize, p.w_len);
@@ -4688,11 +4758,11 @@ mod tests {
         for t in tiles {
             ptr.push(ptr.last().unwrap() + t.3);
         }
-        let arrays: [(usize, Vec<u32>); 5] = [
-            (ST_WR, tiles.iter().map(|t| t.0).collect()),
-            (ST_WC, tiles.iter().map(|t| t.1).collect()),
-            (ST_A, (0..tiles.len() as u32).collect()),
-            (ST_B, tiles.iter().zip(0u32..).map(|(t, i)| if t.2 { i } else { i + 1 }).collect()),
+        // a row and a column block per tile
+        let arrays: [(usize, Vec<u32>); 4] = [
+            (SK_W, tiles.iter().flat_map(|t| [t.0, t.1]).collect()),
+            (ST_A, (0..tiles.len() as u32).map(|i| 2 * i).collect()),
+            (ST_B, tiles.iter().zip(0u32..).map(|(t, i)| 2 * i + !t.2 as u32).collect()),
             (ST_PAIR_PTR, ptr),
         ];
         for (slot, v) in arrays {

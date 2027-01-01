@@ -55,9 +55,10 @@ template <typename T> DEVICE R to_r(T v) {
     return (R)v;
 }
 
-// An observer's sizes word (SO_DIMS; schur.rs, so_dims): the width of its
-// kept block, of its eliminated block, and whether its coupling tile is
-// stored (eliminated, kept).
+// An observer's sizes word (KO_DIMS, PX_DIMS; schur.rs, so_dims): the width
+// of its kept block, of its eliminated block, and whether its coupling tile
+// is stored (eliminated, kept).
+#define DIMS_PACK(wo, we, trans) ((wo) | (we) << 8 | (trans) << 16)
 #define DIMS_WO(d) ((d) & 0xffu)
 #define DIMS_WE(d) (((d) >> 8) & 0xffu)
 #define DIMS_TRANS(d) ((d) >> 16)

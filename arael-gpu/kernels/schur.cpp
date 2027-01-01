@@ -22,17 +22,16 @@
 // with a plan of its own over the kept blocks and tiles of S it touches:
 // S and the reduced right-hand side start as H's kept part, k_schur_base
 // and k_gather_kept, and each batch subtracts from them);
-// the plan header's slots (SE, SO, ST_*, OBS_KEPT, SK_*, SB_*; SHEADER of
-// them), the words of
-// an eliminated block's record (SE_*, SE_REC of them, in the table at SE),
-// of an observer's (SO_*, SO_REC, at SO) and of the expanded records of a
-// pair, of a kept block's observer
-// and of a kept block's tile entry (PX_*, KO_*, KO_REC, KT_*,
-// KT_REC, in a block of their own), of a part of a cut tile and of a cut
-// tile (PT_*, PT_REC, PC_*, PC_REC, tables of their own), the refinement
-// state's words (R_*) and flags (F_*) come from schur.rs as
-// #defines. Kernels launched with THREADS threads per block, or PLANE where
-// said.
+// the plan header's slots (SE, SO, ST_*, SK_*, SB_*; SHEADER of them), the
+// words of an eliminated block's record (SE_*, SE_REC of them, in the table
+// at SE), of an observer's (SO_*, SO_REC, at SO: the last, SO_W_OFF, only
+// with SO_REC 4, where the eliminated blocks differ in width) and of the
+// expanded records of a pair, of a kept block's observer and of a kept
+// block's tile entry (PX_*, KO_*, KO_REC, KT_*, KT_REC, in a block of their
+// own), of a part of a cut tile and of a cut tile (PT_*, PT_REC, PC_*,
+// PC_REC, tables of their own), the refinement state's words (R_*) and
+// flags (F_*) come from schur.rs as #defines. Kernels launched with THREADS
+// threads per block, or PLANE where said.
 //
 // Per-thread arrays are indexed only by constants once their loops unroll:
 // the loops run to EW or KW and skip what is past the block's width, so the
@@ -109,11 +108,36 @@ KERNEL_THREADS_REGS(THREADS) void k_schur_elim(GLOBAL const u32* RESTRICT plan, 
         if (i < w) z[zoff + i] = t[i];
 }
 
+// An observer's kept block, and whether its coupling tile is stored
+// (eliminated, kept): the two parts of its SO_KEPT.
+#define KEPT_OF(s) ((s) & 0x7fffffffu)
+#define TRANS_OF(s) ((s) >> 31)
+
+// The eliminated block of observer `o`, `se` and `so_elim` the tables' places
+// in the plan: from the block of the first of its OBS_STEP observers
+// (SO_ELIM), a walk over the blocks' ends.
+DEVICE_INLINE u32 elim_of(GLOBAL const u32* plan, u32 se, u32 so_elim, u32 o) {
+    GLOBAL const u32* first = plan + se + SE_OBS_PTR;
+    u32 e = plan[so_elim + o / OBS_STEP];
+    while (first[SE_REC * (e + 1)] <= o) e++;
+    return e;
+}
+
+// The value offset in w of the observer with the record `so`, of kept block
+// `k`, whose W has `size` values: a kept block's W follow one another.
+DEVICE_INLINE u32 w_offset(GLOBAL const u32* plan, u32 w_off, GLOBAL const u32* so, u32 k, u32 size) {
+#if SO_REC > SO_W_OFF
+    return so[SO_W_OFF];
+#else
+    return plan[w_off + k] + so[SO_PLACE] * size;
+#endif
+}
+
 // Stage 2, KW threads per observer, one per row of W_o (those past wo
 // idle): row i of W_o = C_o D_e^-1, row-major wo x we, the row of C_o
 // solved with D's factor (ldlt_solve); with ROOT_W, of W_o = C_o L_e^-T,
 // D_e = L_e L_e^T (ldlt_root_solve). An observer's threads read and
-// write neighbouring rows; W is laid out by kept block (SO_W_OFF), so the
+// write neighbouring rows; W is laid out by kept block (w_offset), so the
 // observers of one eliminated block write apart.
 KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL const V* RESTRICT h, GLOBAL const R* RESTRICT dfac, GLOBAL R* RESTRICT w, u32 no) {
     u32 x = global_x();
@@ -121,14 +145,15 @@ KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PA
     u32 i = x - o * KW;
     if (o >= no) return;
     GLOBAL const u32* so = plan + H.w[SO] + SO_REC * o;
-    u32 dims = so[SO_DIMS];
-    u32 wo = DIMS_WO(dims);
+    u32 ka = KEPT_OF(so[SO_KEPT]);
+    u32 wo = plan[H.w[SK_W] + ka];
     if (i >= wo) return;
-    u32 we = DIMS_WE(dims);
-    u32 trans = DIMS_TRANS(dims);
+    GLOBAL const u32* se = plan + H.w[SE] + SE_REC * elim_of(plan, H.w[SE], H.w[SO_ELIM], o);
+    u32 we = se[SE_W];
+    u32 trans = TRANS_OF(so[SO_KEPT]);
     u32 ca = so[SO_CA_OFF];
-    u32 doff = plan[H.w[SE] + SE_REC * so[SO_E] + SE_DFAC_OFF];
-    u32 woff = so[SO_W_OFF];
+    u32 doff = se[SE_DFAC_OFF];
+    u32 woff = w_offset(plan, H.w[SK_W_OFF], so, ka, wo * we);
     R c[EW];
 #pragma unroll
     for (u32 k = 0; k < EW; k++) c[k] = k < we ? to_r(coupling(h, ca, trans, wo, we, i, k)) : R(0.0f);
@@ -173,17 +198,15 @@ KERNEL_THREADS(THREADS) void k_schur_w(GLOBAL const u32* RESTRICT plan, TABLE_PA
 #endif
 #define GROUP_LANES (TILE_LANES / TILE_GROUPS)
 
-// A pair's column side as it lies in memory: the array it is in, the
-// observer's word with its offset there, and whether it is row-major.
+// A pair's column side as it lies in memory: the array it is in and whether
+// it is row-major.
 #if ROOT_W
 typedef R ColValue;
 #define COL_VALUES(h, w) (w)
-#define COL_OFF SO_W_OFF
 #define COL_TRANS(d) 1u
 #else
 typedef V ColValue;
 #define COL_VALUES(h, w) (h)
-#define COL_OFF SO_CA_OFF
 #define COL_TRANS(d) DIMS_TRANS(d)
 #endif
 
@@ -446,11 +469,12 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
     u32 j = u32((sqrt(8.0f * float(k) + 1.0f) - 1.0f) * 0.5f);
     while ((j + 1) * (j + 2) / 2 <= k) j++;
     while (j * (j + 1) / 2 > k) j--;
-    u32 first = plan[H.w[SE] + SE_REC * e + SE_OBS_PTR];
-    u32 oa = first + k - j * (j + 1) / 2;
-    u32 ob = first + j;
-    u32 a = plan[H.w[OBS_KEPT] + oa];
-    u32 b = plan[H.w[OBS_KEPT] + ob];
+    GLOBAL const u32* se = plan + H.w[SE] + SE_REC * e;
+    GLOBAL const u32* so = plan + H.w[SO] + SO_REC * se[SE_OBS_PTR];
+    GLOBAL const u32* ra = so + SO_REC * (k - j * (j + 1) / 2);
+    GLOBAL const u32* rb = so + SO_REC * j;
+    u32 a = KEPT_OF(ra[SO_KEPT]);
+    u32 b = KEPT_OF(rb[SO_KEPT]);
     // the column's first tile of a row not above a: row a's
     GLOBAL const u32* rows = plan + H.w[ST_A];
     u32 lo = plan[H.w[SK_T_PTR] + b], end = plan[H.w[SK_T_PTR] + b + 1];
@@ -462,25 +486,38 @@ KERNEL_THREADS(THREADS) void k_schur_pairs(GLOBAL const u32* RESTRICT plan, TABL
             end = mid;
         }
     }
-    GLOBAL const u32* rb = plan + H.w[SO] + SO_REC * ob;
-    u32 wa = plan[H.w[SO] + SO_REC * oa + SO_W_OFF];
     u32 ca = plan[H.w[SK_PAIR_DIMS] + a];
     u32 cb = plan[H.w[SK_PAIR_DIMS] + b];
     u32 words = PAIR_WORDS(ca, cb);
     GLOBAL u32* rec = px + plan[H.w[ST_PAIR_PTR] + lo] + words * atomic_add(cnt + lo, 1u);
     if (words == 1u) {
-        u32 pa = (wa - plan[H.w[SK_W_OFF] + a]) / (DIMS_WO(ca) * DIMS_WE(ca));
-        u32 pb = (rb[SO_W_OFF] - plan[H.w[SK_W_OFF] + b]) / (DIMS_WO(cb) * DIMS_WE(cb));
-        rec[0] = pa | pb << 16;
+        rec[0] = ra[SO_PLACE] | rb[SO_PLACE] << 16;
     } else {
-        rec[PX_W_OFF] = wa;
-        rec[PX_C_OFF] = rb[COL_OFF];
-        if (words > PX_DIMS) rec[PX_DIMS] = rb[SO_DIMS];
+        // a block's width is in its word's low byte in every case
+        u32 we = se[SE_W];
+        rec[PX_W_OFF] = w_offset(plan, H.w[SK_W_OFF], ra, a, DIMS_WO(ca) * we);
+#if ROOT_W
+        rec[PX_C_OFF] = w_offset(plan, H.w[SK_W_OFF], rb, b, DIMS_WO(cb) * we);
+#else
+        rec[PX_C_OFF] = rb[SO_CA_OFF];
+#endif
+        if (words > PX_DIMS) rec[PX_DIMS] = DIMS_PACK(DIMS_WO(cb), we, TRANS_OF(rb[SO_KEPT]));
     }
 }
 
+// The value offset in h of the kept-kept tile behind a tile of S (NONE
+// without one), `at` its entry of ST_COPY_OFF. Batches' plans have no such
+// array: k_schur_base puts H's tiles into S before the first.
+DEVICE_INLINE u32 tile_copy(GLOBAL const u32* plan, u32 at) {
+#if BATCHED
+    return NONE;
+#else
+    return plan[at];
+#endif
+}
+
 // What the pairs of a tile of S are subtracted from, at entry `x` of the
-// tile: H's kept-kept tile at `copy` (or nothing); in a batch, the tile at
+// tile: H's kept-kept tile at `copy` (tile_copy); in a batch, the tile at
 // `val` as the batches before left it.
 DEVICE_INLINE R tile_base(GLOBAL const V* h, GLOBAL const R* s, u32 copy, u32 val, u32 x) {
 #if BATCHED
@@ -520,17 +557,18 @@ TILES_ENTRY void k_schur_tiles(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(Schu
     SHARED_PTR R* ws = ws_all + SIDE_AT(unit, g);
     SHARED_PTR R* cs = cs_all + SIDE_AT(unit, g);
     u32 val = plan[H.w[ST_VAL_OFF] + t];
-    u32 wr = plan[H.w[ST_WR] + t];
     u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
-    u32 copy = plan[H.w[ST_COPY_OFF] + t];
-    // the column block's word (SK_PAIR_DIMS): its width, the tile's
-    // columns, and the sizes of the pairs' observers of it, or PAIR_MIXED
+    u32 copy = tile_copy(plan, H.w[ST_COPY_OFF] + t);
+    // the blocks' words (SK_PAIR_DIMS): their widths, the tile's rows and
+    // columns, and the sizes of the pairs' observers of them, or PAIR_MIXED
     // (a word per pair, k_schur_pairs)
+    u32 ad = plan[H.w[SK_PAIR_DIMS] + a];
     u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
+    u32 wr = DIMS_WO(ad);
     u32 wc = DIMS_WO(cd);
     u32 at = plan[H.w[ST_PAIR_PTR] + t];
-    TilePairs pairs = tile_pairs(at, plan[H.w[SK_PAIR_DIMS] + a], cd, plan[H.w[SK_W_OFF] + a], plan[H.w[SK_W_OFF] + b]);
+    TilePairs pairs = tile_pairs(at, ad, cd, plan[H.w[SK_W_OFF] + a], plan[H.w[SK_W_OFF] + b]);
     u32 p0 = 0u;
     u32 p1 = (plan[H.w[ST_PAIR_PTR] + t + 1] - at) / pairs.words;
     bool diag = a == b;
@@ -674,12 +712,13 @@ TILES_ENTRY void k_schur_tile_parts(GLOBAL const u32* RESTRICT plan, TABLE_PARAM
     u32 t = warp_uniform(part[PT_TILE]);
     SHARED_PTR R* ws = ws_all + SIDE_AT(unit, g);
     SHARED_PTR R* cs = cs_all + SIDE_AT(unit, g);
-    u32 wr = plan[H.w[ST_WR] + t];
     u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
     bool diag = a == b;
-    // the column block's word and the tile's pairs, as in k_schur_tiles
+    // the column block's word and the tile's pairs, as in k_schur_tiles; the
+    // rows from SK_W: from the row block's word f64 spills (CUDA)
     u32 cd = plan[H.w[SK_PAIR_DIMS] + b];
+    u32 wr = plan[H.w[SK_W] + a];
     u32 wc = DIMS_WO(cd);
     TilePairs pairs = tile_pairs(plan[H.w[ST_PAIR_PTR] + t], plan[H.w[SK_PAIR_DIMS] + a], cd, plan[H.w[SK_W_OFF] + a], plan[H.w[SK_W_OFF] + b]);
     u32 p0 = part[PT_Q0];
@@ -784,10 +823,12 @@ KERNEL_THREADS(PLANE) void k_schur_tile_finish(GLOBAL const u32* RESTRICT plan, 
     u32 first = c[PC_OUT];
     u32 np = c[PC_PARTS];
     u32 val = plan[H.w[ST_VAL_OFF] + t];
-    u32 wr = plan[H.w[ST_WR] + t];
-    u32 wc = plan[H.w[ST_WC] + t];
-    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
-    u32 copy = plan[H.w[ST_COPY_OFF] + t];
+    u32 a = plan[H.w[ST_A] + t];
+    u32 b = plan[H.w[ST_B] + t];
+    u32 wr = plan[H.w[SK_W] + a];
+    u32 wc = plan[H.w[SK_W] + b];
+    bool diag = a == b;
+    u32 copy = tile_copy(plan, H.w[ST_COPY_OFF] + t);
     u32 n = wr * wc;
     for (u32 x = thread_x(); x < n; x += PLANE) {
         u32 j = x / wr;
@@ -808,10 +849,12 @@ KERNEL_THREADS(THREADS) void k_schur_base(GLOBAL const u32* RESTRICT plan, TABLE
     u32 t = global_x();
     if (t >= nt) return;
     u32 val = plan[H.w[ST_VAL_OFF] + t];
-    u32 wr = plan[H.w[ST_WR] + t];
-    u32 wc = plan[H.w[ST_WC] + t];
+    u32 a = plan[H.w[ST_A] + t];
+    u32 b = plan[H.w[ST_B] + t];
+    u32 wr = plan[H.w[SK_W] + a];
+    u32 wc = plan[H.w[SK_W] + b];
     u32 copy = plan[H.w[ST_COPY_OFF] + t];
-    bool diag = plan[H.w[ST_A] + t] == plan[H.w[ST_B] + t];
+    bool diag = a == b;
     for (u32 j = 0; j < wc; j++) {
         for (u32 i = 0; i < wr; i++) {
             R v = 0.0f;
@@ -832,17 +875,20 @@ KERNEL_THREADS(THREADS) void k_gather_kept(GLOBAL const u32* RESTRICT plan, TABL
     for (u32 i = 0; i < wk; i++) out[s_off + i] = to_r(rhs[orig + i]);
 }
 
-// Each entry of the kept blocks' observer lists (SK_OBS) expanded for
-// k_schur_rhs (KO_REC words, in the list's order): the observer's sizes, its
-// coupling tile's value offset in h, its eliminated block's value offset in
-// z. Once per structure, or per reduction of a batch, a thread an entry.
-KERNEL_THREADS(THREADS) void k_schur_kobs(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL u32* RESTRICT ko, u32 n) {
-    u32 q = global_x();
-    if (q >= n) return;
-    u32 ro = H.w[SO] + SO_REC * plan[H.w[SK_OBS] + q];
-    ko[KO_REC * q + KO_DIMS] = plan[ro + SO_DIMS];
-    ko[KO_REC * q + KO_C_OFF] = plan[ro + SO_CA_OFF];
-    ko[KO_REC * q + KO_Z_OFF] = plan[H.w[SE] + SE_REC * plan[ro + SO_E] + SE_Z_OFF];
+// Each observer expanded for k_schur_rhs (KO_REC words) at its place among
+// its kept block's observers (SK_OBS_PTR, SO_PLACE): its sizes, its coupling
+// tile's value offset in h, its eliminated block's value offset in z. Once
+// per structure, or per reduction of a batch, a thread an observer.
+KERNEL_THREADS(THREADS) void k_schur_kobs(GLOBAL const u32* RESTRICT plan, TABLE_PARAM(SchurHeader) H, GLOBAL u32* RESTRICT ko, u32 no) {
+    u32 o = global_x();
+    if (o >= no) return;
+    GLOBAL const u32* se = plan + H.w[SE] + SE_REC * elim_of(plan, H.w[SE], H.w[SO_ELIM], o);
+    GLOBAL const u32* so = plan + H.w[SO] + SO_REC * o;
+    u32 k = KEPT_OF(so[SO_KEPT]);
+    GLOBAL u32* rec = ko + KO_REC * (plan[H.w[SK_OBS_PTR] + k] + so[SO_PLACE]);
+    rec[KO_DIMS] = DIMS_PACK(plan[H.w[SK_W] + k], se[SE_W], TRANS_OF(so[SO_KEPT]));
+    rec[KO_C_OFF] = so[SO_CA_OFF];
+    rec[KO_Z_OFF] = se[SE_Z_OFF];
 }
 
 // Whether k_schur_rhs loads a coupling tile's row, and k_schur_backsub a
@@ -1046,11 +1092,11 @@ KERNEL_THREADS(THREADS) void k_schur_backsub(GLOBAL const u32* RESTRICT plan, TA
         if (i < w) t[i] = to_r(rhs[orig + i]);
     for (u32 o = q0; o < q1; o++) {
         GLOBAL const u32* r = so + SO_REC * o;
-        u32 dims = r[SO_DIMS];
-        u32 wa = DIMS_WO(dims);
+        u32 k = KEPT_OF(r[SO_KEPT]);
+        u32 wa = plan[H.w[SK_W] + k];
         u32 ca = r[SO_CA_OFF];
-        u32 trans = DIMS_TRANS(dims);
-        u32 xo = r[SO_ORIG_OFF];
+        u32 trans = TRANS_OF(r[SO_KEPT]);
+        u32 xo = plan[H.w[SK_ORIG_OFF] + k];
 #if TILE_LOADS
         if (wa == KWX && w == EWX) {
             sub_coupling_transposed(t, h + ca, trans, x + xo);
@@ -1085,7 +1131,7 @@ KERNEL_THREADS(THREADS) void k_schur_kt(GLOBAL const u32* RESTRICT plan, TABLE_P
     u32 a = plan[H.w[ST_A] + t];
     u32 b = plan[H.w[ST_B] + t];
     out[KT_REC * q + KT_VAL_OFF] = plan[H.w[ST_VAL_OFF] + t];
-    out[KT_REC * q + KT_DIMS] = KT_PACK(plan[H.w[ST_WR] + t], plan[H.w[ST_WC] + t], trans, a == b ? 1u : 0u);
+    out[KT_REC * q + KT_DIMS] = KT_PACK(plan[H.w[SK_W] + a], plan[H.w[SK_W] + b], trans, a == b ? 1u : 0u);
     out[KT_REC * q + KT_X_OFF] = plan[H.w[SK_S_OFF] + (trans ? a : b)];
 }
 
