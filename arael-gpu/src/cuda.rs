@@ -648,7 +648,9 @@ impl Device for CudaDevice {
                 // queued work may still read a block the pool held
                 self.sync()?;
                 drop(blocks);
-                Ok(())
+                // a freed block goes to the driver's memory pool, which
+                // gives it back to the card at the next wait
+                self.sync()
             },
         )?;
         // back to the pool if the zeroing fails
