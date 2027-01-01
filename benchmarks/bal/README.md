@@ -16,7 +16,8 @@ preconditioned conjugate gradient instead of factorizing it -- the
 configuration Ceres calls `iterative_schur`. `BAL_PCG_ITERS` and
 `BAL_PCG_TOLS` make one row per inner-solve setting. With a Ceres built
 with CUDA, `ceres sparse_schur cuda` factors the reduced camera system on
-the GPU ([Ceres with CUDA](../README.md#ceres-with-cuda)).
+the GPU ([Ceres with CUDA](../README.md#ceres-with-cuda)). With cuNLS, two
+`cunls` rows run the whole solve on the GPU ([cuNLS](../README.md#cunls)).
 
 It runs on the shared [benchmarks/harness](../harness) -- the same probes,
 timing rules, table and core pin as the other benchmarks;
@@ -398,7 +399,7 @@ produced it. The variables of bal alone, and bal's values of the shared ones:
 | `BAL_PCG_TOLS` | comma-separated inner-solve tolerances, same (crossed with the caps) |
 | `BAL_COV_SUPERNODAL` | covariance factorization form: `auto` (default), `always`, `never` |
 | `BAL_SCHUR_PLAN` | set: each schur row prints its Schur plan to stderr |
-| `G2O_LAMBDA_INIT`, `CERES_RADIUS0` | initial damping of g2o and Ceres (see Damping) |
+| `G2O_LAMBDA_INIT`, `CERES_RADIUS0`, `CUNLS_LAMBDA0` | initial damping of g2o, Ceres and cuNLS (see Damping; cuNLS starts from arael's) |
 | `ARAEL_LAMBDA_FLOOR` | arael's smallest lambda (1e-12) |
 | `ROUNDS` | 5 |
 | `ARAEL_LAMBDA0` | per dataset (see Damping) |

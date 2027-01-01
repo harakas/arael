@@ -55,6 +55,7 @@ fn print_header(problem: &arael_runner::Problem, cfg: &SceneConfig, rounds: usiz
             arael_cfg.patience, arael_cfg.min_iters))
         .line("arael grouping", bench_harness::arael::grouping_value())
         .ceres("ceres_slam")
+        .cunls("cunls_slam")
         .gpu()
         .verbose()
         .memory()
@@ -210,6 +211,7 @@ fn main() {
     if !ceres_ok {
         eprintln!("WARNING: {ceres_slam} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
+    let cunls_slam = bench_harness::cunls::runner("cunls_slam");
     // Peaks reported by subprocess solvers (Ceres, SymForce, g2o), keyed by
     // row label; they measure their own VmHWM, so no re-solve is needed.
     let symforce_ok = std::path::Path::new("cpp/build/symforce_slam").exists();
@@ -260,6 +262,19 @@ fn main() {
                     c.initial_cost, initial_cost, rel);
                 // iterative_schur is preconditioned CG, not a factorization.
                 t.record(&ceres_label(solver), c.row.inexact(solver == "iterative_schur"));
+            }
+        }
+        if let Some(runner) = &cunls_slam {
+            for solver in bench_harness::cunls::SOLVERS {
+                let label = bench_harness::cunls::label(solver);
+                if !want(&label) {
+                    continue;
+                }
+                let sol_out = "/tmp/slam_cunls_sol.txt";
+                let c = run_ext(std::process::Command::new(runner), &[scene_path, sol_out, solver], sol_out,
+                    scene.poses.len(), scene.landmarks_init.len());
+                bench_harness::cunls::check_initial(&label, c.initial_cost, initial_cost);
+                t.record(&label, c.row);
             }
         }
         if symforce_ok {

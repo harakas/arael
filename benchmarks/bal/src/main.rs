@@ -166,6 +166,7 @@ fn print_header(rounds: usize, only: &Option<String>, probe: &Problem) {
             cfg.abs_precision, cfg.rel_precision, cfg.patience, cfg.min_iters))
         .line("arael grouping", bench_harness::arael::grouping_value())
         .ceres("ceres_bal")
+        .cunls("cunls_bal")
         .gpu()
         .verbose()
         .memory()
@@ -277,6 +278,20 @@ fn lambda_sweep(b: &Bench, ds: &Rc<Dataset>, lambdas: &[f64],
             }
         }
     }
+    if let Some(cunls_bal) = bench_harness::cunls::runner("cunls_bal") {
+        for solver in bench_harness::cunls::SOLVERS {
+            let label = bench_harness::cunls::label(solver);
+            if !want(&label) {
+                continue;
+            }
+            for &lambda in lambdas {
+                let params_out = format!("/tmp/cunls_bal_{}.txt", solver);
+                let mut cmd = std::process::Command::new(&cunls_bal);
+                cmd.env("BENCH_QUICK", "1").env("CUNLS_LAMBDA0", format!("{:e}", lambda));
+                sweep_external(&label, lambda, cmd, &[path, &params_out, solver], &params_out, ds);
+            }
+        }
+    }
     if std::path::Path::new("cpp/build/g2o_bal").exists() {
         for row in g2o_rows() {
             if !want(&row.label) {
@@ -380,6 +395,7 @@ fn main() {
     if !ceres_ok {
         eprintln!("WARNING: {ceres_bal} missing (cmake -B cpp/build cpp && cmake --build cpp/build); skipping Ceres");
     }
+    let cunls_bal = bench_harness::cunls::runner("cunls_bal");
     let g2o_ok = std::path::Path::new("cpp/build/g2o_bal").exists();
     if !g2o_ok {
         eprintln!("WARNING: cpp/build/g2o_bal missing (needs g2o + cholmod); skipping g2o");
@@ -437,6 +453,21 @@ fn main() {
                             // iterative_schur is preconditioned CG, not a
                             // factorization.
                             t.record(&label, e.row.inexact(linsolver == "iterative_schur"));
+                        }
+                        Err(why) => t.record_failure(&label, why),
+                    }
+                }
+            }
+            if let Some(runner) = &cunls_bal {
+                for solver in bench_harness::cunls::SOLVERS {
+                    let label = bench_harness::cunls::label(solver);
+                    if !want(&label) {
+                        continue;
+                    }
+                    match run_cunls(runner, path, solver, b.lambda0, &ds) {
+                        Ok(e) => {
+                            bench_harness::cunls::check_initial(&label, e.initial_cost, initial_cost);
+                            t.record(&label, e.row);
                         }
                         Err(why) => t.record_failure(&label, why),
                     }
@@ -521,6 +552,17 @@ fn run_ceres(path: &str, linsolver: &str, radius0: f64, ds: &Dataset) -> Result<
         cmd.env("CERES_RADIUS0", format!("{:e}", radius0));
     }
     run_ext(cmd, &[path, &params_out, linsolver], &params_out, ds)
+}
+
+/// cuNLS starts from arael's damping for the dataset, which both scale by the
+/// Hessian's diagonal; CUNLS_LAMBDA0 overrides it.
+fn run_cunls(runner: &str, path: &str, solver: &str, lambda0: f64, ds: &Dataset) -> Result<Ext, String> {
+    let params_out = format!("/tmp/cunls_bal_{}.txt", solver);
+    let mut cmd = std::process::Command::new(runner);
+    if std::env::var("CUNLS_LAMBDA0").is_err() {
+        cmd.env("CUNLS_LAMBDA0", format!("{:e}", lambda0));
+    }
+    run_ext(cmd, &[path, &params_out, solver], &params_out, ds)
 }
 
 /// One g2o row: its label, and the inner-solve settings that produce it.

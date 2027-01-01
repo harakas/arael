@@ -217,7 +217,9 @@ rows; `iterative_schur` is matrix-free preconditioned CG -- cheaper per
 step but inexact, and at near-Gauss-Newton damping it does not reach the
 validation gate here. With a Ceres built with CUDA, a fourth row,
 `ceres sparse_cholesky cuda`, factors on the GPU
-([Ceres with CUDA](../README.md#ceres-with-cuda)). g2o factorizes with CHOLMOD (GPL); arael ships the
+([Ceres with CUDA](../README.md#ceres-with-cuda)). With cuNLS, two `cunls`
+rows run the whole solve on the GPU ([cuNLS](../README.md#cunls)). g2o
+factorizes with CHOLMOD (GPL); arael ships the
 permissive pure-Rust faer stack (CHOLMOD backends remain selectable via
 `SLAM_ARAEL_SOLVER` for the sparse-backend comparison below).
 
@@ -658,7 +660,7 @@ shared ones:
 | `SLAM_HESSIAN_BITMAP` | write the Hessian's fill pattern as a PNG (`1`: `hessian.png`, or a file name) |
 | `RUN_TINY` | include tiny-solver (off by default: an order of magnitude slower than the field) |
 | `CERES_SOLVERS` | comma list of Ceres solver names. Only `sparse_schur_cuda` and `sparse_normal_cholesky_cuda` request CUDA |
-| `CERES_RADIUS0`, `G2O_LAMBDA_INIT`, `GTSAM_LAMBDA0`, `SYMFORCE_LAMBDA0`, `TINY_RADIUS0` | initial damping of the other systems |
+| `CERES_RADIUS0`, `G2O_LAMBDA_INIT`, `GTSAM_LAMBDA0`, `SYMFORCE_LAMBDA0`, `TINY_RADIUS0`, `CUNLS_LAMBDA0` | initial damping of the other systems |
 | `ROUNDS` | 3 |
 | `ARAEL_LAMBDA0` | per scene size and precision (`arael lambda0` in the header) |
 | `DRIVER` | `fixed`; `nielsen` is the gain-ratio driver |

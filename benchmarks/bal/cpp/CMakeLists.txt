@@ -27,3 +27,20 @@ if(G2O_CORE AND G2O_STUFF AND G2O_SOLVER_CHOLMOD AND CHOLMOD)
 else()
     message(STATUS "g2o not found; skipping g2o_bal (apt install libg2o-dev libsuitesparse-dev)")
 endif()
+
+# cuNLS runner, on an NVIDIA GPU: -Dcunls_DIR names cuNLS's CMake package
+# (README.md, "cuNLS"). Skipped without it. The version is in the library's
+# file name only.
+find_package(cunls QUIET)
+if(cunls_FOUND)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    get_target_property(CUNLS_LIB cunls::cunls IMPORTED_LOCATION_RELEASE)
+    get_filename_component(CUNLS_LIB ${CUNLS_LIB} REALPATH)
+    string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" CUNLS_VERSION ${CUNLS_LIB})
+    add_executable(cunls_bal cunls_bal.cu)
+    target_compile_definitions(cunls_bal PRIVATE CUNLS_VERSION="${CUNLS_VERSION}")
+    target_link_libraries(cunls_bal cunls::cunls)
+else()
+    message(STATUS "cuNLS not found; skipping cunls_bal (-Dcunls_DIR)")
+endif()

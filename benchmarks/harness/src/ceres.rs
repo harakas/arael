@@ -29,7 +29,7 @@ pub fn runner(name: &str) -> String {
 
 /// CERES_BUILD, the build directory name under `cpp/`; None when unset. An
 /// empty value or one with a path separator stops the run.
-fn build() -> Option<String> {
+pub(crate) fn build() -> Option<String> {
     let value = std::env::var("CERES_BUILD").ok()?;
     if let Err(why) = check_build(&value) {
         eprintln!("CERES_BUILD={value}: {why}");
@@ -48,7 +48,7 @@ fn check_build(value: &str) -> Result<(), &'static str> {
     }
 }
 
-fn runner_in(build: Option<&str>, name: &str) -> String {
+pub(crate) fn runner_in(build: Option<&str>, name: &str) -> String {
     format!("cpp/{}/{}", build.unwrap_or("build"), name)
 }
 

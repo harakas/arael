@@ -37,6 +37,12 @@ impl Header {
         self.line("ceres", crate::ceres::header_value(&runner, features.as_ref()))
     }
 
+    /// The `cunls` line ([`crate::cunls::header_value`]): the cuNLS build of
+    /// the runner `name`.
+    pub fn cunls(self, name: &str) -> Self {
+        self.line("cunls", crate::cunls::header_value(name))
+    }
+
     /// The `arael gpu` and `arael f32 factor` lines
     /// ([`crate::arael::gpu_value`], [`crate::arael::f32_factor_value`]).
     pub fn gpu(self) -> Self {

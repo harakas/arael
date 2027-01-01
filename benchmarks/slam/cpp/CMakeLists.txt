@@ -75,3 +75,26 @@ if(SYMFORCE_DIR)
     set_target_properties(symforce_slam PROPERTIES
         BUILD_RPATH ${SYMFORCE_BUILD_TEMP})
 endif()
+
+# cuNLS runner, on an NVIDIA GPU: -Dcunls_DIR names cuNLS's CMake package
+# (README.md, "cuNLS"). Skipped without it. The version is in the library's
+# file name only.
+find_package(cunls QUIET)
+if(cunls_FOUND)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    get_target_property(CUNLS_LIB cunls::cunls IMPORTED_LOCATION_RELEASE)
+    get_filename_component(CUNLS_LIB ${CUNLS_LIB} REALPATH)
+    string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" CUNLS_VERSION ${CUNLS_LIB})
+    add_executable(cunls_slam cunls_slam.cu)
+    target_compile_definitions(cunls_slam PRIVATE CUNLS_VERSION="${CUNLS_VERSION}")
+    target_link_libraries(cunls_slam cunls::cunls)
+    if(BUILD_TESTING)
+        add_executable(bench_cunls_test ../../cpp/bench_cunls_test.cu)
+        target_compile_definitions(bench_cunls_test PRIVATE CUNLS_VERSION="${CUNLS_VERSION}")
+        target_link_libraries(bench_cunls_test cunls::cunls)
+        add_test(NAME cunls_jets_and_clock COMMAND bench_cunls_test)
+    endif()
+else()
+    message(STATUS "cuNLS not found; skipping cunls_slam (-Dcunls_DIR)")
+endif()

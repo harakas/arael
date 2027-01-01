@@ -66,7 +66,7 @@ message names the one to use; the list is `RENAMED` in
 | `ROUNDS` | interleaved rounds; each time is the minimum over them, full-iter their median | per benchmark |
 | `BENCH_THREADS` | threads for every system, and the number of cores the run is pinned to (the last ones); `0` is every core | 1 |
 | `BENCH_PIN` | `0`: keep the thread caps, do not pin | pinned |
-| `CERES_BUILD` | the directory under the benchmark's `cpp/` the Ceres runners come from ([Ceres with CUDA](#ceres-with-cuda)) | `build` |
+| `CERES_BUILD` | the directory under the benchmark's `cpp/` the Ceres and cuNLS runners come from ([Ceres with CUDA](#ceres-with-cuda)) | `build` |
 | `OMP_WAIT_POLICY`, `OPENBLAS_THREAD_TIMEOUT` | how idle OpenMP and OpenBLAS threads wait in the C++ runners ([threads and pinning](#threads-and-pinning)) | `passive`, `4`: they sleep |
 | `BENCH_SYSTEMS` | comma-separated patterns: only the rows whose label contains one run; a pattern ending in `$` must be the whole label. A filtered run validates only against what ran | every row |
 | `BENCH_MAX_ITERS` | every row's full solve stops after this many attempts; a diagnostic, not a table | unset |
@@ -167,6 +167,34 @@ CERES_BUILD=build-cuda cargo run -r
 The header's `ceres` line names the Ceres version the runners load and
 whether the `cuda` rows run. A runner stops when the Ceres library it loads
 is not the version its headers came from.
+
+### cuNLS
+
+[cuNLS](https://github.com/nvidia-isaac/cuNLS) is NVIDIA's nonlinear least
+squares solver. It runs the whole solve on an NVIDIA GPU, in f32. Where CMake
+finds it, the bal and slam benchmarks add two rows:
+
+- `cunls f32 schur cuda`: the landmarks are eliminated, and the reduced system
+  is factorized.
+- `cunls f32 sparse cuda`: the whole system is factorized.
+
+The residuals are differentiated in the kernels by forward differentiation
+([cpp/bench_cunls.h](cpp/bench_cunls.h)), as cuNLS leaves derivatives to its
+user. Its options are its defaults, but for the stopping rule (a relative
+reduction of 1e-5, as for the other systems) and the first damping,
+`CUNLS_LAMBDA0`. The time of a solve is the minimizer's setup and its
+iterations; filling the factors and states before it is not counted.
+
+Install cuNLS, then add its CMake package to a runner build:
+
+```sh
+cmake -S cpp -B cpp/build-cuda -DCMAKE_BUILD_TYPE=Release \
+  -Dcunls_DIR=$HOME/cunls/install/lib/cmake/cunls -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build cpp/build-cuda
+CERES_BUILD=build-cuda cargo run -r
+```
+
+The header's `cunls` line names the cuNLS version and the GPU.
 
 `TIMING=1` prints, under every arael solve (the warmup and the probes
 included): `[timing]` -- total, assembly, analysis, linear solve and cost
