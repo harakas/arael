@@ -28,6 +28,7 @@
 //! the whole structure, then the block is laid out for what is left of it
 //! ([`Layout::packed`]).
 
+mod batched;
 mod index_form;
 
 use index_form::Form;
@@ -865,6 +866,27 @@ struct ValueColumns {
     wide: Wide,
 }
 
+/// Where the device has the entities and the instances that the model's
+/// walks number in order: as they come where a table or a constraint has
+/// no places, else in an order of the device's own ([`batched`]).
+#[derive(Default)]
+struct Places {
+    /// Per entity table, per slot of the walk its slot on the device, each
+    /// of the table's once.
+    slots: Vec<Vec<u32>>,
+    /// Per constraint, per row of the walk its row on the device, each of
+    /// the constraint's once.
+    rows: Vec<Vec<u32>>,
+}
+
+impl Places {
+    /// The place of `k`, by `places` of a table or constraint.
+    #[inline(always)]
+    fn of(places: &[Vec<u32>], table: usize, k: usize) -> usize {
+        places.get(table).and_then(|p| p.get(k)).map_or(k, |&p| p as usize)
+    }
+}
+
 /// Where one part of the values walk writes, in the image's staging buffer
 /// ([`DeviceRoot::device_values`]). A write takes a whole row, checked once
 /// against its column's extent and against the part's own rows: no two
@@ -873,6 +895,7 @@ pub struct DeviceWriter<'a, T> {
     bytes: arael_faer::pool::SharedMut<u8>,
     len: usize,
     cols: &'a ValueColumns,
+    places: &'a Places,
     /// Which instances the structure walk kept.
     keep: &'a [Vec<bool>],
     /// The part, none for the root's data.
@@ -888,13 +911,17 @@ pub struct DeviceWriter<'a, T> {
 
 impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     /// A writer of `part` (`None`: of the root's data) into the `len` bytes
-    /// at `bytes`, laid out as `cols`.
+    /// at `bytes`, laid out as `cols`, an entity's and an instance's row in
+    /// its column at its place.
     ///
     /// # Safety
     ///
     /// The buffer is borrowed for `'a` with the disjoint columns in `cols`.
-    /// Each part has at most one writer and owns its rows in those columns.
-    unsafe fn new(bytes: arael_faer::pool::SharedMut<u8>, len: usize, cols: &'a ValueColumns, keep: &'a [Vec<bool>], part: Option<&'a WalkPart>) -> Self {
+    /// Each part has at most one writer and owns its rows in those columns;
+    /// `places` has no two rows of a column in one place.
+    unsafe fn new(
+        bytes: arael_faer::pool::SharedMut<u8>, len: usize, cols: &'a ValueColumns, places: &'a Places, keep: &'a [Vec<bool>], part: Option<&'a WalkPart>,
+    ) -> Self {
         let (mut slots, mut rows) = (0..0, Vec::new());
         match part.map(|p| (p.over, p)) {
             Some((WalkOver::Entities(e), p)) => {
@@ -909,7 +936,7 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
             }
             None => {}
         }
-        DeviceWriter { bytes, len, cols, keep, part, slots, rows, bits: 53, _t: core::marker::PhantomData }
+        DeviceWriter { bytes, len, cols, places, keep, part, slots, rows, bits: 53, _t: core::marker::PhantomData }
     }
 
     /// The part's slots of entity table `e`.
@@ -969,7 +996,7 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     {
         let (at, n, _) = self.cols.fixed[e];
         assert!(self.slots(e).contains(&slot) && n == N, "entity table {e}: {N} parameters at slot {slot}, expected {n} in {:?}", self.slots);
-        self.run(at + slot * N * core::mem::size_of::<T>(), &v);
+        self.run(at + Places::of(&self.places.slots, e, slot) * N * core::mem::size_of::<T>(), &v);
     }
 
     /// The reference of referenced field `r` of the entity at `slot`, in
@@ -978,6 +1005,7 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
     pub fn reference<const K: usize>(&mut self, r: usize, slot: usize, v: [f64; K]) {
         let (at, len, e, scalar) = self.cols.refr[r];
         assert!(self.slots(e).contains(&slot) && len == K, "referenced field {r}: {K} values at slot {slot}, expected {len} in {:?}", self.slots);
+        let slot = Places::of(&self.places.slots, e, slot);
         if scalar.is_f32() {
             self.run(at + slot * K * 4, &v.map(|x| x as f32));
         } else {
@@ -994,7 +1022,7 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
             self.slots(e).contains(&slot) && core::mem::size_of::<R>() == bytes,
             "entity table {e}: a record of {} bytes at slot {slot}, expected {bytes} in {:?}", core::mem::size_of::<R>(), self.slots
         );
-        self.run(at + slot * bytes, core::slice::from_ref(&rec));
+        self.run(at + Places::of(&self.places.slots, e, slot) * bytes, core::slice::from_ref(&rec));
     }
 
     /// The root's data record.
@@ -1018,7 +1046,9 @@ impl<'a, T: crate::utils::Float> DeviceWriter<'a, T> {
             "constraint {c}: {N} and {M} columns at row {row}, {} and {} over {rows} rows, the part's {:?}", cols.len(), wides.len(), self.rows[c]
         );
         // SAFETY: each column holds `rows` values of its scalar within the
-        // buffer (the layout's), and `row < rows` is the part's own.
+        // buffer (the layout's), and `row < rows` is the part's own, as is
+        // its place, one of the `rows` too.
+        let row = Places::of(&self.places.rows, c, row);
         unsafe {
             self.column(cols, row, &v);
             self.column(wides, row, &wide);
@@ -1123,6 +1153,10 @@ pub struct DeviceCheck {
     /// The index columns the device's own form holds by a rule
     /// ([`DeviceAssembly::index_rules`]); one form holds none.
     pub rules: IndexRules,
+    /// The batches the device also assembled H's couplings in, every form
+    /// again, with as many blocks of H eliminated as have no tile between
+    /// them; 0 where there is no such block.
+    pub batches: usize,
 }
 
 /// Threads per block of every assembly kernel (`kernels/assembly.cpp`).
@@ -1309,10 +1343,19 @@ const CROSS_COLUMNS: [&str; 2] = ["TILE", "TILE_SW"];
 const TILE_WORDS: usize = TILE_COLUMNS.len();
 const CROSS_WORDS: usize = CROSS_COLUMNS.len();
 
-/// A column's kind: its name without the table it is of and the numbers
-/// (`XINST` of `C0_XINST2`, `TILE_SW` of `E1_TILE_SW`).
+/// A column's kind: its name without the table it is of, the numbers and
+/// the batch (`XINST` of `C0_XINST2` and of `C0_XINST2.7`, `TILE_SW` of
+/// `E1_TILE_SW`).
 fn kind(name: &str) -> &str {
+    let name = name.split_once('.').map_or(name, |(n, _)| n);
     name.split_once('_').map_or(name, |(_, k)| k).trim_end_matches(|x: char| x.is_ascii_digit())
+}
+
+/// The table a column is of: its letter and number (`E`, 1 of
+/// `E1_TILE_SW`), none for the root's.
+fn table_of(name: &str) -> Option<(u8, usize)> {
+    let table = name.split('_').next()?;
+    Some((*table.as_bytes().first()?, table.get(1..)?.parse().ok()?))
 }
 
 /// Whether the kernels read the column `name` as an index column, which the
@@ -1397,16 +1440,20 @@ fn columns(
     }
     let scratch = v.len();
     for (c, &n) in counts.iter().enumerate() {
-        // the records, then a tail as wide as the widest entity: the block
-        // kernel loads all of an entity's partials, past a side the record
-        // trims (reduce_entity_block)
-        let k = &shape.constraints[c];
-        let tail = k.sides.iter().map(|&e| shape.entities[e]).max().unwrap_or(0);
-        v.push(col(format!("C{c}_REC"), ts, n * k.rows * geometry[c][0] as usize + tail));
+        v.push(col(format!("C{c}_REC"), ts, record_values(shape, c, &geometry[c], n)));
         // the cost's partials in the root's CACC: W or narrower
         v.push(col(format!("C{c}_PART"), 8, parts(n)));
     }
     (v, structure, values, scratch)
+}
+
+/// The values of `n` records of constraint `c`, of `geometry`, and a tail as
+/// wide as the widest entity: the block kernel loads all of an entity's
+/// partials, past a side the record trims (reduce_entity_block).
+fn record_values(shape: &DeviceShape, c: usize, geometry: &[u32], n: usize) -> usize {
+    let k = &shape.constraints[c];
+    let tail = k.sides.iter().map(|&e| shape.entities[e]).max().unwrap_or(0);
+    n * k.rows * geometry[0] as usize + tail
 }
 
 /// What a solve keeps in the records' place after each assembly, one after
@@ -1489,6 +1536,16 @@ impl Layout {
         }
         let table = forms.iter().zip(&offsets).map(|((form, _), &o)| form.word(o)).collect();
         Layout { columns, forms, groups, offsets, table, structure_bytes, host_bytes, records_at, bytes: at }
+    }
+
+    /// Column `k`'s word of the table from its value `at` on.
+    fn word_from(&self, k: usize, at: usize) -> u64 {
+        match self.forms[k].0 {
+            _ if at == 0 => self.table[k],
+            Form::Line { start, step } => Form::Line { start: start + step * at as u32, step }.word(0),
+            Form::Stored => self.table[k] + (at * self.columns[k].elem) as u64,
+            Form::Steps => panic!("column {} is counted from its first value", self.columns[k].name),
+        }
     }
 
     /// The bytes of column `k` in its own place: none of a line, nor of a
@@ -1577,18 +1634,13 @@ impl Layout {
         format!("#define ARAEL_COLS {}\n{slots}", self.columns.len())
     }
 
-    /// The layout table as a launch's argument.
-    fn arg<B>(&self) -> Arg<'_, B> {
-        Arg::Bytes(arael_gpu::bytemuck::cast_slice(&self.table))
-    }
-
     fn index(&self) -> HashMap<String, usize> {
         self.columns.iter().zip(&self.offsets).map(|(c, &o)| (c.name.clone(), o)).collect()
     }
 
-    /// The index columns' words of the table, by name.
-    fn words(&self) -> HashMap<String, u64> {
-        self.columns.iter().zip(&self.table).filter(|(c, _)| index_column(&c.name).is_some()).map(|(c, &w)| (c.name.clone(), w)).collect()
+    /// Each column's slot of the table, by name.
+    fn slots(&self) -> HashMap<String, usize> {
+        self.columns.iter().enumerate().map(|(k, c)| (c.name.clone(), k)).collect()
     }
 }
 
@@ -1972,6 +2024,76 @@ impl<H> HostBuf<H> {
     }
 }
 
+/// The instances a pass of the constraints' kernels goes over, the slots
+/// its sums are for, and where their columns are.
+struct View {
+    /// The layout table of the pass.
+    table: Vec<u64>,
+    /// Per entity table and per cross array its slots, numbered from 0.
+    slots: Vec<usize>,
+    cross_slots: Vec<usize>,
+    /// Per constraint its instances.
+    counts: Vec<usize>,
+    /// Per constraint and side, the live entry count and reduction.
+    side_sums: Vec<Vec<(usize, SideSum)>>,
+    /// Per constraint, per pair: its live entries ([`cross_entries`]), the
+    /// threads (in chunks of [`cross_chunk_on`]) a slot of its cross kernel
+    /// takes, and its reduction.
+    cross_sums: Vec<Vec<(usize, CrossSum)>>,
+}
+
+impl View {
+    /// The sums of `counts` instances per constraint over `slots` and
+    /// `cross_slots`, the sides and pairs of `shape` with the live entries
+    /// `elive` and `xlive` ([`side_entries`], [`cross_entries`]), in the
+    /// forms of `heavy` and `at_once`.
+    fn new(
+        table: Vec<u64>, shape: &DeviceShape, slots: Vec<usize>, cross_slots: Vec<usize>, counts: Vec<usize>, (elive, xlive): (&[Vec<Vec<u32>>], &[Vec<Vec<u32>>]),
+        (heavy, at_once): (HeavySums, usize),
+    ) -> View {
+        let of = |(c, k): (usize, &DeviceConstraint)| {
+            let sides = k.sides.iter().zip(&elive[c]).map(|(&e, live)| {
+                let np = shape.entities[e];
+                (live.len(), side_sum(counts[c], slots[e], np * (np + 1) / 2 + np, live.len(), heavy, at_once))
+            });
+            let pairs = k.pairs.iter().zip(&xlive[c]).map(|(&(_, _, x), live)| (live.len(), cross_sum(counts[c], cross_slots[x], live.len(), at_once)));
+            (sides.collect(), pairs.collect())
+        };
+        let (side_sums, cross_sums) = shape.constraints.iter().enumerate().map(of).unzip();
+        View { table, slots, cross_slots, counts, side_sums, cross_sums }
+    }
+
+    /// Whether a side and whether a pair sums in parts, and the values of
+    /// the parts' sums.
+    fn split(&self, shape: &DeviceShape) -> (bool, bool, usize) {
+        let (mut sides, mut crosses, mut values) = (false, false, 0);
+        for (c, k) in shape.constraints.iter().enumerate() {
+            for (&e, &(live, sum)) in k.sides.iter().zip(&self.side_sums[c]) {
+                if let SideSum::Split { parts } = sum {
+                    sides = true;
+                    values = values.max(self.slots[e] * live * parts);
+                }
+            }
+            for (&(_, _, x), &(live, sum)) in k.pairs.iter().zip(&self.cross_sums[c]) {
+                if let CrossSum::Split { parts } = sum {
+                    crosses = true;
+                    values = values.max(self.cross_slots[x] * live * parts);
+                }
+            }
+        }
+        (sides, crosses, values)
+    }
+
+    fn arg<B>(&self) -> Arg<'_, B> {
+        table_arg(&self.table)
+    }
+}
+
+/// A layout table as a launch's argument.
+fn table_arg<B>(table: &[u64]) -> Arg<'_, B> {
+    Arg::Bytes(arael_gpu::bytemuck::cast_slice(table))
+}
+
 /// A buffer the assembly writes or reads that is not its own: a block and a
 /// byte offset into it.
 pub type Target<'a, B> = (&'a B, usize);
@@ -1988,15 +2110,16 @@ pub struct DeviceAssembly<T, D: Device> {
     /// The root's [`Values`] on the route of `wide`.
     route: Values,
     shape: DeviceShape,
+    /// Per entity table its slots, per constraint its instances, and where
+    /// the device has them.
     slots: Vec<usize>,
-    cross_slots: Vec<usize>,
-    counts: Vec<usize>,
-    /// Per constraint and side, the live entry count and reduction.
-    side_sums: Vec<Vec<(usize, SideSum)>>,
-    /// Per constraint, per pair: its live entries ([`cross_entries`]), the
-    /// threads (in chunks of `cross_chunk`) a slot of its cross kernel
-    /// takes, and its reduction.
-    cross_sums: Vec<Vec<(usize, CrossSum)>>,
+    rows: Vec<usize>,
+    places: Places,
+    /// What the linearization and the cost go over: every instance in one
+    /// view, or in several, each once.
+    views: Vec<View>,
+    /// Of an assembly in batches, what forms H's coupling tiles.
+    couplings: Option<batched::Couplings>,
     /// The live entries a thread of a cross kernel sums ([`cross_chunk_on`]).
     cross_chunk: usize,
     /// Per constraint, its record's geometry ([`record_geometry`]), the
@@ -2015,10 +2138,12 @@ pub struct DeviceAssembly<T, D: Device> {
     /// The parts of the structure walk, which the values walk follows.
     parts: WalkParts,
     layout: Layout,
-    /// Per column its byte offset in the block, and per index column its
-    /// word of the layout table, by name.
+    /// Per column its byte offset in the block, and per column of the
+    /// kernels' layout table its slot, by name.
     offset: HashMap<String, usize>,
-    words: HashMap<String, u64>,
+    slot: HashMap<String, usize>,
+    /// Byte offset of the split sums' scratch.
+    scratch_at: usize,
     block: D::Block,
     /// The values range of the block on the host: what a refresh rewrites.
     staged: HostBuf<D::Host>,
@@ -2892,12 +3017,33 @@ impl<'a> Starts<'a> {
     }
 }
 
+/// Per entity table the constraint and side that alone write its entities'
+/// diagonal tiles, as its only reader, and per cross array the constraint
+/// and pair that alone write its tiles: its only user, between two tables no
+/// other array joins. None where several write.
+#[allow(clippy::type_complexity)]
+fn sole_writers(shape: &DeviceShape) -> (Vec<Option<(usize, usize)>>, Vec<Option<(usize, usize)>>) {
+    let mut readers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shape.entities.len()];
+    let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shape.crosses];
+    let mut joins: Vec<Option<(usize, usize)>> = vec![None; shape.crosses];
+    for (c, k) in shape.constraints.iter().enumerate() {
+        for (i, &e) in k.sides.iter().enumerate() {
+            readers[e].push((c, i));
+        }
+        for (p, &(i, j, x)) in k.pairs.iter().enumerate() {
+            users[x].push((c, p));
+            let (ea, eb) = (k.sides[i], k.sides[j]);
+            joins[x] = Some((ea.min(eb), ea.max(eb)));
+        }
+    }
+    let one = |of: &Vec<(usize, usize)>| if let [one] = of[..] { Some(one) } else { None };
+    let apart = |x: usize| joins[x].is_some_and(|(a, b)| a != b) && joins.iter().filter(|&&j| j == joins[x]).count() == 1;
+    (readers.iter().map(one).collect(), users.iter().enumerate().map(|(x, of)| one(of).filter(|_| apart(x))).collect())
+}
+
 /// Which tiles of H their kernels store, and whether the assembly zeroes H
-/// first. An entity table one constraint side alone reads has that side as
-/// the only writer of its entities' diagonal tiles; a cross array one
-/// constraint pair alone uses, between two tables no other array joins,
-/// has that pair as the only writer of its tiles. Those kernels store
-/// their sums: [`TILE_STORE`] in the stride word of their tables' records
+/// first. A kernel that alone writes its tiles ([`sole_writers`]) stores
+/// its sums: [`TILE_STORE`] in the stride word of their tables' records
 /// (a slot without instances writes nothing, so the bit on its record is
 /// never read). H needs no zeroing when such tiles, each all of its block
 /// ([`Tiles::whole`]) and with instances (`starts`), are every one of the
@@ -2910,26 +3056,11 @@ impl<'a> Starts<'a> {
 /// // added to, H zeroed
 /// ```
 fn stores(shape: &DeviceShape, starts: &[Starts<'_>], t: &mut Tiles, nblocks: usize) -> bool {
-    let (ne, nx) = (t.entity.len(), t.cross.len());
-    // per entity table its (constraint, side) readers, per cross array its
-    // (constraint, pair) users and the tables it joins
-    let mut readers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-    let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nx];
-    let mut joins: Vec<Option<(usize, usize)>> = vec![None; nx];
-    for (c, k) in shape.constraints.iter().enumerate() {
-        for (i, &e) in k.sides.iter().enumerate() {
-            readers[e].push((c, i));
-        }
-        for (p, &(i, j, x)) in k.pairs.iter().enumerate() {
-            users[x].push((c, p));
-            let (ea, eb) = (k.sides[i], k.sides[j]);
-            joins[x] = Some((ea.min(eb), ea.max(eb)));
-        }
-    }
+    let (entities, crosses) = sole_writers(shape);
     let has = |ptr: &[u32], s: usize| ptr[s + 1] > ptr[s];
     let mut covered = 0usize;
-    for e in 0..ne {
-        if let [(c, i)] = readers[e][..] {
+    for (e, writer) in entities.into_iter().enumerate() {
+        if let Some((c, i)) = writer {
             let ptr = starts[c].sides[i];
             for (s, rec) in t.entity[e].chunks_exact_mut(TILE_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
                 rec[1] |= TILE_STORE;
@@ -2937,12 +3068,10 @@ fn stores(shape: &DeviceShape, starts: &[Starts<'_>], t: &mut Tiles, nblocks: us
             }
         }
     }
-    for x in 0..nx {
-        let (Some((ea, eb)), [(c, p)]) = (joins[x], &users[x][..]) else { continue };
-        if ea == eb || joins.iter().filter(|&&j| j == joins[x]).count() > 1 {
-            continue;
-        }
-        let (whole, ptr) = (t.whole[ea] && t.whole[eb], starts[*c].pairs[*p]);
+    for (x, writer) in crosses.into_iter().enumerate() {
+        let Some((c, p)) = writer else { continue };
+        let (k, ptr) = (&shape.constraints[c], starts[c].pairs[p]);
+        let whole = t.whole[k.sides[k.pairs[p].0]] && t.whole[k.sides[k.pairs[p].1]];
         for (s, rec) in t.cross[x].chunks_exact_mut(CROSS_WORDS).enumerate().filter(|(_, rec)| rec[1] != 0) {
             rec[1] |= TILE_STORE;
             covered += (whole && has(ptr, s)) as usize;
@@ -2996,6 +3125,21 @@ fn pack_slots(rows: &[u32], width: usize, columns: &mut [&mut [[u8; 4]]]) {
     }
 }
 
+/// Per referenced field, per slot of its table: where its step starts among
+/// the entities' parameters, and the step's first live global index (the
+/// key of its reference), from the tables' indices `idx`. A
+/// [`ReferenceKind`] of two halves may hold one of them fixed.
+fn reference_steps(shape: &DeviceShape, idx: &[Vec<u32>], slots: &[usize]) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let of = |rf: &DeviceReference| {
+        let (n, idx) = (shape.entities[rf.entity], &idx[rf.entity]);
+        let at: Vec<u32> = (0..slots[rf.entity]).map(|s| (s * n + rf.step) as u32).collect();
+        let first = |&a: &u32| idx[a as usize..a as usize + rf.kind.step_len()].iter().copied().find(|&g| g != FIXED).unwrap_or(FIXED);
+        let keys = at.iter().map(first).collect();
+        (at, keys)
+    };
+    shape.references.iter().map(of).unzip()
+}
+
 /// The block's structure columns into `image` (the structure range): the
 /// entity tables' indices and tiles, the referenced fields' step offsets,
 /// the cross tiles, the instances' slots (not their groups: [`groups`]
@@ -3017,21 +3161,7 @@ fn write_structure(
     (threads, min): (usize, usize),
 ) -> Vec<Vec<u32>> {
     use arael_gpu::bytemuck::cast_slice;
-    let mut ref_index = Vec::with_capacity(shape.references.len());
-    let mut ats: Vec<Vec<u32>> = Vec::with_capacity(shape.references.len());
-    for rf in &shape.references {
-        let n = shape.entities[rf.entity];
-        let at: Vec<u32> = (0..slots[rf.entity]).map(|s| (s * n + rf.step) as u32).collect();
-        // a step's key: its first live parameter (a TransformParam may hold
-        // one half of its step fixed)
-        let idx = &st.idx[rf.entity];
-        ref_index.push(
-            at.iter()
-                .map(|&a| idx[a as usize..a as usize + rf.kind.step_len()].iter().copied().find(|&g| g != FIXED).unwrap_or(FIXED))
-                .collect(),
-        );
-        ats.push(at);
-    }
+    let (ats, ref_index) = reference_steps(shape, &st.idx, slots);
     // Each range of records has one writer for all its slot columns.
     enum Fill<'a> {
         Copy(&'a [u8]),
@@ -3136,6 +3266,61 @@ fn write_structure(
     ref_index
 }
 
+/// What an assembly is laid out from: the root's shape and structure, and
+/// the forms its kernels take on the device.
+struct Setup {
+    /// The size of the root's scalar.
+    ts: usize,
+    wide: Wide,
+    route: Values,
+    shape: DeviceShape,
+    st: DeviceStructure,
+    /// Per entity table its slots, per cross array its slots, per constraint
+    /// its instances.
+    slots: Vec<usize>,
+    cross_slots: Vec<usize>,
+    counts: Vec<usize>,
+    geometry: Vec<Vec<u32>>,
+    elive: Vec<Vec<Vec<u32>>>,
+    xlive: Vec<Vec<Vec<u32>>>,
+    cross_chunk: usize,
+    heavy: HeavySums,
+    at_once: usize,
+}
+
+impl Setup {
+    fn new<T>(
+        arch: &arael_gpu::Arch, root: &dyn DeviceRoot<T>, threads: usize, wide: Wide, structure: Option<DeviceStructure>, forms: AssemblyForms,
+    ) -> Self {
+        let ts = core::mem::size_of::<T>();
+        assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
+        let cross_chunk = forms.cross_chunk.unwrap_or_else(|| cross_chunk_on(arch));
+        assert!((1..=ENTRY_CHUNK as usize).contains(&cross_chunk), "a cross kernel's thread sums 1 to {ENTRY_CHUNK} entries, not {cross_chunk}");
+        let route = Values::of(ts, wide);
+        let heavy = forms.heavy.unwrap_or_else(|| heavy_sums_on(arch, route));
+        let at_once = forms.warps_at_once.unwrap_or_else(|| warps_at_once(arch));
+        if let HeavySums::Blocks(n) = heavy {
+            let w = WARP as u32;
+            assert!(n % w == 0 && (w..=THREADS).contains(&n), "an entity block takes a multiple of {w} threads up to {THREADS}, not {n}");
+        }
+        let shape = root.device_shape();
+        let st = structure.unwrap_or_else(|| walk_structure(root, &shape, &root.device_walks(), (threads, WALK_MIN)));
+        let slots = shape.entities.iter().zip(&st.idx).map(|(&n, ix)| ix.len() / n.max(1)).collect();
+        let counts = shape.constraints.iter().zip(&st.rows).map(|(k, r)| r.len() / k.words()).collect();
+        let mut cross_slots = vec![0usize; shape.crosses];
+        for (c, k) in shape.constraints.iter().enumerate() {
+            for (p, &(_, _, x)) in k.pairs.iter().enumerate() {
+                if let Some(m) = word(&st.rows[c], k.words(), k.sides.len() + p).max() {
+                    cross_slots[x] = cross_slots[x].max(m as usize + 1);
+                }
+            }
+        }
+        let live = live_params(&shape, &st);
+        let (geometry, elive, xlive) = (record_geometry(&shape, &live), side_entries(&shape, &live), cross_entries(&shape, &live));
+        Setup { ts, wide, route, shape, st, slots, cross_slots, counts, geometry, elive, xlive, cross_chunk, heavy, at_once }
+    }
+}
+
 impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// Lay `root` out on `dev` against the tiled pattern `pattern` (its
     /// tiles looked up on up to `threads` threads), its sums in `wide`,
@@ -3161,13 +3346,14 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         structure: Option<DeviceStructure>,
         forms: AssemblyForms,
     ) -> Result<Self, GpuError> {
-        Self::with_lent_records(dev, root, pattern, threads, wide, staging, structure, forms, LentRecords::default(), &mut || Ok(None))
+        Self::with_lent_records(dev, root, pattern, threads, wide, staging, &mut { structure }, forms, LentRecords::default(), &mut || Ok(None))
     }
 
     /// [`new`](Self::new) with room in the records' place for what it is
     /// `lent` to after each assembly ([`record_storage`](Self::record_storage)).
     /// When the device has no memory for the block, `less` may free some and
-    /// give a smaller room to try once more with.
+    /// give a smaller room to try once more with; after an error that it has
+    /// none, `structure` is the root's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_lent_records(
         dev: &Arc<D>,
@@ -3176,72 +3362,109 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         threads: usize,
         wide: Wide,
         staging: Staging,
-        structure: Option<DeviceStructure>,
+        structure: &mut Option<DeviceStructure>,
         forms: AssemblyForms,
         mut lent: LentRecords,
         less: &mut dyn FnMut() -> Result<Option<LentRecords>, GpuError>,
     ) -> Result<Self, GpuError> {
-        let ts = core::mem::size_of::<T>();
-        assert!(ts == 4 || ts == 8, "the device assembly takes an f32 or an f64 model");
-        let cross_chunk = forms.cross_chunk.unwrap_or_else(|| cross_chunk_on(dev.arch()));
-        assert!((1..=ENTRY_CHUNK as usize).contains(&cross_chunk), "a cross kernel's thread sums 1 to {ENTRY_CHUNK} entries, not {cross_chunk}");
-        let route = Values::of(ts, wide);
-        let heavy = forms.heavy.unwrap_or_else(|| heavy_sums_on(dev.arch(), route));
-        let at_once = forms.warps_at_once.unwrap_or_else(|| warps_at_once(dev.arch()));
-        if let HeavySums::Blocks(n) = heavy {
-            let w = WARP as u32;
-            assert!(n % w == 0 && (w..=THREADS).contains(&n), "an entity block takes a multiple of {w} threads up to {THREADS}, not {n}");
-        }
-        let shape = root.device_shape();
-        let st = structure.unwrap_or_else(|| walk_structure(root, &shape, &root.device_walks(), (threads, WALK_MIN)));
-        let slots: Vec<usize> = shape.entities.iter().zip(&st.idx).map(|(&n, ix)| ix.len() / n.max(1)).collect();
-        let counts: Vec<usize> = shape.constraints.iter().zip(&st.rows).map(|(k, r)| r.len() / k.words()).collect();
-        let mut cross_slots = vec![0usize; shape.crosses];
-        for (c, k) in shape.constraints.iter().enumerate() {
-            for (p, &(_, _, x)) in k.pairs.iter().enumerate() {
-                if let Some(m) = word(&st.rows[c], k.words(), k.sides.len() + p).max() {
-                    cross_slots[x] = cross_slots[x].max(m as usize + 1);
-                }
-            }
-        }
-        let mut t = tiles(&shape, &st, &slots, &cross_slots, &Resolver::new(pattern), (threads, TILES_MIN));
+        let s = Setup::new(dev.arch(), root, threads, wide, structure.take(), forms);
+        let mut t = tiles(&s.shape, &s.st, &s.slots, &s.cross_slots, &Resolver::new(pattern), (threads, TILES_MIN));
         let owners = all_tile_owners(&t, pattern.nblocks(), (threads, PAR_MIN));
-        let live = live_params(&shape, &st);
-        let geometry = record_geometry(&shape, &live);
         // the image on the host; the block's layout follows from its contents
-        let whole = Layout::new(columns(&shape, &slots, &cross_slots, &counts, &geometry, ts, route));
-        let (elive, xlive) = (side_entries(&shape, &live), cross_entries(&shape, &live));
-        let mut scratch = 0;
-        let mut side_sums = Vec::with_capacity(shape.constraints.len());
-        for (c, k) in shape.constraints.iter().enumerate() {
-            let mut sides = Vec::with_capacity(k.sides.len());
-            for (i, &e) in k.sides.iter().enumerate() {
-                let (np, se, live) = (shape.entities[e], slots[e], elive[c][i].len());
-                let sum = side_sum(counts[c], se, np * (np + 1) / 2 + np, live, heavy, at_once);
-                if let SideSum::Split { parts } = sum {
-                    scratch = scratch.max(se * live * parts * route.bytes());
+        let whole = Layout::new(columns(&s.shape, &s.slots, &s.cross_slots, &s.counts, &s.geometry, s.ts, s.route));
+        let mut view = View::new(Vec::new(), &s.shape, s.slots.clone(), s.cross_slots.clone(), s.counts.clone(), (&s.elive, &s.xlive), (s.heavy, s.at_once));
+        let split = view.split(&s.shape);
+        let scratch = split.2 * s.route.bytes();
+        let kernels = Self::kernels(dev, root, &s, &whole.defines(), split)?;
+        // the structure: the structure columns, copied once
+        let mut host = HostBuf::new(&**dev, staging, whole.structure_bytes)?;
+        let image = host.bytes_mut(&**dev)?;
+        let grouping = groups(image, &whole, &s.shape, &s.st, &owners, (threads, PAR_MIN, SPLIT_PASSES));
+        let zero_h = stores(&s.shape, &Starts::of(image, &whole, &s.shape), &mut t, pattern.nblocks());
+        let pack = packing_threads(threads, whole.structure_bytes);
+        let ref_index = write_structure(image, &whole.index(), &s.shape, &s.st, &s.slots, &t, (&s.elive, &s.xlive, &s.geometry), (pack, PAR_MIN));
+        let (packed, copies) = match forms.index_rules {
+            Some(false) => (whole.clone(), vec![(0..whole.structure_bytes, 0)]),
+            _ => whole.packed(image, pack),
+        };
+        let place = |lent: LentRecords| {
+            let mut layout = packed.clone();
+            layout.reserve(lent.bytes())?;
+            let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
+            dev.alloc(bytes).map(|block| (layout, block))
+        };
+        let mut placed = place(lent);
+        if matches!(placed, Err(GpuError::Memory(_))) {
+            match less() {
+                Ok(Some(smaller)) => {
+                    lent = smaller;
+                    placed = place(lent);
                 }
-                sides.push((live, sum));
+                Ok(None) => {}
+                Err(e) => placed = Err(e),
             }
-            side_sums.push(sides);
         }
-        let mut cross_sums = Vec::with_capacity(shape.constraints.len());
-        for (c, k) in shape.constraints.iter().enumerate() {
-            let mut pairs = Vec::with_capacity(k.pairs.len());
-            for (p, &(_, _, x)) in k.pairs.iter().enumerate() {
-                let (sx, live) = (cross_slots[x], xlive[c][p].len());
-                let sum = cross_sum(counts[c], sx, live, at_once);
-                if let CrossSum::Split { parts } = sum {
-                    scratch = scratch.max(sx * live * parts * route.bytes());
-                }
-                pairs.push((live, sum));
+        let (layout, mut block) = match placed {
+            Err(e) => {
+                *structure = Some(s.st);
+                return Err(e);
             }
-            cross_sums.push(pairs);
+            Ok(placed) => placed,
+        };
+        for (range, at) in copies {
+            host.upload(&**dev, &mut block, at, range)?;
         }
-        let split_sides = side_sums.iter().flatten().any(|s| matches!(s.1, SideSum::Split { .. }));
-        let split_crosses = cross_sums.iter().flatten().any(|s| matches!(s.1, CrossSum::Split { .. }));
-        let scalar = if ts == 8 { "double" } else { "float" };
-        let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {cross_chunk}u\n{}", route.defines(), whole.defines());
+        drop(host);
+        view.table = layout.table.clone();
+        let (slot, scratch_at, staged) = (layout.slots(), layout.bytes, HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?);
+        let asm = DeviceAssembly {
+            dev: dev.clone(),
+            wide,
+            route: s.route,
+            shape: s.shape,
+            slots: s.slots,
+            rows: s.counts,
+            places: Places::default(),
+            views: vec![view],
+            couplings: None,
+            cross_chunk: s.cross_chunk,
+            geometry: s.geometry,
+            nh: pattern.val_count(),
+            zero_h,
+            ref_index,
+            keep: s.st.keep,
+            parts: s.st.parts,
+            offset: layout.index(),
+            slot,
+            scratch_at,
+            layout,
+            block,
+            staged,
+            kernels,
+            generation: 0,
+            leaf_bits: 53,
+            _t: core::marker::PhantomData,
+        };
+        // the structure's working copies, released off this thread
+        arael_faer::pool::drop_later((s.st.idx, s.st.rows, t, owners, grouping));
+        asm.ready(root, lent)
+    }
+
+    /// The assembly described to the device ([`Device::describe`]), with the
+    /// values of `root`.
+    fn ready(mut self, root: &dyn DeviceRoot<T>, lent: LentRecords) -> Result<Self, GpuError> {
+        self.dev.describe(&self.block, "image", &|| self.sections(lent));
+        self.refresh(root)?;
+        Ok(self)
+    }
+
+    /// The kernels of `root` on `dev`, `columns` the `#define`s of the
+    /// layout table's slots; `split`: whether a side and whether a pair sums
+    /// in parts, and the values of the parts' sums ([`View::split`]).
+    fn kernels(dev: &Arc<D>, root: &dyn DeviceRoot<T>, s: &Setup, columns: &str, split: (bool, bool, usize)) -> Result<Kernels<D::Kernel>, GpuError> {
+        let (shape, (split_sides, split_crosses, _)) = (&s.shape, split);
+        let scalar = if s.ts == 8 { "double" } else { "float" };
+        let defines = format!("{}#define SCALAR {scalar}\n#define CROSS_CHUNK {}u\n{columns}", s.route.defines(), s.cross_chunk);
         let kinds = reference_kinds(&shape.references);
         // the scalars of the values an accepted step is added to: the
         // root's, the wide one
@@ -3250,7 +3473,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         sources.extend(kinds.iter().map(|(_, k)| k.source));
         sources.push(root.device_cpp());
         if let Some(dir) = std::env::var_os(KERNEL_DUMP_VAR) {
-            dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, wide, &dev.unit(&sources.join("\n"), &defines))?;
+            dump_unit(dir.as_ref(), root.device_name(), &dev.arch().target, s.wide, &dev.unit(&sources.join("\n"), &defines))?;
         }
         // every entry point in one lookup of the source, in the order the
         // kernels take them below
@@ -3276,7 +3499,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut compiled = dev.compile_static(&sources, &defines, &entries)?.into_iter();
         let mut k = || compiled.next().expect("a kernel per entry point");
-        let kernels = Kernels {
+        Ok(Kernels {
             gather: k(),
             zero: k(),
             zero_values: k(),
@@ -3302,70 +3525,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .collect(),
             split: (split_sides || split_crosses).then(|| {
                 let (sides, crosses) = (split_sides.then(|| (k(), k())), split_crosses.then(|| (k(), k())));
-                SplitKernels { sides, crosses, bytes: scratch }
+                SplitKernels { sides, crosses, bytes: split.2 * s.route.bytes() }
             }),
-        };
-        // the structure: the structure columns, copied once
-        let mut host = HostBuf::new(&**dev, staging, whole.structure_bytes)?;
-        let image = host.bytes_mut(&**dev)?;
-        let grouping = groups(image, &whole, &shape, &st, &owners, (threads, PAR_MIN, SPLIT_PASSES));
-        let zero_h = stores(&shape, &Starts::of(image, &whole, &shape), &mut t, pattern.nblocks());
-        let pack = packing_threads(threads, whole.structure_bytes);
-        let ref_index = write_structure(image, &whole.index(), &shape, &st, &slots, &t, (&elive, &xlive, &geometry), (pack, PAR_MIN));
-        let (packed, copies) = match forms.index_rules {
-            Some(false) => (whole.clone(), vec![(0..whole.structure_bytes, 0)]),
-            _ => whole.packed(image, pack),
-        };
-        let place = |lent: LentRecords| {
-            let mut layout = packed.clone();
-            layout.reserve(lent.bytes())?;
-            let bytes = layout.bytes.checked_add(scratch).ok_or_else(|| GpuError::Limit("assembly scratch size overflow".into()))?;
-            dev.alloc(bytes).map(|block| (layout, block))
-        };
-        let (layout, mut block) = match place(lent) {
-            Err(e @ GpuError::Memory(_)) => {
-                lent = less()?.ok_or(e)?;
-                place(lent)?
-            }
-            placed => placed?,
-        };
-        for (range, at) in copies {
-            host.upload(&**dev, &mut block, at, range)?;
-        }
-        drop(host);
-        let staged = HostBuf::new(&**dev, staging, layout.host_bytes - layout.structure_bytes)?;
-        let mut asm = DeviceAssembly {
-            dev: dev.clone(),
-            wide,
-            route,
-            shape,
-            slots,
-            cross_slots,
-            counts,
-            side_sums,
-            cross_sums,
-            cross_chunk,
-            geometry,
-            nh: pattern.val_count(),
-            zero_h,
-            ref_index,
-            keep: st.keep,
-            parts: st.parts,
-            offset: layout.index(),
-            words: layout.words(),
-            layout,
-            block,
-            staged,
-            kernels,
-            generation: 0,
-            leaf_bits: 53,
-            _t: core::marker::PhantomData,
-        };
-        asm.dev.describe(&asm.block, "image", &|| asm.sections(lent));
-        // the structure's working copies, released off this thread
-        arael_faer::pool::drop_later((st.idx, st.rows, t, owners, grouping));
-        asm.refresh(root)?;
-        Ok(asm)
+        })
     }
 
     /// The records' place, for what it was laid out for
@@ -3406,7 +3568,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
                 .enumerate()
                 .map(|(c, k)| {
                     let columns = |kind: &str, n: usize| (0..n).map(|j| at(&format!("C{c}_{kind}{j}"))).collect();
-                    (columns("D", k.data), columns("DW", k.wide_data), self.counts[c])
+                    (columns("D", k.data), columns("DW", k.wide_data), self.rows[c])
                 })
                 .collect(),
             wide: self.wide,
@@ -3416,7 +3578,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         // SAFETY: the buffer is borrowed by `bytes` until the walks are
         // done; the root's data goes first, alone, then every part of the
         // structure to one writer.
-        let writer = |part| unsafe { DeviceWriter::new(bytes, len, &cols, &self.keep, part) };
+        let writer = |part| unsafe { DeviceWriter::new(bytes, len, &cols, &self.places, &self.keep, part) };
         let mut w = writer(None);
         root.device_root_data(&mut w);
         let mut parts: Vec<(&WalkPart, u32)> = self.parts.parts.iter().map(|p| (p, 53)).collect();
@@ -3494,8 +3656,9 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
             }
             v.push(Section::new(c.name.clone(), at, bytes, elem, ty).role(role).group(group).doc(&doc));
         }
+        v.extend(self.coupling_sections(lent));
         v.sort_unstable_by_key(|s| s.at);
-        if lent.bytes() != 0 {
+        if lent.bytes() != 0 && self.couplings.is_none() {
             // Describe only the additional bytes as a section. Counting
             // the overlapping prefix again would overstate live memory.
             let end = v.last().map_or(l.records_at, |s| (s.at + s.bytes).max(l.records_at));
@@ -3514,7 +3677,7 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         }
         if let Some(split) = &self.kernels.split {
             v.push(
-                Section::new("split_partials", l.bytes, split.bytes, self.route.bytes(), self.route.ty())
+                Section::new("split_partials", self.scratch_at, split.bytes, self.route.bytes(), self.route.ty())
                     .role("V")
                     .group("computed")
                     .doc("stripe sums per live entry of a split side or cross pair, reused across them"),
@@ -3554,10 +3717,15 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         Arg::Block(&self.block, self.offset[name])
     }
 
-    /// An index column's word of the layout table, for a kernel that takes
-    /// its columns as arguments.
-    fn word(&self, name: &str) -> Arg<'_, D::Block> {
-        Arg::Bits(self.words[name])
+    /// A column of `view` as a kernel argument, and an index column's word
+    /// of the layout table, for a kernel that takes its columns as
+    /// arguments.
+    fn view_col(&self, view: &View, name: &str) -> Arg<'_, D::Block> {
+        Arg::Block(&self.block, view.table[self.slot[name]] as usize)
+    }
+
+    fn view_word(&self, view: &View, name: &str) -> Arg<'_, D::Block> {
+        Arg::Bits(view.table[self.slot[name]])
     }
 
     fn run(&self, kernel: &D::Kernel, n: usize, args: &[Arg<'_, D::Block>]) -> Result<(), GpuError> {
@@ -3632,83 +3800,110 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         }
         self.gather(x, true)?;
         let _constraints = Scope::new(&*self.dev, "constraints");
-        let (b, l) = (Arg::Block(&self.block, 0), self.layout.arg());
-        let (h, g, cost) = (Arg::Block(h.0, h.1), Arg::Block(g.0, g.1), Arg::Block(cost.0, cost.1));
-        for (c, &n) in self.counts.iter().enumerate() {
-            if n == 0 {
-                continue;
-            }
-            let (k, shape) = (&self.kernels.constraints[c], &self.shape.constraints[c]);
-            self.run(&k.gh, n, &[b, l, Arg::U32(n as u32)])?;
-            self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
-            // per side its entities' tiles and gradients (side_sum);
-            // per pair its cross tiles (cross_sum): a thread per slot and
-            // chunk of live entries, or for cross slots of many instances a
-            // warp per slot and chunk, split where those leave the device
-            // idle
-            // the record's row stride and each side's partials' offset in a
-            // row ([`record_geometry`])
-            let geo = &self.geometry[c];
-            let (stride, offset) = (Arg::U32(geo[0]), |i: usize| Arg::U32(geo[1 + 2 * i]));
-            let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
-            for (i, ((&e, ((kr, kb), kw)), &(live, sum))) in shape.sides.iter().zip(side_kernels).zip(&self.side_sums[c]).enumerate() {
-                let (np, se) = (self.shape.entities[e], self.slots[e]);
-                let (slots, nlive) = (Arg::U32(se as u32), Arg::U32(live as u32));
-                let args = [b, l, h, g, stride, offset(i), slots, nlive];
-                let warps = || se * live.div_ceil(ENTRY_CHUNK as usize);
-                match sum {
-                    SideSum::Threads => self.run(kr, se * live, &args)?,
-                    SideSum::Blocks { threads } => {
-                        let block = [b, l, h, g, stride, offset(i), slots, Arg::U32(threads)];
-                        self.dev.launch(kb, Launch::linear((se as u32) * threads, threads), &block)?
-                    }
-                    SideSum::Skip => {}
-                    SideSum::Warps => self.run(kw, warps() * WARP, &args)?,
-                    SideSum::Split { parts } => {
-                        let split = self.kernels.split.as_ref().and_then(|s| s.sides.as_ref()).expect("split side kernels");
-                        let scratch = Arg::Block(&self.block, self.layout.bytes);
-                        let (width, rows, stripes) = (Arg::U32(np as u32), Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
-                        let rec = self.col(&format!("C{c}_REC"));
-                        let off = self.word(&format!("C{c}_OFF{i}"));
-                        let inst = self.word(&format!("C{c}_INST{i}"));
-                        let entries = self.col(&format!("C{c}_ELIVE{i}"));
-                        let idx = self.col(&format!("E{e}_IDX"));
-                        let [tile, tile_sw, tile_at] = TILE_COLUMNS.map(|t| self.word(&format!("E{e}_{t}")));
-                        let first = [b, rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
-                        let last = [b, scratch, off, idx, tile, tile_sw, tile_at, entries, h, g, width, slots, nlive, stripes];
-                        self.run(&split.0, warps() * parts * WARP, &first)?;
-                        self.run(&split.1, se * live * WARP, &last)?;
-                    }
+        self.views.iter().try_for_each(|view| self.sum_view(view, g, h, cost))
+    }
+
+    /// The instances of `view` at the last gathered parameters: their sums
+    /// added to the gradient at `g` and the cost at `cost`, and added to or
+    /// stored in H's tiles at `h`.
+    fn sum_view(&self, view: &View, g: Target<'_, D::Block>, h: Target<'_, D::Block>, cost: Target<'_, D::Block>) -> Result<(), GpuError> {
+        for (c, &n) in view.counts.iter().enumerate().filter(|(_, n)| **n > 0) {
+            self.records(view, c)?;
+            let args = [Arg::Block(&self.block, 0), view.arg(), Arg::Block(cost.0, cost.1), Arg::U32(parts(n) as u32)];
+            self.dev.launch(&self.kernels.constraints[c].csum, Launch::linear(THREADS, THREADS), &args)?;
+            self.side_sums(view, c, g, h)?;
+            self.pair_sums(view, c, h)?;
+        }
+        Ok(())
+    }
+
+    /// The records of constraint `c`'s instances in `view`, and the parts of
+    /// their cost.
+    fn records(&self, view: &View, c: usize) -> Result<(), GpuError> {
+        let n = view.counts[c];
+        self.run(&self.kernels.constraints[c].gh, n, &[Arg::Block(&self.block, 0), view.arg(), Arg::U32(n as u32)])
+    }
+
+    /// The row stride of constraint `c`'s records and, per side, where its
+    /// partials are in a row ([`record_geometry`]).
+    fn strides<'a>(&'a self, c: usize) -> (Arg<'a, D::Block>, impl Fn(usize) -> Arg<'a, D::Block>) {
+        let geo = &self.geometry[c];
+        (Arg::U32(geo[0]), |i: usize| Arg::U32(geo[1 + 2 * i]))
+    }
+
+    /// Constraint `c`'s records summed per side: its entities' tiles in H at
+    /// `h` and their gradients at `g` ([`side_sum`]).
+    fn side_sums(&self, view: &View, c: usize, g: Target<'_, D::Block>, h: Target<'_, D::Block>) -> Result<(), GpuError> {
+        let (b, l, h, g) = (Arg::Block(&self.block, 0), view.arg(), Arg::Block(h.0, h.1), Arg::Block(g.0, g.1));
+        let (k, shape, (stride, offset)) = (&self.kernels.constraints[c], &self.shape.constraints[c], self.strides(c));
+        let side_kernels = k.sides.iter().zip(&k.side_blocks).zip(&k.side_warps);
+        for (i, ((&e, ((kr, kb), kw)), &(live, sum))) in shape.sides.iter().zip(side_kernels).zip(&view.side_sums[c]).enumerate() {
+            let (np, se) = (self.shape.entities[e], view.slots[e]);
+            let (slots, nlive) = (Arg::U32(se as u32), Arg::U32(live as u32));
+            let args = [b, l, h, g, stride, offset(i), slots, nlive];
+            let warps = || se * live.div_ceil(ENTRY_CHUNK as usize);
+            match sum {
+                SideSum::Threads => self.run(kr, se * live, &args)?,
+                SideSum::Blocks { threads } => {
+                    let block = [b, l, h, g, stride, offset(i), slots, Arg::U32(threads)];
+                    self.dev.launch(kb, Launch::linear((se as u32) * threads, threads), &block)?
+                }
+                SideSum::Skip => {}
+                SideSum::Warps => self.run(kw, warps() * WARP, &args)?,
+                SideSum::Split { parts } => {
+                    let split = self.kernels.split.as_ref().and_then(|s| s.sides.as_ref()).expect("split side kernels");
+                    let scratch = Arg::Block(&self.block, self.scratch_at);
+                    let (width, rows, stripes) = (Arg::U32(np as u32), Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
+                    let rec = self.view_col(view, &format!("C{c}_REC"));
+                    let off = self.view_word(view, &format!("C{c}_OFF{i}"));
+                    let inst = self.view_word(view, &format!("C{c}_INST{i}"));
+                    let entries = self.view_col(view, &format!("C{c}_ELIVE{i}"));
+                    let idx = self.view_col(view, &format!("E{e}_IDX"));
+                    let [tile, tile_sw, tile_at] = TILE_COLUMNS.map(|t| self.view_word(view, &format!("E{e}_{t}")));
+                    let first = [b, rec, off, inst, entries, scratch, width, rows, stride, offset(i), slots, nlive, stripes];
+                    let last = [b, scratch, off, idx, tile, tile_sw, tile_at, entries, h, g, width, slots, nlive, stripes];
+                    self.run(&split.0, warps() * parts * WARP, &first)?;
+                    self.run(&split.1, se * live * WARP, &last)?;
                 }
             }
-            let pair_kernels = k.pairs.iter().zip(&k.pair_warps);
-            for (p, ((&(i, j, x), (kx, kxw)), &(live, sum))) in shape.pairs.iter().zip(pair_kernels).zip(&self.cross_sums[c]).enumerate() {
-                let sx = self.cross_slots[x];
-                let (slots, nlive) = (Arg::U32(sx as u32), Arg::U32(live as u32));
-                let args = [b, l, h, stride, offset(i), offset(j), slots, nlive];
-                let warps = || sx * live.div_ceil(ENTRY_CHUNK as usize);
-                match sum {
-                    CrossSum::Threads => self.run(kx, sx * live.div_ceil(self.cross_chunk), &args)?,
-                    CrossSum::Warps => self.run(kxw, warps() * WARP, &args)?,
-                    CrossSum::Split { parts } => {
-                        let split = self.kernels.split.as_ref().and_then(|s| s.crosses.as_ref()).expect("split cross kernels");
-                        let scratch = Arg::Block(&self.block, self.layout.bytes);
-                        let (ea, eb) = (shape.sides[i], shape.sides[j]);
-                        let (na, nb) = (Arg::U32(self.shape.entities[ea] as u32), Arg::U32(self.shape.entities[eb] as u32));
-                        let (rows, stripes) = (Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
-                        let rec = self.col(&format!("C{c}_REC"));
-                        let off = self.word(&format!("C{c}_XOFF{p}"));
-                        let inst = self.word(&format!("C{c}_XINST{p}"));
-                        let (slot_a, slot_b) = (self.word(&format!("C{c}_S{i}")), self.word(&format!("C{c}_S{j}")));
-                        let (idx_a, first_a) = (self.col(&format!("E{ea}_IDX")), self.word(&format!("E{ea}_TILE_AT")));
-                        let (idx_b, first_b) = (self.col(&format!("E{eb}_IDX")), self.word(&format!("E{eb}_TILE_AT")));
-                        let [tile, tile_sw] = CROSS_COLUMNS.map(|t| self.word(&format!("X{x}_{t}")));
-                        let entries = self.col(&format!("C{c}_XLIVE{p}"));
-                        let first = [b, rec, off, inst, slot_a, slot_b, first_a, first_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
-                        let last = [b, scratch, off, inst, slot_a, slot_b, idx_a, first_a, idx_b, first_b, tile, tile_sw, entries, h, na, nb, slots, nlive, stripes];
-                        self.run(&split.0, warps() * parts * WARP, &first)?;
-                        self.run(&split.1, sx * live * WARP, &last)?;
-                    }
+        }
+        Ok(())
+    }
+
+    /// Constraint `c`'s records summed per pair: its cross tiles in H at `h`
+    /// ([`cross_sum`]), a thread per slot and chunk of live entries, or for
+    /// cross slots of many instances a warp per slot and chunk, split where
+    /// those leave the device idle.
+    fn pair_sums(&self, view: &View, c: usize, h: Target<'_, D::Block>) -> Result<(), GpuError> {
+        let (b, l, h) = (Arg::Block(&self.block, 0), view.arg(), Arg::Block(h.0, h.1));
+        let (k, shape, (stride, offset)) = (&self.kernels.constraints[c], &self.shape.constraints[c], self.strides(c));
+        let pair_kernels = k.pairs.iter().zip(&k.pair_warps);
+        for (p, ((&(i, j, x), (kx, kxw)), &(live, sum))) in shape.pairs.iter().zip(pair_kernels).zip(&view.cross_sums[c]).enumerate() {
+            let sx = view.cross_slots[x];
+            let (slots, nlive) = (Arg::U32(sx as u32), Arg::U32(live as u32));
+            let args = [b, l, h, stride, offset(i), offset(j), slots, nlive];
+            let warps = || sx * live.div_ceil(ENTRY_CHUNK as usize);
+            match sum {
+                CrossSum::Threads => self.run(kx, sx * live.div_ceil(self.cross_chunk), &args)?,
+                CrossSum::Warps => self.run(kxw, warps() * WARP, &args)?,
+                CrossSum::Split { parts } => {
+                    let split = self.kernels.split.as_ref().and_then(|s| s.crosses.as_ref()).expect("split cross kernels");
+                    let scratch = Arg::Block(&self.block, self.scratch_at);
+                    let (ea, eb) = (shape.sides[i], shape.sides[j]);
+                    let (na, nb) = (Arg::U32(self.shape.entities[ea] as u32), Arg::U32(self.shape.entities[eb] as u32));
+                    let (rows, stripes) = (Arg::U32(shape.rows as u32), Arg::U32(parts as u32));
+                    let rec = self.view_col(view, &format!("C{c}_REC"));
+                    let off = self.view_word(view, &format!("C{c}_XOFF{p}"));
+                    let inst = self.view_word(view, &format!("C{c}_XINST{p}"));
+                    let (slot_a, slot_b) = (self.view_word(view, &format!("C{c}_S{i}")), self.view_word(view, &format!("C{c}_S{j}")));
+                    let (idx_a, first_a) = (self.view_col(view, &format!("E{ea}_IDX")), self.view_word(view, &format!("E{ea}_TILE_AT")));
+                    let (idx_b, first_b) = (self.view_col(view, &format!("E{eb}_IDX")), self.view_word(view, &format!("E{eb}_TILE_AT")));
+                    let [tile, tile_sw] = CROSS_COLUMNS.map(|t| self.view_word(view, &format!("X{x}_{t}")));
+                    let entries = self.view_col(view, &format!("C{c}_XLIVE{p}"));
+                    let first = [b, rec, off, inst, slot_a, slot_b, first_a, first_b, entries, scratch, na, nb, rows, stride, offset(i), offset(j), slots, nlive, stripes];
+                    let last = [b, scratch, off, inst, slot_a, slot_b, idx_a, first_a, idx_b, first_b, tile, tile_sw, entries, h, na, nb, slots, nlive, stripes];
+                    self.run(&split.0, warps() * parts * WARP, &first)?;
+                    self.run(&split.1, sx * live * WARP, &last)?;
                 }
             }
         }
@@ -3722,14 +3917,12 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
         self.zero(cost, 1)?;
         self.gather(x, false)?;
         let _constraints = Scope::new(&*self.dev, "constraints");
-        let (b, l, cost) = (Arg::Block(&self.block, 0), self.layout.arg(), Arg::Block(cost.0, cost.1));
-        for (c, &n) in self.counts.iter().enumerate() {
-            if n == 0 {
-                continue;
+        let (b, cost) = (Arg::Block(&self.block, 0), Arg::Block(cost.0, cost.1));
+        for view in &self.views {
+            for (k, &n) in self.kernels.constraints.iter().zip(&view.counts).filter(|(_, n)| **n > 0) {
+                self.run(&k.cost, n, &[b, view.arg(), Arg::U32(n as u32)])?;
+                self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, view.arg(), cost, Arg::U32(parts(n) as u32)])?;
             }
-            let k = &self.kernels.constraints[c];
-            self.run(&k.cost, n, &[b, l, Arg::U32(n as u32)])?;
-            self.dev.launch(&k.csum, Launch::linear(THREADS, THREADS), &[b, l, cost, Arg::U32(parts(n) as u32)])?;
         }
         Ok(())
     }
@@ -3824,11 +4017,11 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// The constraint sides and pairs that sum in parts, their warps alone
     /// leaving the device idle ([`split_parts`]).
     pub fn split_sums(&self) -> SplitSums {
-        let sides = self.side_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
+        let sides = self.views.iter().flat_map(|v| v.side_sums.iter().flatten()).filter_map(|&(_, sum)| match sum {
             SideSum::Split { parts } => Some(parts),
             _ => None,
         });
-        let pairs = self.cross_sums.iter().flatten().filter_map(|&(_, sum)| match sum {
+        let pairs = self.views.iter().flat_map(|v| v.cross_sums.iter().flatten()).filter_map(|&(_, sum)| match sum {
             CrossSum::Split { parts } => Some(parts),
             _ => None,
         });
@@ -3855,9 +4048,10 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// Whether some side or pair of the root takes the warp form, split or
     /// not (on some device, then, both).
     fn sums_by_warps(&self) -> bool {
-        let pair = self.cross_sums.iter().enumerate().any(|(c, sums)| {
-            let pairs = &self.shape.constraints[c].pairs;
-            pairs.iter().zip(sums).any(|(&(_, _, x), &(live, _))| cross_sum(self.counts[c], self.cross_slots[x], live, 0) == CrossSum::Warps)
+        let pair = self.views.iter().any(|v| {
+            self.shape.constraints.iter().enumerate().any(|(c, k)| {
+                k.pairs.iter().zip(&v.cross_sums[c]).any(|(&(_, _, x), &(live, _))| cross_sum(v.counts[c], v.cross_slots[x], live, 0) == CrossSum::Warps)
+            })
         });
         pair || self.any_side(|sum| sum == SideSum::Warps)
     }
@@ -3865,10 +4059,12 @@ impl<T: crate::utils::Float + 'static, D: Device> DeviceAssembly<T, D> {
     /// Whether `test` holds for the sum of some side of the root on a
     /// device of [`HeavySums::Blocks`] that splits no side.
     fn any_side(&self, test: impl Fn(SideSum) -> bool) -> bool {
-        self.shape.constraints.iter().enumerate().any(|(c, k)| {
-            k.sides.iter().enumerate().any(|(i, &e)| {
-                let np = self.shape.entities[e];
-                test(side_sum(self.counts[c], self.slots[e], np * (np + 1) / 2 + np, self.side_sums[c][i].0, HeavySums::Blocks(THREADS), 0))
+        self.views.iter().any(|v| {
+            self.shape.constraints.iter().enumerate().any(|(c, k)| {
+                k.sides.iter().zip(&v.side_sums[c]).any(|(&e, &(live, _))| {
+                    let np = self.shape.entities[e];
+                    test(side_sum(v.counts[c], v.slots[e], np * (np + 1) / 2 + np, live, HeavySums::Blocks(THREADS), 0))
+                })
             })
         })
     }
@@ -3951,6 +4147,7 @@ where
     // on some device, with each block size; the check is the worst of them
     let mut check: Option<DeviceCheck> = None;
     let chunk = |cross_chunk: usize| AssemblyForms { cross_chunk: Some(cross_chunk), ..AssemblyForms::default() };
+    let split_h = split_to_check(&hsym, threads);
     let mut forms = vec![chunk(1), chunk(ENTRY_CHUNK as usize), AssemblyForms { index_rules: Some(false), ..chunk(1) }];
     let mut next = 0;
     while let Some(&form) = forms.get(next) {
@@ -3976,20 +4173,56 @@ where
         let x64: Vec<f64> = x.iter().map(|v| v.to_f64().unwrap()).collect();
         dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
         asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), nv, (&work, at_cost)).expect("assemble on the device");
-        let read = |at: usize, len: usize, values: Values| -> Vec<f64> {
+        let read = |work: &D::Block, at: usize, len: usize, values: Values| -> Vec<f64> {
             let mut bytes = vec![0u8; values.bytes() * len];
-            dev.read(&work, at, &mut bytes).expect("read a target");
+            dev.read(work, at, &mut bytes).expect("read a target");
             let mut v = vec![0f64; len];
             values.decode(&bytes, &mut v);
             v
         };
-        let (gd, hd, cost) = (read(at_g, n, values), read(at_h, nv, values), read(at_cost, 1, wide.into()));
-        let chain = asm.counts.iter().copied().max().unwrap_or(0);
-        let (split, rules) = (asm.split_sums(), asm.index_rules());
-        assert!(form.index_rules.is_none() || rules == IndexRules::default(), "every index column as it is");
-        let this = DeviceCheck { host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks, split, rules };
+        let (gd, hd, cost) = (read(&work, at_g, n, values), read(&work, at_h, nv, values), read(&work, at_cost, 1, wide.into()));
+        let chain = asm.rows.iter().copied().max().unwrap_or(0);
         // how far a device cost is off the host's, a NaN farthest
         let off = |cost: f64| if cost.is_nan() { f64::INFINITY } else { (cost - host_cost).abs() };
+        let (split, rules) = (asm.split_sums(), asm.index_rules());
+        assert!(form.index_rules.is_none() || rules == IndexRules::default(), "every index column as it is");
+        let mut this = DeviceCheck {
+            host_cost, device_cost: cost[0], grad_err: err(&gd, &grad), hess_err: err(&hd, &vals), values: nv, leaf_bits: asm.leaf_bits(), chain, blocks, split, rules,
+            batches: 0,
+        };
+        if let Some(h) = &split_h {
+            let asm = DeviceAssembly::<T, D>::in_batches(dev, root, &hsym, h, threads, wide, Staging::Pinned, &mut None, form, LentRecords::default());
+            let (mut asm, batches) = (asm.expect("lay the root out in batches"), h.couplings.len());
+            dev.write(&mut work, 0, &vec![0xffu8; bytes]).expect("fill the targets");
+            dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
+            asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), h.kept, (&work, at_cost)).expect("assemble on the device");
+            // H from its split values, a batch's couplings at a time
+            let kept = read(&work, at_h, h.kept, values);
+            let mut hd = vec![f64::NAN; nv];
+            let mut put = |batch: Option<u32>, from: &[f64]| {
+                for c in 0..hsym.nblk_cols() {
+                    for b in hsym.col_range(c) {
+                        let (r, c) = (h.batch[hsym.blk_row(b)], h.batch[c]);
+                        if batch == (r != c).then(|| r.min(c)) {
+                            let at = h.at[b] as usize;
+                            hd[hsym.val_range(b)].copy_from_slice(&from[at..at + hsym.val_range(b).len()]);
+                        }
+                    }
+                }
+            };
+            put(None, &kept);
+            for (b, &len) in h.couplings.iter().enumerate() {
+                let from = asm.fill_couplings(b).expect("form a batch's couplings");
+                put(Some(b as u32), &from[..len]);
+            }
+            let (gd, cost) = (read(&work, at_g, n, values), read(&work, at_cost, 1, wide.into())[0]);
+            this.batches = batches;
+            this.grad_err = worse_error(this.grad_err, err(&gd, &grad));
+            this.hess_err = worse_error(this.hess_err, err(&hd, &vals));
+            if off(cost) > off(this.device_cost) {
+                this.device_cost = cost;
+            }
+        }
         check = Some(match check {
             None => this,
             Some(c) => DeviceCheck {
@@ -4002,6 +4235,31 @@ where
         });
     }
     Ok(check.expect("a check per form"))
+}
+
+/// H split as a reduction in up to three batches splits it, its eliminated
+/// blocks as many as the walk of H finds with no tile between them, and a
+/// block kept; none without such a block.
+fn split_to_check(hsym: &arael_faer::bsc::SymbolicSparseBlockColMat<arael_faer::SparseIndex>, threads: usize) -> Option<arael_gpu::schur::SplitH> {
+    let blocks = hsym.nblk_cols();
+    let mut joined: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+    for c in 0..blocks {
+        for r in hsym.col_range(c).map(|b| hsym.blk_row(b)).filter(|&r| r != c) {
+            joined[c].push(r);
+            joined[r].push(c);
+        }
+    }
+    let (mut order, mut eliminated) = ((0..blocks).collect::<Vec<_>>(), vec![false; blocks]);
+    order.sort_by_key(|&b| joined[b].len());
+    for b in order.into_iter().take(blocks.saturating_sub(1)) {
+        eliminated[b] = hsym.col_range(b).any(|t| hsym.blk_row(t) == b) && !joined[b].iter().any(|&o| eliminated[o]);
+    }
+    let eliminated: Vec<usize> = (0..blocks).filter(|&b| eliminated[b]).collect();
+    if eliminated.is_empty() {
+        return None;
+    }
+    let sym = arael_faer::schur::schur_symbolic(hsym, &eliminated).expect("blocks with no tile between them");
+    Some(arael_gpu::schur::SplitH::of(&sym, hsym, 3, threads).expect("split H"))
 }
 
 /// The larger of two errors, NaN when either is.
@@ -4054,13 +4312,13 @@ where
     let mut work = dev.alloc(at_h + nv * values.bytes()).expect("allocate the targets");
     let x64: Vec<f64> = x.iter().map(|v| v.to_f64().unwrap()).collect();
     dev.write(&mut work, at_x, &values.encode(&x64)).expect("upload x");
-    let auto = asm.side_sums.clone();
+    let auto = asm.views[0].side_sums.clone();
     let mut timed = Vec::new();
     let mut shapes = Vec::new();
     for (c, k) in asm.shape.constraints.iter().enumerate() {
         for (i, &e) in k.sides.iter().enumerate() {
             let (se, (live, sum)) = (asm.slots[e], auto[c][i]);
-            let (np, n) = (asm.shape.entities[e], asm.counts[c]);
+            let (np, n) = (asm.shape.entities[e], asm.rows[c]);
             let entries = np * (np + 1) / 2 + np;
             let heavy = side_sum(n, se, entries, live, HeavySums::Blocks(THREADS), warps_at_once(dev.arch())) != SideSum::Threads;
             if heavy || min_ips.is_some_and(|m| se > 0 && live > 0 && n / se >= m) {
@@ -4074,10 +4332,10 @@ where
     forms.push(("skip".into(), Some(SideSum::Skip)));
     let mut times = Vec::new();
     for (name, form) in forms {
-        asm.side_sums = auto.clone();
+        asm.views[0].side_sums = auto.clone();
         if let Some(f) = form {
             for &(c, i) in &timed {
-                asm.side_sums[c][i].1 = f;
+                asm.views[0].side_sums[c][i].1 = f;
             }
         }
         let call = |asm: &DeviceAssembly<T, D>| asm.assemble_at((&work, at_x), (&work, at_g), n, (&work, at_h), nv, (&work, at_cost)).expect("assemble on the device");
@@ -4339,7 +4597,7 @@ mod tests {
         assert_eq!(layout.table, [0, 256, 1280]);
         assert_eq!((layout.structure_bytes, layout.host_bytes, layout.bytes), (256, 1280, 1536));
         assert_eq!(layout.defines(), "#define ARAEL_COLS 3\n#define ARAEL_COL_E0_IDX 0\n#define ARAEL_COL_E0_VAL 1\n#define ARAEL_COL_C0_REC 2\n");
-        match layout.arg::<()>() {
+        match table_arg::<()>(&layout.table) {
             Arg::Bytes(b) => assert_eq!(b, arael_gpu::bytemuck::cast_slice::<u64, u8>(&[0, 256, 1280])),
             _ => panic!("the table is a bytes argument"),
         }
@@ -4895,13 +5153,13 @@ mod tests {
 
     #[test]
     fn a_writer_cannot_use_another_tables_slot() {
-        let cols = two_tables();
+        let (cols, places) = (two_tables(), Places::default());
         let part = entity_part(0);
         for field in 0..3 {
             let mut out = [0u8; 112];
             let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr());
             // SAFETY: one writer with a live buffer covering both tables.
-            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, out.len(), &cols, &[], Some(&part)) };
+            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, out.len(), &cols, &places, &[], Some(&part)) };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match field {
                 0 => w.fixed(1, 0, [1.0]),
                 1 => w.entity_data(1, 0, [1u32; 4]),
@@ -4914,14 +5172,14 @@ mod tests {
 
     #[test]
     fn two_tables_write_their_own_slot_zero_in_parallel() {
-        let cols = two_tables();
+        let (cols, places) = (two_tables(), Places::default());
         let mut out = [0u64; 14];
         let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr().cast::<u8>());
         let len = core::mem::size_of_val(&out);
         let mut parts = [entity_part(0), entity_part(1)];
         arael_faer::pool::run_over(&mut parts, |e, part| {
             // SAFETY: the two parts own distinct columns in the live buffer.
-            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, len, &cols, &[], Some(part)) };
+            let mut w = unsafe { DeviceWriter::<f64>::new(bytes, len, &cols, &places, &[], Some(part)) };
             let x = e as f64 + 1.0;
             w.fixed(e, 0, [x]);
             w.entity_data(e, 0, [10 + e as u64; 2]);
@@ -4943,11 +5201,11 @@ mod tests {
             let mut out = vec![f64::NAN; 2 * slots + rows];
             let cols = ValueColumns { fixed: vec![(0, 2, slots)], data: vec![(0, 0)], refr: Vec::new(), root: (0, 0), inst: vec![(vec![16 * slots], Vec::new(), rows), (Vec::new(), Vec::new(), 0)], wide: Wide::F64 };
             let bytes = arael_faer::pool::SharedMut(out.as_mut_ptr() as *mut u8);
-            let len = 8 * out.len();
+            let (len, places) = (8 * out.len(), Places::default());
             let mut parts: Vec<&WalkPart> = st.parts.parts.iter().collect();
             over_root(root, st.parts.threads, &mut parts, |root, part| {
                 // SAFETY: a writer a part, of a buffer that outlives them.
-                root.device_values(part.walk, part.units, &mut unsafe { DeviceWriter::new(bytes, len, &cols, &st.keep, Some(*part)) });
+                root.device_values(part.walk, part.units, &mut unsafe { DeviceWriter::new(bytes, len, &cols, &places, &st.keep, Some(*part)) });
             });
             out
         };

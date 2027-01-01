@@ -10445,7 +10445,8 @@ impl<T: crate::utils::Float + faer::traits::RealField + arael_faer::schur::Schur
         #[cfg(feature = "gpu")]
         if vb && let Some(g) = self.gpu.solver.as_ref().filter(|g| g.batches() > 1) {
             let when = if planned > 1 { "the reduction" } else { "the assembly beside it" };
-            info!("gpu: the variables are eliminated in {} batches: at once, {when} takes more memory than is left", g.batches());
+            let formed = if g.forms_couplings() { ", and the Hessian's tiles between them and the others formed for one batch at a time" } else { "" };
+            info!("gpu: the variables are eliminated in {} batches{formed}: at once, {when} takes more memory than is left", g.batches());
         }
         Ok(cost)
     }

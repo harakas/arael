@@ -7,7 +7,7 @@ use arael_faer::cg::CgParams;
 use arael_faer::schur::{GroupedLayout, SchurReal, SchurSymbolic};
 use arael_faer::{SparseIndex, ValueIndex};
 use arael_gpu::lm::{N_SCALARS, S_COST_TRY, S_COST_X, Scalars};
-use arael_gpu::schur::STATUS_BYTES;
+use arael_gpu::schur::{STATUS_BYTES, SplitH};
 use arael_gpu::{Arch, Device, GpuCg, GpuCgParams, GpuError, GpuFactor, GpuPrecision, GpuSchur, GpuSchurError, GpuSchurParams, LmVectors, Scope, Values, Vendor, Wide};
 
 use super::{GpuSolver, Method, SolveStats, narrow, resident_attempt};
@@ -25,6 +25,10 @@ pub(crate) struct DeviceSolver<T, D: Device> {
     /// ([`Solve::Cg`]).
     cg: Option<GpuCg<D>>,
     schur: Option<GpuSchur<D>>,
+    /// The form `schur` was last built in, or tried to be, and where H's
+    /// values are with a [`Reduction::Formed`].
+    how: Reduction,
+    split: Option<SplitH>,
     solve: Solve<D>,
     dev: Arc<D>,
     /// The route's wide scalar: the cost's and the loop's scalars'
@@ -45,6 +49,31 @@ pub(crate) struct DeviceSolver<T, D: Device> {
 /// (`GpuSchurParams::batches`) where the device has no memory for the
 /// reduction at once.
 const BATCHES: u32 = 16;
+
+/// How the blocks are eliminated, each taking less of the device's memory
+/// and more time than the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reduction {
+    /// All together.
+    AtOnce,
+    /// In [`BATCHES`], the whole of H on the device.
+    Batches,
+    /// In [`BATCHES`], a batch's couplings in H formed when it is eliminated
+    /// (`GpuSchur::with_formed_couplings`, [`DeviceAssembly::in_batches`]).
+    Formed,
+}
+
+impl Reduction {
+    /// The next one that takes less memory. Only the device assembly forms
+    /// H's couplings.
+    fn smaller(self, device_assembly: bool) -> Option<Reduction> {
+        match self {
+            Reduction::AtOnce => Some(Reduction::Batches),
+            Reduction::Batches if device_assembly => Some(Reduction::Formed),
+            _ => None,
+        }
+    }
+}
 
 /// What solves the system on the device ([`Method`]).
 enum Solve<D: Device> {
@@ -152,6 +181,16 @@ fn on_device<V>(r: Result<V, GpuError>, operation: &'static str) -> Result<V, De
     r.map_err(|e| DeviceFailure { operation, message: e.to_string() })
 }
 
+/// `pos`, where H's diagonal is in the values of `hsym`, as `split` has it.
+fn split_diagonal(split: &SplitH, hsym: &SymbolicSparseBlockColMat<SparseIndex>, pos: &[ValueIndex]) -> Vec<ValueIndex> {
+    let mut at = pos.to_vec();
+    for c in 0..hsym.nblk_cols() {
+        let b = hsym.col_range(c).find(|&b| hsym.blk_row(b) == c).expect("a diagonal block");
+        at[hsym.row_span(c)].iter_mut().for_each(|v| *v = split.moved(hsym, b, *v as usize) as ValueIndex);
+    }
+    at
+}
+
 impl<T, D: Device> DeviceSolver<T, D> {
     /// A solver by `method` on `dev`: a factor is built here (its storage
     /// chosen with the reduction), conjugate gradients with the reduction. The reduction and the route built
@@ -165,7 +204,7 @@ impl<T, D: Device> DeviceSolver<T, D> {
             }
             Method::Cg(params) => Solve::Cg(params),
         };
-        Ok(DeviceSolver { route: None, cg: None, schur: None, solve, dev: dev.clone(), wide, staging, f32_reduction, timed: false, times: Default::default(), linearized: false })
+        Ok(DeviceSolver { route: None, cg: None, schur: None, how: Reduction::AtOnce, split: None, solve, dev: dev.clone(), wide, staging, f32_reduction, timed: false, times: Default::default(), linearized: false })
     }
 
     /// The scalar of the vectors, H and the gradient: the root's, as the
@@ -315,10 +354,9 @@ impl<T: crate::utils::Float, D: Device> DeviceSolver<T, D> {
 }
 
 impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
-    /// [`prepare_reduction`](GpuSolver::prepare_reduction) with the
-    /// eliminated blocks in `batches` batches (1: at once).
+    /// [`prepare_reduction`](GpuSolver::prepare_reduction) in the form `how`.
     fn reduction_in(
-        &mut self, batches: u32, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize,
+        &mut self, how: Reduction, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize,
         device_assembly: bool,
     ) -> Result<(), GpuError> {
         // the old blocks go first, so the device holds one structure's at a
@@ -326,7 +364,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
         self.route = None;
         self.cg = None;
         self.schur = None;
+        self.split = None;
+        self.how = how;
         let dev = &self.dev;
+        let batches = if how == Reduction::AtOnce { 1 } else { BATCHES };
         if batches > 1 {
             // memory is short: no small block in the place of a larger one
             dev.trim()?;
@@ -342,6 +383,11 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
             params.tile_groups = Some(1);
         }
         let mut gs = match schur {
+            Some(s) if how == Reduction::Formed => {
+                let (gs, split) = GpuSchur::with_formed_couplings(dev, s, hsym, values, &params)?;
+                self.split = Some(split);
+                gs
+            }
             Some(s) if device_assembly => GpuSchur::with_external_w(dev, s, hsym, values, &params)?,
             Some(s) => GpuSchur::with_params(dev, s, hsym, values, &params)?,
             None => GpuSchur::whole_with_params(dev, hsym, values, &params)?,
@@ -363,14 +409,42 @@ impl<T: crate::utils::Float + SchurReal, D: Device> DeviceSolver<T, D> {
         Ok(())
     }
 
-    /// Builds the reduction by `schur` again in batches, for more room on the
-    /// device; `false`, with nothing done, when it is in batches or nothing
-    /// is eliminated.
-    fn make_room(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize) -> Result<bool, GpuError> {
-        match schur {
-            Some(_) if self.batches() == 1 => self.reduction_in(BATCHES, schur, hsym, threads, true).map(|()| true),
-            _ => Ok(false),
+    /// Builds the reduction by `schur` again in a form that takes less memory,
+    /// the first the device has the memory for; `false`, with nothing done,
+    /// when there is none or nothing is eliminated.
+    fn make_room(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<bool, GpuError> {
+        let mut built = Ok(false);
+        while let Some(how) = self.how.smaller(device_assembly).filter(|_| schur.is_some()) {
+            built = self.reduction_in(how, schur, hsym, threads, device_assembly).map(|()| true);
+            if !matches!(built, Err(GpuError::Memory(_))) {
+                break;
+            }
         }
+        built
+    }
+
+    /// The route's assembly of `root` and its loop's vectors, for the
+    /// reduction that is built.
+    #[allow(clippy::too_many_arguments)]
+    fn route_blocks(
+        &mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, bdiag_pos: &[ValueIndex], threads: usize,
+        structure: &mut Option<crate::device::DeviceStructure>, schur: Option<&SchurSymbolic<SparseIndex>>,
+    ) -> Result<(DeviceAssembly<T, D>, LmVectors<D>), GpuError> {
+        let (dev, forms, wide, staging, lent) = (self.dev.clone(), crate::device::AssemblyForms::default(), self.wide, self.staging, self.lent_records());
+        if let Some(split) = &self.split {
+            let vec = LmVectors::new(&dev, &split_diagonal(split, hsym, bdiag_pos), self.values())?;
+            let asm = DeviceAssembly::in_batches(&dev, root, hsym, split, threads, wide, staging, structure, forms, lent)?;
+            return Ok((asm, vec));
+        }
+        let vec = LmVectors::new(&dev, bdiag_pos, self.values())?;
+        // the same assembly serves a reduction in batches, which takes a
+        // smaller place of it
+        let less = &mut || match self.how {
+            Reduction::AtOnce if schur.is_some() => self.reduction_in(Reduction::Batches, schur, hsym, threads, true).map(|()| Some(self.lent_records())),
+            _ => Ok(None),
+        };
+        let asm = DeviceAssembly::with_lent_records(&dev, root, hsym, threads, wide, staging, structure, forms, lent, less)?;
+        Ok((asm, vec))
     }
 
     /// What the reduction and the factor are lent of the assembly's records.
@@ -413,8 +487,8 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
     }
 
     fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError> {
-        match self.reduction_in(1, schur, hsym, threads, device_assembly) {
-            Err(GpuError::Memory(_)) if schur.is_some() => self.reduction_in(BATCHES, schur, hsym, threads, device_assembly),
+        match self.reduction_in(Reduction::AtOnce, schur, hsym, threads, device_assembly) {
+            Err(e @ GpuError::Memory(_)) => if self.make_room(schur, hsym, threads, device_assembly)? { Ok(()) } else { Err(e) },
             built => built,
         }
     }
@@ -489,16 +563,13 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 }
             }
         }
-        let vectors = |s: &Self| LmVectors::new(&dev, bdiag_pos, s.values());
-        let vec = match vectors(self) {
-            Err(GpuError::Memory(_)) if self.make_room(schur, hsym, threads)? => vectors(self)?,
-            made => made?,
+        let (mut asm, vec) = loop {
+            match self.route_blocks(root, hsym, bdiag_pos, threads, &mut structure, schur) {
+                // what the blocks had is free again
+                Err(GpuError::Memory(_)) if self.make_room(schur, hsym, threads, true)? => {}
+                built => break built?,
+            }
         };
-        let (wide, staging, lent) = (self.wide, self.staging, self.lent_records());
-        let mut asm = DeviceAssembly::with_lent_records(
-            &dev, root, hsym, threads, wide, staging, structure, crate::device::AssemblyForms::default(), lent,
-            &mut || Ok(self.make_room(schur, hsym, threads)?.then(|| self.lent_records())),
-        )?;
         if let Some(layout) = &grouping {
             asm.restore_public_indices(layout);
         }
@@ -512,7 +583,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
             diag_host: vec![T::zero(); bdiag_pos.len()],
             bytes: Vec::new(),
             host: Vec::new(),
-            nh: hsym.val_count(),
+            nh: self.split.as_ref().map_or(hsym.val_count(), |s| s.kept),
             live: false,
             stale: false,
             floor: None,
@@ -523,6 +594,10 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
 
     fn batches(&self) -> usize {
         self.schur.as_ref().map_or(1, |s| s.batches())
+    }
+
+    fn forms_couplings(&self) -> bool {
+        self.split.is_some()
     }
 
     fn has_route(&self) -> bool {
@@ -681,15 +756,23 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
         // All record readers precede W on the same stream, and all of W's
         // readers the factor, which takes its place once S is formed. A
         // retry rebuilds W from the damped Hessian without reading records,
-        // and the back-substitution reads neither.
+        // and the back-substitution reads neither: but where it forms H's
+        // couplings, their records take the place again, and the
+        // linearization's gather is a trial point's by now.
+        let forming = asm.forms_couplings();
+        let form = |b: usize| asm.form_couplings(b);
         let reduce = || {
+            if forming {
+                asm.gather_at(vec.x())?;
+            }
             {
                 let _scope = Scope::new(&**asm.device(), "damp");
                 vec.damp(gs.h_target())?;
             }
             let (block, range) = asm.record_storage();
-            gs.launch_reduce_with_w(block, range)
+            if forming { gs.launch_reduce_forming(block, range, &form) } else { gs.launch_reduce_with_w(block, range) }
         };
+        let backsub = || if forming { gs.launch_backsub_forming(&form) } else { gs.launch_backsub() };
         // the trial point from the step, and its cost
         let trial = || {
             {
@@ -704,7 +787,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                     reduce()?;
                     let (block, range) = asm.record_storage();
                     gs.launch_factored_in(factor, block, range, *refine)?;
-                    gs.launch_backsub()?;
+                    backsub()?;
                     trial()
                 };
                 on_device(run_graph(&**asm.device(), &mut r.attempt_graph, key, launches), "attempt")?;
@@ -719,7 +802,7 @@ impl<T: crate::utils::Float + SchurReal, D: Device> GpuSolver<T> for DeviceSolve
                 on_device(run_graph(&**asm.device(), &mut r.attempt_graph, key, head), "attempt")?;
                 let stats = on_device(cg.run(gs), "conjugate gradients")?;
                 let tail = || {
-                    gs.launch_backsub()?;
+                    backsub()?;
                     trial()
                 };
                 on_device(run_graph(&**asm.device(), &mut r.tail_graph, key, tail), "attempt")?;

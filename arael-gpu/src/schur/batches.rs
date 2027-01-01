@@ -3,11 +3,55 @@
 //! blocks and the tiles of S it touches.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use arael_faer::supernodal::nd_block_order;
 
 use super::*;
+
+/// Where H's values go when its coupling tiles (a kept and an eliminated
+/// block's) are formed a batch of eliminated blocks at a time
+/// ([`GpuSchur::with_formed_couplings`]). The other tiles, the kept blocks'
+/// and the eliminated blocks' diagonal ones, are kept for the whole solve; a
+/// batch's coupling tiles lie one after another from wherever the batch's
+/// start.
+///
+/// ```text
+/// // value v of block b of H, of the values hsym.val_range(b)
+/// at[b] + (v - hsym.val_range(b).start)
+/// // of the values kept when both its blocks are kept or b is a diagonal
+/// // tile, else of its batch's couplings
+/// ```
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitH {
+    /// Per block of H, where its values start.
+    pub at: Vec<u32>,
+    /// Per block row of H, the batch that eliminates it, [`SplitH::KEPT`]
+    /// for a kept block.
+    pub batch: Vec<u32>,
+    /// The values kept.
+    pub kept: usize,
+    /// Per batch, the values of its coupling tiles.
+    pub couplings: Vec<usize>,
+}
+
+impl SplitH {
+    /// The batch of a kept block.
+    pub const KEPT: u32 = u32::MAX;
+
+    /// Where the values of `hsym` go with the blocks that `sym` eliminates
+    /// in `batches` batches, as [`GpuSchur::with_formed_couplings`] has
+    /// them.
+    pub fn of(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, batches: u32, threads: usize) -> Result<Self, GpuError> {
+        split_h(sym, hsym, &cut_batches(sym, batches as usize), threads)
+    }
+
+    /// Where value `v` of H goes, of its block `b` of `hsym`.
+    pub fn moved(&self, hsym: &SymbolicSparseBlockColMat<SparseIndex>, b: usize, v: usize) -> usize {
+        self.at[b] as usize + (v - hsym.val_range(b).start)
+    }
+}
 
 /// The plans of a reduction.
 pub(super) struct Plans {
@@ -23,11 +67,14 @@ pub(super) struct Plans {
     /// batch's own; blocks, observers and tiles are numbered within the
     /// batch.
     pub batches: Vec<SchurPlan>,
+    /// Where H's values are, when the caller forms its couplings: the plans'
+    /// offsets in H are those.
+    pub split: Option<SplitH>,
 }
 
 impl From<SchurPlan> for Plans {
     fn from(base: SchurPlan) -> Self {
-        Plans { base, batches: Vec::new() }
+        Plans { base, batches: Vec::new(), split: None }
     }
 }
 
@@ -38,7 +85,12 @@ impl Plans {
         if params.batches < 2 || sym.elim_diag().is_empty() {
             return Ok(SchurPlan::reduction(sym, hsym, params.threads, PLAN_MIN_OBSERVERS)?.into());
         }
-        Self::in_batches(sym, hsym, params.batches as usize, params.threads)
+        Self::in_batches(sym, hsym, params.batches as usize, params.threads, false)
+    }
+
+    /// The plans of `sym` in batches, H's couplings formed by the caller.
+    pub fn forming(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, params: &GpuSchurParams) -> Result<Self, GpuError> {
+        Self::in_batches(sym, hsym, params.batches as usize, params.threads, true)
     }
 
     /// The plans with the eliminated blocks: the batches', or the whole
@@ -47,19 +99,30 @@ impl Plans {
         if self.batches.is_empty() { std::slice::from_ref(&self.base) } else { &self.batches }
     }
 
-    fn in_batches(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, count: usize, threads: usize) -> Result<Self, GpuError> {
+    fn in_batches(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, count: usize, threads: usize, forming: bool) -> Result<Self, GpuError> {
         // one record width for the kernels, which take every batch
         let so_rec = so_rec(sym.elim_w());
-        let mut batches = on_threads(cut_batches(sym, count), threads, |slots| batch_plan(sym, hsym, &slots, so_rec))?;
+        let cut = cut_batches(sym, count);
+        let split = if forming { Some(split_h(sym, hsym, &cut, threads)?) } else { None };
+        let mut batches = on_threads(cut, threads, |slots| batch_plan(sym, hsym, &slots, so_rec, split.is_some()))?;
         let mut base = SchurPlan { so_rec, ..SchurPlan::kept(sym, hsym)? };
+        if let Some(split) = &split {
+            let copies = base.words[ST_COPY_OFF] as usize;
+            for (&src, &dst) in sym.copy_tiles().0.iter().zip(sym.copy_tiles().1) {
+                base.words[copies + dst as usize] = split.at[src as usize];
+            }
+        }
         // before any offset into these arrays is narrowed to u32
         check_values("the eliminated blocks' factors", batches.iter().map(|b| b.dfac_len as u64).sum())?;
         for b in &mut batches {
             // the batch's factors and z follow the earlier batches'
             let se = b.words[SE] as usize;
-            for r in b.words[se..][..SE_REC * b.ne as usize].chunks_mut(SE_REC) {
+            for (r, &e) in b.words[se..][..SE_REC * b.ne as usize].chunks_mut(SE_REC).zip(&b.elim_blk) {
                 r[SE_DFAC_OFF] += base.dfac_len as u32;
                 r[SE_Z_OFF] += base.z_len as u32;
+                if let Some(split) = &split {
+                    r[SE_DIAG_OFF] = split.at[block_of(hsym, e as usize, e as usize)];
+                }
             }
             base.dfac_len += b.dfac_len;
             base.z_len += b.z_len;
@@ -70,8 +133,55 @@ impl Plans {
             base.elim_blk.append(&mut b.elim_blk);
         }
         (base.ew_cap, base.kw_cap) = (round_cap(base.ew_max), round_cap(base.kw_max));
-        Ok(Plans { base, batches })
+        Ok(Plans { base, batches, split })
     }
+}
+
+/// The stored block of H at block row `r` and column `c`.
+fn block_of(hsym: &SymbolicSparseBlockColMat<SparseIndex>, r: usize, c: usize) -> usize {
+    let column = hsym.col_range(c);
+    column.start + hsym.parts().3[column].binary_search(&(r as SparseIndex)).expect("a stored block of H")
+}
+
+/// Where H's values go with the eliminated blocks in the batches `cut`: the
+/// kept blocks' tiles, then the diagonal tiles batch after batch; a batch's
+/// couplings in the order of its observers.
+fn split_h(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, cut: &[Vec<u32>], threads: usize) -> Result<SplitH, GpuError> {
+    let at: Vec<AtomicU32> = (0..hsym.nblocks()).map(|_| AtomicU32::new(NONE)).collect();
+    let mut batch = vec![SplitH::KEPT; hsym.nblk_cols()];
+    let mut kept = 0usize;
+    let mut keep = |t: usize| {
+        at[t].store(kept as u32, Ordering::Relaxed);
+        kept += hsym.val_range(t).len();
+    };
+    sym.copy_tiles().0.iter().for_each(|&t| keep(t as usize));
+    for (b, slots) in cut.iter().enumerate() {
+        for &e in slots {
+            let t = sym.elim_diag()[e as usize] as usize;
+            batch[hsym.blk_row(t)] = b as u32;
+            keep(t);
+        }
+    }
+    let couplings = on_threads(cut.iter().collect(), threads, |slots: &Vec<u32>| {
+        let mut len = 0usize;
+        for &e in slots {
+            let row = hsym.blk_row(sym.elim_diag()[e as usize] as usize);
+            for o in sym.elim_obs_ptr()[e as usize] as usize..sym.elim_obs_ptr()[e as usize + 1] as usize {
+                let k = sym.kept[sym.obs_kept()[o] as usize] as usize;
+                // the tile is stored in the column of the later block
+                let (r, c) = if sym.obs_trans()[o] { (row, k) } else { (k, row) };
+                let t = block_of(hsym, r, c);
+                debug_assert_eq!(hsym.val_range(t).start, sym.obs_ca_off()[o] as usize);
+                at[t].store(len as u32, Ordering::Relaxed);
+                len += hsym.val_range(t).len();
+            }
+        }
+        check_values("the couplings of a batch", len as u64)?;
+        Ok(len)
+    })?;
+    let at: Vec<u32> = at.into_iter().map(AtomicU32::into_inner).collect();
+    assert!(!at.contains(&NONE), "every block of H is the kept blocks', an eliminated block's own or a coupling");
+    Ok(SplitH { at, batch, kept, couplings })
 }
 
 /// The batches' plans as the device holds them, made on up to `threads`
@@ -157,8 +267,9 @@ fn cut_batches(sym: &SchurSymbolic<SparseIndex>, count: usize) -> Vec<Vec<u32>> 
 
 /// The plan of the eliminated blocks `slots` of `sym` alone, `so_rec` words
 /// an observer's record. Its factors' and z's offsets start at 0
-/// ([`Plans::in_batches`] moves them).
-fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, slots: &[u32], so_rec: usize) -> Result<SchurPlan, GpuError> {
+/// ([`Plans::in_batches`] moves them). With `forming` its coupling tiles are
+/// where [`split_h`] puts them.
+fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, slots: &[u32], so_rec: usize, forming: bool) -> Result<SchurPlan, GpuError> {
     let s = &sym.s;
     let (ptr, obs_kept) = (sym.elim_obs_ptr(), sym.obs_kept());
     let observers = |e: u32| ptr[e as usize] as usize..ptr[e as usize + 1] as usize;
@@ -187,7 +298,16 @@ fn batch_plan(sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat
     let obs_local: Vec<SparseIndex> = slots.iter().flat_map(|&e| obs_kept[observers(e)].iter().map(|&k| local[k as usize])).collect();
     let tiles = BatchTiles::count(s, &local, &kept, &obs_ptr, &obs_local);
     let (elim_diag, elim_w) = (of_blocks(sym.elim_diag()), of_blocks(sym.elim_w()));
-    let (obs_w, obs_ca_off) = (of_observers(sym.obs_w()), of_observers(sym.obs_ca_off()));
+    let (obs_w, mut obs_ca_off) = (of_observers(sym.obs_w()), of_observers(sym.obs_ca_off()));
+    if forming {
+        let mut at = 0;
+        for (slot, &we) in elim_w.iter().enumerate() {
+            for o in obs_ptr[slot] as usize..obs_ptr[slot + 1] as usize {
+                obs_ca_off[o] = at;
+                at += obs_w[o] * we;
+            }
+        }
+    }
     let elim = Elimination {
         elim_diag: &elim_diag,
         elim_w: &elim_w,
@@ -291,6 +411,7 @@ mod tests {
     use crate::test_util::{ba_like, ba_like_shared, ba_like_uniform, rel_residual, wide, wides};
     use arael_faer::cg::CgParams;
     use arael_faer::schur::{SchurContext, schur_reduce, schur_symbolic};
+    use arael_faer::supernodal::SupernodalSymbolic;
 
     fn batched(batches: u32) -> GpuSchurParams {
         GpuSchurParams { batches, ..Default::default() }
@@ -402,6 +523,75 @@ mod tests {
         let whole = GpuSchur::whole_with_params(&dev, h.symbolic(), wide(&*dev), &batched(6)).unwrap();
         assert_eq!(whole.batches(), 1);
         assert_eq!(GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &batched(1)).unwrap().batches(), 1);
+    }
+
+    /// A reduction whose couplings the caller forms solves the system: every
+    /// value of H is in one place, those kept and each batch's couplings one
+    /// after another, and the solve reads no other.
+    #[test]
+    fn formed_couplings_solve_the_whole_system() {
+        let dev = device();
+        let mut orders = [false; 2];
+        for (h, dense, rhs, elim) in [ba_like(60, 900, 3), ba_like_shared(40, 300, 2, 5), ba_like_uniform(40, 300, 7, 5)] {
+            let (hs, n) = (h.symbolic(), h.symbolic().ncols());
+            let sym = schur_symbolic(hs, &elim).unwrap();
+            sym.obs_trans().iter().for_each(|&t| orders[t as usize] = true);
+            let sn = SupernodalSymbolic::new(&sym.s, None, &Default::default()).unwrap();
+            for wide in wides(&*dev) {
+                let (mut g, split) = GpuSchur::with_formed_couplings(&dev, &sym, hs, wide, &batched(6)).unwrap();
+                assert_eq!((g.batches(), split.couplings.len()), (6, 6));
+                assert_eq!(split.kept + split.couplings.iter().sum::<usize>(), hs.val_count());
+                // H's values as the split has them, NaN where none is put
+                let mut kept = vec![f64::NAN; split.kept];
+                let mut couplings: Vec<Vec<f64>> = split.couplings.iter().map(|&n| vec![f64::NAN; n]).collect();
+                for c in 0..hs.nblk_cols() {
+                    for t in hs.col_range(c) {
+                        let (a, b) = (split.batch[hs.blk_row(t)], split.batch[c]);
+                        let to = if a == b { &mut kept } else { &mut couplings[a.min(b) as usize] };
+                        let (at, vals) = (split.at[t] as usize, &h.vals()[hs.val_range(t)]);
+                        assert!(to[at..at + vals.len()].iter().all(|v| v.is_nan()), "two blocks in one place");
+                        to[at..at + vals.len()].copy_from_slice(vals);
+                    }
+                }
+                assert!(!kept.iter().chain(couplings.iter().flatten()).any(|v| v.is_nan()));
+                // each batch's couplings in a place of their own, from a
+                // 256-byte boundary
+                let size = |n: usize| (8 * n).next_multiple_of(256).max(256);
+                let mut block = dev.alloc(split.couplings.iter().map(|&n| size(n)).sum()).unwrap();
+                let mut places = vec![0];
+                for c in &couplings {
+                    let at = places[places.len() - 1];
+                    dev.write(&mut block, at, &wide.encode(c)).unwrap();
+                    places.push(at + size(c.len()));
+                }
+                let form = |b: usize| Ok((&block, places[b]));
+                let w = dev.alloc(g.external_w_bytes()).unwrap();
+                let range = 0..g.external_w_bytes();
+                g.upload(&kept, &rhs).unwrap();
+                assert!(g.launch_reduce_with_w(&w, range.clone()).is_err() && g.launch_backsub().is_err(), "the couplings are the caller's");
+                for (precision, refine, tol) in solve_settings(&dev) {
+                    let f = factor(&dev, precision, &sn, &sym.s, wide);
+                    for _ in 0..2 {
+                        g.launch_reduce_forming(&w, range.clone(), &form).unwrap();
+                        g.launch_factored(&f, refine).unwrap();
+                        g.launch_backsub_forming(&form).unwrap();
+                        let (mut step, mut status) = (vec![0u8; 8 * n], [0u8; STATUS_BYTES]);
+                        let ((sb, sa), (tb, ta)) = (g.step_view(), g.status_view());
+                        dev.read_many(&mut [(sb, sa, &mut step[..]), (tb, ta, &mut status[..])]).unwrap();
+                        g.outcome(&status, refine).unwrap();
+                        let mut delta = vec![0.0; n];
+                        wide.decode(&step, &mut delta);
+                        let res = rel_residual(&dense, n, &delta, &rhs);
+                        assert!(res < tol, "{wide:?}, {precision:?}: residual {res}");
+                    }
+                }
+            }
+        }
+        assert_eq!(orders, [true; 2], "coupling tiles stored either way");
+        // a reduction that has its H takes no couplings
+        let (h, _, _, _, sym, _) = setup(10, 30, 2);
+        let g = GpuSchur::with_params(&dev, &sym, h.symbolic(), wide(&*dev), &batched(4)).unwrap();
+        assert!(g.launch_backsub_forming(&|_| unreachable!("nothing to form")).is_err());
     }
 
     /// A pivot that fails in any batch is reported as its own block.

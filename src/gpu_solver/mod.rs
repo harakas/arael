@@ -79,7 +79,10 @@ pub(crate) trait GpuSolver<T>: Send {
     /// gradients are built over the reduction. Replaces any earlier
     /// reduction and route. With `device_assembly`, the route supplies
     /// Schur's temporary W buffer. Where the device's memory runs out, the
-    /// eliminated blocks are reduced in batches ([`batches`](Self::batches)).
+    /// eliminated blocks are reduced in batches ([`batches`](Self::batches)),
+    /// and where it still does, with the device assembly, H's couplings are
+    /// formed for one batch at a time
+    /// ([`forms_couplings`](Self::forms_couplings)).
     fn prepare_reduction(&mut self, schur: Option<&SchurSymbolic<SparseIndex>>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, threads: usize, device_assembly: bool) -> Result<(), GpuError>;
     /// Whether a reduction is built.
     fn reduces(&self) -> bool;
@@ -114,7 +117,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// values; the model's working copies are current. `structure` is the
     /// root's structure when the caller walked it already, `schur` the
     /// reduction's symbolic: where the device's memory runs out, the
-    /// reduction is built again in batches. Nothing without a reduction.
+    /// reduction is built again in less, as
+    /// [`prepare_reduction`](Self::prepare_reduction) does. Nothing without
+    /// a reduction.
     fn build_route(
         &mut self, root: &dyn DeviceRoot<T>, hsym: &SymbolicSparseBlockColMat<SparseIndex>,
         bdiag_pos: &[ValueIndex], threads: usize, structure: Option<crate::device::DeviceStructure>,
@@ -124,6 +129,9 @@ pub(crate) trait GpuSolver<T>: Send {
     /// The batches the eliminated blocks are reduced in
     /// (`GpuSchur::batches`): 1 when they are reduced at once.
     fn batches(&self) -> usize;
+    /// Whether H's couplings are formed for one batch at a time
+    /// (`GpuSchur::with_formed_couplings`).
+    fn forms_couplings(&self) -> bool;
     /// Whether the route is built.
     fn has_route(&self) -> bool;
     /// The route's constraint sides and pairs that sum in parts

@@ -1174,10 +1174,14 @@ at most 65536 couplings, all of one size, and 8 to 12 bytes otherwise
 When a Schur solve asks for more memory than the GPU has left, the
 eliminated blocks (the points, in bundle adjustment) are taken in 16
 batches, one after another: the pairs and W then exist for one batch at a
-time. The solve takes less memory and more time; with `verbose` a log
-line says so. `GpuDevice::with_memory_limit` sets how much memory the GPU
-may hold, to leave the rest to other programs; a solve past the limit
-takes the batches too, or fails when they do not fit either:
+time. When that is still too much and the assembly is on the GPU, the
+Hessian's tiles between the eliminated and the kept blocks exist for one
+batch at a time too: each attempt computes them again, once for the
+reduction and once for the eliminated blocks' step. Either way the solve
+takes less memory and more time, and with `verbose` a log line says which
+it is. `GpuDevice::with_memory_limit` sets how much memory the GPU may
+hold, to leave the rest to other programs; a solve past the limit takes
+the batches too, or fails when they do not fit either:
 
 ```rust,ignore
 .with_gpu(Some(GpuDevice::cuda(0).with_memory_limit(Some(6 << 30))))   // 6 GiB

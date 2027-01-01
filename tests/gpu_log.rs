@@ -50,8 +50,8 @@ struct World {
     obs: std::vec::Vec<Obs>,
 }
 
-/// Six poses near their anchors, each seeing eight landmarks.
-fn build() -> World {
+/// Six poses near their anchors, each seeing all of the `landmarks`.
+fn build(landmarks: usize) -> World {
     let mut w = World { poses: refs::Vec::new(), landmarks: refs::Vec::new(), obs: std::vec::Vec::new() };
     let pose = |i: usize| (i as f64, 0.5 * i as f64);
     let landmark = |j: usize| (j as f64, 2.0 + j as f64);
@@ -59,12 +59,12 @@ fn build() -> World {
         let (x, y) = pose(i);
         w.poses.push(Pose { x: Param::new(x + 0.05), y: Param::new(y - 0.05), ax: x, ay: y, hb: SelfBlock::new() });
     }
-    for j in 0..8 {
+    for j in 0..landmarks {
         let (x, y) = landmark(j);
         w.landmarks.push(Landmark { x: Param::new(x - 0.05), y: Param::new(y + 0.05), hb: SelfBlock::new() });
     }
     for i in 0..6 {
-        for j in 0..8 {
+        for j in 0..landmarks {
             let ((px, py), (lx, ly)) = (pose(i), landmark(j));
             w.obs.push(Obs { p: w.poses.ref_at(i), l: w.landmarks.ref_at(j), dx: lx - px, dy: ly - py, hb: CrossBlock::new() });
         }
@@ -78,14 +78,15 @@ fn a_solve_logs_what_its_gpu_does() {
     let sink = Arc::clone(&seen);
     log::set_sink(move |level, msg| sink.lock().unwrap().push((level, msg.to_string())));
     // a solve's log
-    let solve = |opts: SparseFaerOptions, verbose: bool| {
+    let solve_of = |landmarks: usize, opts: SparseFaerOptions, verbose: bool| {
         seen.lock().unwrap().clear();
-        let mut w = build();
+        let mut w = build(landmarks);
         let mut params = Vec::new();
         RootProblem::serialize(&mut w, &mut params);
         let r = lm_solve(&params, &mut SparseFaer::from_options(&opts), &mut w, &LmConfig { max_iters: 20, verbose, ..Default::default() }).unwrap();
         (seen.lock().unwrap().clone(), r)
     };
+    let solve = |opts: SparseFaerOptions, verbose: bool| solve_of(8, opts, verbose);
     let reduced = || SparseFaerOptions::default().with_policy(SchurPolicy::Force);
     let supernodal = || reduced().with_envelope_schur(EnvelopeMode::Never).with_block_supernodal(BlockSupernodalMode::Always);
     let unused = |log: &[(Level, String)]| -> Vec<String> {
@@ -165,6 +166,18 @@ fn a_solve_logs_what_its_gpu_does() {
     // the implicit route is on the CPU also with a GPU given
     let (log, _) = solve(reduced().with_implicit_schur(Default::default()).with_mixed_precision(Some(Default::default())).with_gpu(Some(GpuDevice::cpu())), false);
     assert_eq!(mixed(&log), 1, "{log:?}");
+
+    // out of memory for the landmarks at once: the log says how they are
+    // eliminated, and nothing without a limit
+    let in_batches = |log: &[(Level, String)]| log.iter().filter(|(_, m)| m.contains("the variables are eliminated in ")).map(|(_, m)| m.clone()).collect::<Vec<_>>();
+    let gpu = GpuDevice::cpu();
+    let (log, _) = solve_of(4000, supernodal().with_gpu(Some(gpu.clone())), true);
+    assert!(in_batches(&log).is_empty(), "{log:?}");
+    let limited = GpuDevice::cpu().with_memory_limit(Some(gpu.peak_bytes() * 5 / 8));
+    let (log, r) = solve_of(4000, supernodal().with_gpu(Some(limited)), true);
+    assert_eq!(r.gpu.unwrap().work, arael::simple_lm::GpuWork::Loop);
+    let lines = in_batches(&log);
+    assert!(lines.len() == 1 && lines[0].contains("in 16 batches, and the Hessian's tiles between them and the others formed for one batch at a time: at once, "), "{lines:?}");
 
     // given and not used: one warning a solve, naming the route that ran
     let cases = [

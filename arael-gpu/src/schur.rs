@@ -48,6 +48,8 @@ use crate::{Arg, Device, GpuError, Lane, Launch, Layout, Scope, Section, THREADS
 mod batches;
 
 use batches::Plans;
+#[doc(hidden)]
+pub use batches::SplitH;
 
 /// No kept-kept tile behind a tile of S.
 const NONE: u32 = u32::MAX;
@@ -1228,6 +1230,11 @@ enum WStorage {
     External { bytes: usize },
 }
 
+/// Launches what forms H's coupling tiles of a batch, by its number, and
+/// returns where they are ([`GpuSchur::with_formed_couplings`]).
+#[doc(hidden)]
+pub type FormCouplings<'a, B> = &'a dyn Fn(usize) -> Result<(&'a B, usize), GpuError>;
+
 /// Eliminated blocks that are reduced together: their plan and records on
 /// the device and the sizes of their launches. All of them, or one of
 /// [`GpuSchurParams::batches`].
@@ -1546,6 +1553,9 @@ pub struct GpuSchur<D: Device> {
     /// records before it reads them.
     batches: Vec<Batch>,
     batched: bool,
+    /// The caller forms H's couplings
+    /// ([`with_formed_couplings`](Self::with_formed_couplings)).
+    forming: bool,
     /// Tiles of S.
     nt: u32,
     /// Threads per unit of `k_schur_tiles`, its units per block, its lane
@@ -1618,6 +1628,22 @@ impl<D: Device> GpuSchur<D> {
     #[doc(hidden)]
     pub fn with_external_w(dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams) -> Result<Self, GpuError> {
         Self::build(dev, Plans::of(sym, hsym, params)?, hsym.val_count(), values.into(), params, true)
+    }
+
+    /// Like `with_external_w`, in [`GpuSchurParams::batches`] batches, with
+    /// H's coupling tiles formed by the caller for a batch at a time. The
+    /// rest of H is at [`h_target`](Self::h_target), where the [`SplitH`]
+    /// returned says. `launch_reduce_forming` and `launch_backsub_forming`
+    /// take the place of the launches over a whole H.
+    #[doc(hidden)]
+    pub fn with_formed_couplings(
+        dev: &Arc<D>, sym: &SchurSymbolic<SparseIndex>, hsym: &SymbolicSparseBlockColMat<SparseIndex>, values: impl Into<Values>, params: &GpuSchurParams,
+    ) -> Result<(Self, SplitH), GpuError> {
+        let mut plans = Plans::forming(sym, hsym, params)?;
+        let split = plans.split.take().expect("the plans of formed couplings split H");
+        let mut schur = Self::build(dev, plans, split.kept, values.into(), params, true)?;
+        schur.forming = true;
+        Ok((schur, split))
     }
 
     /// [`new`](Self::new) with nothing eliminated: S is H, and a solve is
@@ -1706,7 +1732,7 @@ impl<D: Device> GpuSchur<D> {
             short_pairs: if root_w { params.short_pairs } else { 0 },
             order: tile_order,
         };
-        let Plans { base: mut p, batches } = plans;
+        let Plans { base: mut p, batches, .. } = plans;
         // the plan of the kept blocks first, then the batches', each from a
         // 256-byte boundary
         let mut placed = vec![if batched { PlacedPlan::kept_only(&mut p) } else { PlacedPlan::new(&mut p, &cut)? }];
@@ -1887,6 +1913,7 @@ impl<D: Device> GpuSchur<D> {
             status_at,
             batches,
             batched,
+            forming: false,
             nt: p.nt,
             lanes,
             tile_warps,
@@ -2158,7 +2185,7 @@ impl<D: Device> GpuSchur<D> {
         let WStorage::Work { at } = self.sec.w else {
             return Err(GpuError::Limit("Schur reduction requires external W storage".into()));
         };
-        self.reduce_at(Arg::Block(&self.work, at))
+        self.reduce_at(Arg::Block(&self.work, at), None)
     }
 
     /// Bytes to reserve in the assembly for W, zero for an owned W.
@@ -2175,14 +2202,40 @@ impl<D: Device> GpuSchur<D> {
     /// block and its layout for every replay.
     #[doc(hidden)]
     pub fn launch_reduce_with_w(&self, block: &D::Block, range: std::ops::Range<usize>) -> Result<(), GpuError> {
-        let WStorage::External { bytes } = self.sec.w else { return self.launch_reduce() };
+        self.reduce_with_w(block, range, None)
+    }
+
+    /// `launch_reduce_with_w` of a reduction built with
+    /// `with_formed_couplings`: `form` launches what puts the couplings of
+    /// batch `b` in place, where [`SplitH`] has them from the block and byte
+    /// offset it returns. It may write over the range of W, and over the
+    /// couplings of the batch before.
+    #[doc(hidden)]
+    pub fn launch_reduce_forming(&self, block: &D::Block, range: std::ops::Range<usize>, form: FormCouplings<'_, D::Block>) -> Result<(), GpuError> {
+        self.reduce_with_w(block, range, Some(form))
+    }
+
+    fn reduce_with_w(&self, block: &D::Block, range: std::ops::Range<usize>, form: Option<FormCouplings<'_, D::Block>>) -> Result<(), GpuError> {
+        let bytes = match self.sec.w {
+            WStorage::Work { at } => return self.reduce_at(Arg::Block(&self.work, at), form),
+            WStorage::External { bytes } => bytes,
+        };
         if range.start % 256 != 0 || range.len() < bytes {
             return Err(GpuError::Limit("misaligned or short Schur W storage".into()));
         }
-        self.reduce_at(Arg::Block(block, range.start))
+        self.reduce_at(Arg::Block(block, range.start), form)
     }
 
-    fn reduce_at(&self, coupling: Arg<'_, D::Block>) -> Result<(), GpuError> {
+    /// Whether the caller's `form` is given where the reduction needs it.
+    fn check_forming(&self, form: bool) -> Result<(), GpuError> {
+        if form != self.forming {
+            return Err(GpuError::Limit(if form { "the reduction has H's couplings" } else { "the reduction needs H's couplings formed" }.into()));
+        }
+        Ok(())
+    }
+
+    fn reduce_at(&self, w_at: Arg<'_, D::Block>, form: Option<FormCouplings<'_, D::Block>>) -> Result<(), GpuError> {
+        self.check_forming(form.is_some())?;
         let _scope = Scope::new(&*self.dev, "reduce");
         let s = &self.sec;
         let w = |at: usize| Arg::Block(&self.work, at);
@@ -2192,23 +2245,28 @@ impl<D: Device> GpuSchur<D> {
             self.run(&self.k.base, self.nt.div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.s), Arg::U32(self.nt)])?;
             self.run(&self.k.gather_kept, self.nk.div_ceil(THREADS), THREADS, &[plan, hd, w(s.rhs), w(s.rhs_kept), Arg::U32(self.nk)])?;
         }
-        for b in &self.batches {
+        for (i, b) in self.batches.iter().enumerate() {
+            let c = match form {
+                Some(form) => form(i).map(|(block, at)| Arg::Block(block, at))?,
+                None => w(s.h),
+            };
             if self.batched {
                 write_records(&*self.dev, &self.k, &self.ints, &self.expanded, b)?;
             }
-            self.reduce_batch(b, coupling)?;
+            self.reduce_batch(b, w_at, c)?;
         }
         Ok(())
     }
 
     /// The launches that take the batch `b` of eliminated blocks off S and
-    /// the reduced right-hand side, its W at `coupling`.
-    fn reduce_batch(&self, b: &Batch, coupling: Arg<'_, D::Block>) -> Result<(), GpuError> {
+    /// the reduced right-hand side, its W at `w_at`, H's coupling tiles at
+    /// `c`.
+    fn reduce_batch(&self, b: &Batch, w_at: Arg<'_, D::Block>, c: Arg<'_, D::Block>) -> Result<(), GpuError> {
         let (s, plan, hd) = (&self.sec, Arg::Block(&self.ints, b.plan), Arg::Bytes(bytemuck::cast_slice(&b.header)));
         let w = |at: usize| Arg::Block(&self.work, at);
         let elim = [plan, hd, w(s.h), w(s.rhs), w(s.dfac), w(s.z), w(self.flag_at(F_ELIM)), Arg::U32(b.ne), Arg::U32(b.first)];
         self.run(&self.k.elim, b.ne.div_ceil(THREADS), THREADS, &elim)?;
-        self.run(&self.k.w, (b.no * self.w_rows).div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.dfac), coupling, Arg::U32(b.no)])?;
+        self.run(&self.k.w, (b.no * self.w_rows).div_ceil(THREADS), THREADS, &[plan, hd, c, w(s.dfac), w_at, Arg::U32(b.no)])?;
         let (pairs, kobs) = (Arg::Block(&self.expanded, b.pairs_at), Arg::Block(&self.expanded, b.kobs_at));
         let tile_block = [self.lanes * self.tile_warps, 1, 1];
         // the cut tiles' parts on the side stream, beside the other tiles;
@@ -2216,15 +2274,15 @@ impl<D: Device> GpuSchur<D> {
         if b.parts > 0 {
             self.dev.fork()?;
             let launch = Launch { grid: [b.parts, 1, 1], block: tile_block, shared_bytes: self.tile_shared };
-            let args = [plan, hd, Arg::Block(&self.ints, b.parts_at), pairs, w(s.h), coupling, w(s.part_sums)];
+            let args = [plan, hd, Arg::Block(&self.ints, b.parts_at), pairs, c, w_at, w(s.part_sums)];
             self.dev.launch_on(Lane::Side, &self.k.tile_parts, launch, &args)?;
         }
-        self.run_shared(&self.k.tiles, b.tile_blocks, tile_block[0], self.tile_shared, &[plan, hd, pairs, w(s.h), coupling, w(s.s)])?;
+        self.run_shared(&self.k.tiles, b.tile_blocks, tile_block[0], self.tile_shared, &[plan, hd, pairs, c, w_at, w(s.s)])?;
         if b.parts > 0 {
             self.dev.join()?;
             self.run(&self.k.tile_finish, b.cut_tiles, PLANE, &[plan, hd, Arg::Block(&self.ints, b.cut_at), w(s.h), w(s.part_sums), w(s.s)])?;
         }
-        self.run(&self.k.rhs, b.nk, self.rhs_threads, &[plan, hd, kobs, w(s.h), w(s.rhs), w(s.z), w(s.rhs_kept)])
+        self.run(&self.k.rhs, b.nk, self.rhs_threads, &[plan, hd, kobs, c, w(s.rhs), w(s.z), w(s.rhs_kept)])
     }
 
     /// Forms S and the reduced right-hand side from the damped Hessian's
@@ -2364,13 +2422,29 @@ impl<D: Device> GpuSchur<D> {
     /// solve: the kept blocks' solution into the full step (at
     /// [`step_view`](Self::step_view)), then the eliminated blocks'.
     pub fn launch_backsub(&self) -> Result<(), GpuError> {
+        self.backsub(None)
+    }
+
+    /// `launch_backsub` of a reduction built with `with_formed_couplings`,
+    /// `form` as `launch_reduce_forming` takes it.
+    #[doc(hidden)]
+    pub fn launch_backsub_forming(&self, form: FormCouplings<'_, D::Block>) -> Result<(), GpuError> {
+        self.backsub(Some(form))
+    }
+
+    fn backsub(&self, form: Option<FormCouplings<'_, D::Block>>) -> Result<(), GpuError> {
+        self.check_forming(form.is_some())?;
         let _scope = Scope::new(&*self.dev, "backsub");
         let (s, plan, hd) = (&self.sec, Arg::Block(&self.ints, 0), self.header_arg());
         let w = |at: usize| Arg::Block(&self.work, at);
         self.run(&self.k.scatter_kept, self.nk.div_ceil(THREADS), THREADS, &[plan, hd, w(s.x_kept), w(s.out), Arg::U32(self.nk)])?;
-        for b in &self.batches {
+        for (i, b) in self.batches.iter().enumerate() {
+            let c = match form {
+                Some(form) => form(i).map(|(block, at)| Arg::Block(block, at))?,
+                None => w(s.h),
+            };
             let (plan, hd) = (Arg::Block(&self.ints, b.plan), Arg::Bytes(bytemuck::cast_slice(&b.header)));
-            self.run(&self.k.backsub, b.ne.div_ceil(THREADS), THREADS, &[plan, hd, w(s.h), w(s.rhs), w(s.dfac), w(s.out), Arg::U32(b.ne)])?;
+            self.run(&self.k.backsub, b.ne.div_ceil(THREADS), THREADS, &[plan, hd, c, w(s.rhs), w(s.dfac), w(s.out), Arg::U32(b.ne)])?;
         }
         Ok(())
     }

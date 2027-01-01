@@ -6867,6 +6867,111 @@ fn conjugate_gradients_past_the_memory_limit_eliminate_in_batches() {
     let _ = past_the_memory_limit(true, true);
 }
 
+/// Solves `make`'s model by `opts` without a memory limit and then under
+/// lower and lower ones, down to where the device has no memory for it: a
+/// solve within its limit ends where the one without does, to `tol`, and
+/// the first that does not is an error that names the memory. Returns the
+/// peak without a limit and the lowest limit that served.
+fn down_to_no_memory<T: Float, P: LmProblemInternals<T> + RootProblem<T> + arael::model::Model>(
+    device: impl Fn() -> GpuDevice, make: impl Fn() -> P, opts: impl Fn(Option<&GpuDevice>) -> arael::simple_lm::SparseFaerOptions, tol: f64, what: &str,
+) -> (usize, usize)
+where
+    arael::simple_lm::SparseFaer<T>: arael::simple_lm::LmSolver<T>,
+{
+    use arael::simple_lm::SparseFaer;
+    let cfg = arael::simple_lm::LmConfig::<T> { max_iters: 2, ..Default::default() };
+    let solve = |gpu: &GpuDevice| {
+        let mut solver = SparseFaer::<T>::from_options(&opts(Some(gpu)));
+        let r = make().solve_with(&mut solver, &cfg)?;
+        assert!(looped(solver.gpu_report()), "{what}");
+        Ok::<f64, arael::simple_lm::SolveFailure<T>>(r.end_cost.to_f64().unwrap())
+    };
+    let free = device();
+    let (cost, peak) = (solve(&free).unwrap(), free.peak_bytes());
+    let (mut limit, mut served) = (peak, peak);
+    loop {
+        limit = limit * 7 / 8;
+        // a device of its own: none of the memory another solve left
+        let gpu = device().with_memory_limit(Some(limit));
+        match solve(&gpu) {
+            Ok(got) => {
+                assert!((got - cost).abs() <= tol * cost.abs(), "{what}, {limit} bytes of {peak}: {got} against {cost}");
+                assert!(gpu.reserved_bytes() <= limit, "{what}: {} bytes held of {limit}", gpu.reserved_bytes());
+                served = limit;
+            }
+            Err(e) => {
+                let why = format!("{e:?}");
+                assert!(why.contains("out of GPU memory"), "{what}, {limit} bytes: {why}");
+                return (peak, served);
+            }
+        }
+    }
+}
+
+/// Under lower and lower memory limits a solve forms H's tiles between the
+/// points and the cameras for one batch of points at a time, and reaches
+/// the same cost. These tiles and their records are most of the memory
+/// here: the batches alone, with the whole of H, fit no lower limit.
+#[test]
+fn a_solve_that_forms_its_couplings_in_batches_reaches_the_same_cost() {
+    // few cameras: few pairs of them, and a small reduced system
+    let (cameras, points, observations) = consistent_scene_seen::<f64>(12, 800, |_| 12, 5);
+    let scene = Scene { cameras, points, observations };
+    let (cameras, points, observations) = consistent_scene_seen::<f32>(12, 800, |_| 12, 5);
+    let scene_f = SceneF { cameras, points, observations };
+    for k in 0..f32_devices().len() {
+        let what = format!("f32, {}", label(&f32_devices()[k]));
+        let (peak, served) = down_to_no_memory(|| f32_devices().remove(k), || scene_f.clone(), |gpu| options(gpu, true), 1e-3, &what);
+        assert!(served < peak / 2, "{what}: {served} bytes of {peak}");
+    }
+    for k in 0..devices().len() {
+        let what = format!("f64, {}", label(&devices()[k]));
+        let (peak, served) = down_to_no_memory(|| devices().remove(k), || scene.clone(), |gpu| options(gpu, true), 1e-7, &what);
+        assert!(served < peak / 2, "{what}: {served} bytes of {peak}");
+    }
+}
+
+/// Solves that form their couplings in batches, at a limit no other form
+/// fits, against the solves without a limit: a session whose data changes
+/// between its solves, with a factor and with conjugate gradients. The
+/// factor's first solve rejects steps: the couplings are then formed again
+/// at the point of the linearization, not at the trial point.
+#[test]
+fn rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
+    use arael::simple_lm::{CgParams, LmConfig, LmSession, SchurMethod, SparseFaer};
+    let (cameras, points, observations) = consistent_scene_seen::<f64>(12, 500, |_| 12, 5);
+    let scene = Scene { cameras, points, observations };
+    let cfg = LmConfig::<f64> { max_iters: 100, initial_lambda: 1e-9, ..Default::default() };
+    for (k, cg) in (0..devices().len()).flat_map(|k| [(k, false), (k, true)]) {
+        let solve = |gpu: &GpuDevice| {
+            let mut opts = options(Some(gpu), true);
+            if cg {
+                opts = opts.with_schur_solve(SchurMethod::Iterative(CgParams { tol: 1e-12, ..Default::default() }));
+            }
+            let mut session = LmSession::new(SparseFaer::<f64>::from_options(&opts));
+            let mut s = scene.clone();
+            // far enough off for steps that raise the cost
+            s.points.iter_mut().for_each(|p| p.pos.value.z *= 0.5);
+            s.cameras.iter_mut().enumerate().for_each(|(i, c)| c.ea.value.x += if i % 2 == 0 { 0.8 } else { -0.8 });
+            let mut costs = Vec::new();
+            for round in 0..2 {
+                let r = session.solve(&mut s, &cfg).unwrap();
+                assert!(looped(r.gpu));
+                assert!(cg || round > 0 || r.accepted_iterations < r.iterations, "no step was rejected");
+                costs.push(r.end_cost);
+                s.observations.iter_mut().step_by(7).for_each(|o| o.xy.x += 2.0);
+            }
+            costs
+        };
+        let (free, tight) = (devices().remove(k), devices().remove(k));
+        let what = format!("{}, {}", label(&free), if cg { "conjugate gradients" } else { "a factor" });
+        let costs = solve(&free);
+        let got = solve(&tight.clone().with_memory_limit(Some(free.peak_bytes() / 2)));
+        assert!(tight.reserved_bytes() <= free.peak_bytes() / 2, "{what}");
+        assert!(got.iter().zip(&costs).all(|(a, b)| (a - b).abs() <= 1e-9 * b), "{what}: {got:?} against {costs:?}");
+    }
+}
+
 /// A scene solved without a limit and, on a device of its own, within 95%
 /// of the memory that took, `assembly` on the device or on the host, with
 /// conjugate gradients (`cg`) or a factor. Returns the solve, the second
