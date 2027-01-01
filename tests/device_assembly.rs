@@ -3354,6 +3354,29 @@ fn edges_both_ways_assemble_when_a_guard_drops_the_first() {
     }
 }
 
+#[arael::model]
+#[arael(root, f32)]
+#[derive(Clone)]
+pub struct GraphTwoF {
+    pub poses: refs::Vec<Pose2D<f32>>,
+    pub edges: std::vec::Vec<EdgeTwo<f32>>,
+}
+
+/// The f32 twin, on every device.
+#[test]
+fn f32_edges_both_ways_assemble_when_a_guard_drops_the_first() {
+    let (poses, _, _) = pose_graph::<f32>(6, 3);
+    for on in [[true, true, true], [false, true, true], [true, false, true], [false, false, true]] {
+        let mut edges = std::vec::Vec::new();
+        for (a, b) in [(0, 1), (1, 2), (4, 3), (2, 5)] {
+            for (k, (a, b)) in [(a, b), (b, a), (a, b)].into_iter().enumerate() {
+                edges.push(EdgeTwo { a: poses.ref_at(a), b: poses.ref_at(b), d: 0.1 * k as f32, on: on[k], hb: CrossBlock::new() });
+            }
+        }
+        checks_f32(&mut GraphTwoF { poses: poses.clone(), edges }, 1e-5, 1e-4, &format!("f32 edges both ways, {on:?}"));
+    }
+}
+
 /// The 2D pose graph with a robust loss on every form: a Cauchy heading
 /// prior on the pose itself, a soft-L1 position prior through a ref at the
 /// root's scale, Huber odometry and Tukey loop closures at their own
@@ -7011,6 +7034,45 @@ fn rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
         let got = solve(&tight.clone().with_memory_limit(Some(free.peak_bytes() / 2)));
         assert!(tight.reserved_bytes() <= free.peak_bytes() / 2, "{what}");
         assert!(got.iter().zip(&costs).all(|(a, b)| (a - b).abs() <= 1e-9 * b), "{what}: {got:?} against {costs:?}");
+    }
+}
+
+/// The f32 twin, on every device: each solve of the session ends where the
+/// one without a limit does.
+#[test]
+fn f32_rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
+    use arael::simple_lm::{CgParams, GpuElimination, LmConfig, LmSession, SchurMethod, SparseFaer};
+    let (cameras, points, observations) = consistent_scene_seen::<f32>(12, 500, |_| 12, 5);
+    let scene = SceneF { cameras, points, observations };
+    let cfg = LmConfig::<f32> { max_iters: 100, initial_lambda: 1e-6, ..Default::default() };
+    for (k, cg) in (0..f32_devices().len()).flat_map(|k| [(k, false), (k, true)]) {
+        let solve = |gpu: &GpuDevice, form: GpuElimination| {
+            let mut opts = options(Some(gpu), true);
+            if cg {
+                opts = opts.with_schur_solve(SchurMethod::Iterative(CgParams { tol: 1e-10, ..Default::default() }));
+            }
+            let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
+            let mut s = scene.clone();
+            // far enough off for steps that raise the cost
+            s.points.iter_mut().for_each(|p| p.pos.value.z *= 0.5);
+            s.cameras.iter_mut().enumerate().for_each(|(i, c)| c.ea.value.x += if i % 2 == 0 { 0.8 } else { -0.8 });
+            let mut costs = Vec::new();
+            for round in 0..2 {
+                let r = session.solve(&mut s, &cfg).unwrap();
+                assert_eq!(r.gpu.as_ref().unwrap().elimination, Some(form));
+                assert!(looped(r.gpu));
+                assert!(cg || round > 0 || r.accepted_iterations < r.iterations, "no step was rejected");
+                costs.push(r.end_cost as f64);
+                s.observations.iter_mut().step_by(7).for_each(|o| o.xy.x += 2.0);
+            }
+            costs
+        };
+        let (free, tight) = (f32_devices().remove(k), f32_devices().remove(k));
+        let what = format!("{}, {}", label(&free), if cg { "conjugate gradients" } else { "a factor" });
+        let costs = solve(&free, GpuElimination::AtOnce);
+        let got = solve(&tight.clone().with_memory_limit(Some(free.peak_bytes() / 2)), GpuElimination::HessianBatches);
+        assert!(tight.reserved_bytes() <= free.peak_bytes() / 2, "{what}");
+        assert!(got.iter().zip(&costs).all(|(a, b)| (a - b).abs() <= 1e-3 * b), "{what}: {got:?} against {costs:?}");
     }
 }
 
