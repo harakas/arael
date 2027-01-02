@@ -6811,23 +6811,31 @@ fn an_f32_plane_world_assembles_and_solves_on_the_device_as_on_the_cpu() {
 /// An accepted last step can leave the loop before another assembly. The
 /// poses and normals a solve returns are the ones the next solve starts
 /// from, on the same solver and on a new one.
+///
+/// The end cost is the cost kernel's, a start cost the assembly kernel's.
+/// A compiler may fuse other products and sums of a residual in each, so
+/// the two agree to rounding, not exactly. A rotation or a normal that
+/// changes on the way moves the cost by more, but not in every world.
 #[test]
 fn an_f32_plane_world_last_step_survives_warm_and_cold_restarts() {
     use arael::simple_lm::{LmConfig, LmSession, SparseFaer};
     let cfg = LmConfig::<f32> { max_accepted_iters: Some(1), ..Default::default() };
     for device in f32_devices() {
         let opts = whole_options(Some(&device));
-        let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
-        let mut world = plane_world_f32(30, 9);
-        let first = session.solve(&mut world, &cfg).unwrap();
-        assert!(looped(first.gpu.clone()));
-        assert_eq!(first.accepted_iterations, 1);
-        let mut copy = world.clone();
-        let warm = session.solve(&mut world, &cfg).unwrap();
-        let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
-        for result in [warm, cold] {
-            assert!(looped(result.gpu));
-            assert_eq!(first.end_cost, result.start_cost, "{}", label(&device));
+        for seed in 1..=24 {
+            let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
+            let mut world = plane_world_f32(30, seed);
+            let first = session.solve(&mut world, &cfg).unwrap();
+            assert!(looped(first.gpu.clone()));
+            assert_eq!(first.accepted_iterations, 1);
+            let mut copy = world.clone();
+            let warm = session.solve(&mut world, &cfg).unwrap();
+            let cold = copy.solve_with(&mut SparseFaer::from_options(&opts), &cfg).unwrap();
+            for result in [warm, cold] {
+                assert!(looped(result.gpu));
+                let (end, start) = (first.end_cost, result.start_cost);
+                assert!((end - start).abs() <= 16.0 * f32::EPSILON * end, "{}, world {seed}: ended at {end}, started at {start}", label(&device));
+            }
         }
     }
 }
