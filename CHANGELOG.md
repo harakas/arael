@@ -3,6 +3,46 @@
 Released versions only; entries are written from the commit log when a release
 is cut.
 
+## 0.11.2 - 2027-01-02
+
+### Added
+
+- **Larger problems fit on a GPU.** When landmarks are marginalized and
+  the GPU does not have the memory for all of them at once, the solve
+  takes them in batches, which is slower. Before, it ran out of memory.
+  See docs/SOLVERS.md.
+- `GpuDevice::with_memory_limit` sets how much memory the GPU may hold
+  for the solves, to leave the rest to other programs.
+- `GpuReport::elimination` says whether a solve took the landmarks at
+  once or in batches.
+- arael-gpu: `GpuError::Memory`, the GPU has no memory left or the limit
+  is reached.
+
+### Changed
+
+- arael's crates require each other at exactly the same version, so a
+  build cannot mix them. A plain `arael = "0.11"` works as before.
+- On Metal, solves hold at most the memory macOS recommends, unless
+  `with_memory_limit` sets another limit.
+
+### Fixed
+
+- On a GPU, the Hessian could be wrong when two constraints shared a
+  cross block, linked the same two entities in both directions, and a
+  guard skipped one of the links. The cost and the gradient were right.
+- On an NVIDIA GPU, a solve could run out of memory while enough of it
+  was free.
+
+### Performance
+
+- Large bundle adjustments take much less GPU memory, in the same time.
+
+### C++ and Python
+
+- The option `gpu_memory_limit` and the report's `elimination`.
+- After updating, run `cargo arael export` and rebuild the library and
+  the programs that use it.
+
 ## 0.11.1 - 2026-12-31
 
 ### Added
