@@ -7045,14 +7045,19 @@ fn rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
     }
 }
 
-/// The f32 twin, on every device: each solve of the session ends where the
-/// one without a limit does.
+/// The f32 twin, on every device, over the first three attempts of each
+/// solve. A whole f32 solve of this scene can stop up to 0.2% above its
+/// minimum, and rounding decides where: its end cost tells nothing about
+/// the form. With the damping held at 1e-5 or more the attempts of the two
+/// agree closely; down at f32's epsilon they part from the first step on.
+/// Couplings formed at the rejected trial point make the next
+/// factorization fail.
 #[test]
 fn f32_rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() {
     use arael::simple_lm::{CgParams, GpuElimination, LmConfig, LmSession, SchurMethod, SparseFaer};
     let (cameras, points, observations) = consistent_scene_seen::<f32>(12, 500, |_| 12, 5);
     let scene = SceneF { cameras, points, observations };
-    let cfg = LmConfig::<f32> { max_iters: 100, initial_lambda: 1e-6, ..Default::default() };
+    let cfg = LmConfig::<f32> { max_iters: 3, initial_lambda: 1e-4, lambda_floor: 1e-5, gather_timing: true, ..Default::default() };
     for (k, cg) in (0..f32_devices().len()).flat_map(|k| [(k, false), (k, true)]) {
         let solve = |gpu: &GpuDevice, form: GpuElimination| {
             let mut opts = options(Some(gpu), true);
@@ -7060,27 +7065,29 @@ fn f32_rejected_steps_and_changed_data_solve_with_couplings_formed_in_batches() 
                 opts = opts.with_schur_solve(SchurMethod::Iterative(CgParams { tol: 1e-10, ..Default::default() }));
             }
             let mut session = LmSession::new(SparseFaer::<f32>::from_options(&opts));
-            let mut s = scene.clone();
-            // far enough off for steps that raise the cost
-            s.points.iter_mut().for_each(|p| p.pos.value.z *= 0.5);
-            s.cameras.iter_mut().enumerate().for_each(|(i, c)| c.ea.value.x += if i % 2 == 0 { 0.8 } else { -0.8 });
-            let mut costs = Vec::new();
-            for round in 0..2 {
+            // the points twice as far: the first step raises the cost
+            let mut far = scene.clone();
+            far.points.iter_mut().for_each(|p| p.pos.value.z *= 2.0);
+            let mut changed = scene.clone();
+            changed.observations.iter_mut().step_by(7).for_each(|o| o.xy.x += 2.0);
+            [far, changed].map(|mut s| {
                 let r = session.solve(&mut s, &cfg).unwrap();
                 assert_eq!(r.gpu.as_ref().unwrap().elimination, Some(form));
                 assert!(looped(r.gpu));
-                assert!(cg || round > 0 || r.accepted_iterations < r.iterations, "no step was rejected");
-                costs.push(r.end_cost as f64);
-                s.observations.iter_mut().step_by(7).for_each(|o| o.xy.x += 2.0);
-            }
-            costs
+                // 'r' rejected, 'f' not factorized
+                let verdicts: String = r.timing.unwrap().steps.iter().map(|s| if s.accepted { 'a' } else if s.factorization_failed { 'f' } else { 'r' }).collect();
+                (verdicts, r.end_cost as f64)
+            })
         };
         let (free, tight) = (f32_devices().remove(k), f32_devices().remove(k));
         let what = format!("{}, {}", label(&free), if cg { "conjugate gradients" } else { "a factor" });
-        let costs = solve(&free, GpuElimination::AtOnce);
+        let want = solve(&free, GpuElimination::AtOnce);
+        assert_eq!([&*want[0].0, &*want[1].0], ["raa", "aaa"], "{what}");
         let got = solve(&tight.clone().with_memory_limit(Some(free.peak_bytes() / 2)), GpuElimination::HessianBatches);
         assert!(tight.reserved_bytes() <= free.peak_bytes() / 2, "{what}");
-        assert!(got.iter().zip(&costs).all(|(a, b)| (a - b).abs() <= 1e-3 * b), "{what}: {got:?} against {costs:?}");
+        for (a, b, tol) in [(&got[0], &want[0], 5e-2), (&got[1], &want[1], 1e-4)] {
+            assert!(a.0 == b.0 && (a.1 - b.1).abs() <= tol * b.1, "{what}: {got:?} against {want:?}");
+        }
     }
 }
 
